@@ -1023,6 +1023,9 @@ mod tests {
     #[path = "jpeg_tests.rs"]
     mod jpeg_tests;
 
+    #[path = "pdf_tests.rs"]
+    mod pdf_tests;
+
     /// One frame with the window's close button pressed; the commands the guard sent.
     fn window_close_commands(app: &mut ImagenorApp) -> Vec<egui::ViewportCommand> {
         let mut info = egui::ViewportInfo::default();

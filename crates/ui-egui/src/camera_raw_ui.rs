@@ -25,6 +25,11 @@ use crate::ImagenorApp;
 use crate::theme::Tokens;
 use crate::widgets;
 
+mod batch;
+mod save_images;
+pub(crate) use batch::OpenPlan;
+pub(crate) use save_images::RawSaveJob;
+
 const PROXY_SIDE: usize = 900;
 /// Smallest run of proxy pixels one rayon task takes in the per-pixel passes: below it the
 /// split costs more than the work.
@@ -32,6 +37,9 @@ const PROXY_SIDE: usize = 900;
 pub(crate) const PARALLEL_MIN_PIXELS: usize = 16 * 1024;
 const PANEL_W: f32 = 330.0;
 const BANDS: [&str; 8] = ["Red", "Orange", "Yellow", "Green", "Aqua", "Blue", "Purple", "Magenta"];
+
+#[cfg(not(target_arch = "wasm32"))]
+static PROXY_WORKER: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 pub struct CameraRawDialog {
     pub layer: LayerId,
@@ -76,6 +84,7 @@ pub struct CameraRawDialog {
     raw_curve: Option<std::sync::Arc<Vec<[f32; 2]>>>,
     /// The proxy develop running on a worker ([`Self::request_render`]).
     pending: Option<std::sync::mpsc::Receiver<Result<ProxyFrame, String>>>,
+    proxy_cancel: ProxyCancel,
     /// The last worker failure the status bar shows, with the preview revision it failed on.
     preview_error: Option<(String, u64)>,
     /// Settings before each finished edit, so Ctrl+Z works inside the dialog (#4100).
@@ -83,6 +92,27 @@ pub struct CameraRawDialog {
     redo: Vec<CameraRaw>,
     /// Params at pointer-down. One drag is one undo step.
     edit_origin: Option<CameraRaw>,
+    filmstrip: Option<batch::Filmstrip>,
+    settings_picker: Option<batch::Picker>,
+    save_prompt: Option<save_images::Prompt>,
+}
+
+struct ProxyCancel(std::sync::Arc<std::sync::atomic::AtomicBool>);
+impl Default for ProxyCancel {
+    fn default() -> Self {
+        Self(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)))
+    }
+}
+impl std::ops::Deref for ProxyCancel {
+    type Target = std::sync::atomic::AtomicBool;
+    fn deref(&self) -> &Self::Target {
+        self.0.as_ref()
+    }
+}
+impl Drop for ProxyCancel {
+    fn drop(&mut self) {
+        self.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 impl CameraRawDialog {
@@ -98,6 +128,7 @@ impl CameraRawDialog {
             Target::NewFilter | Target::OpenRaw => None,
         });
         result["openingRaw"] = json!(self.raw_open.as_ref().map(|r| json!({"name": r.name, "path": r.path, "demosaic": r.demosaic.id()})));
+        result["filmstrip"] = self.filmstrip.as_ref().map_or(Value::Null, |f| f.describe());
         result["view"] = json!(navigation);
         result["sourceSize"] = json!([self.full_w, self.full_h]);
         result["previewPending"] = json!(self.render_pending());
@@ -154,8 +185,10 @@ impl CameraRawDialog {
     /// dialog's own controls go through [`Self::request_render`].
     pub(crate) fn render(&mut self, ctx: &egui::Context) {
         // A render still running on the worker has older settings than this one.
+        self.proxy_cancel.store(true, std::sync::atomic::Ordering::Relaxed);
         self.pending = None;
-        let frame = self.proxy_job().run();
+        self.proxy_cancel = ProxyCancel::default();
+        let Some(frame) = self.proxy_job().run() else { return };
         self.publish(ctx, frame);
         self.dirty = false;
     }
@@ -199,7 +232,11 @@ impl CameraRawDialog {
     /// A slider drag never waits for the develop, which takes hundreds of milliseconds with
     /// Shadows or Highlights set (#5964); the preview shows the latest finished frame.
     fn request_render(&mut self, ctx: &egui::Context) {
-        if !self.dirty || self.pending.is_some() {
+        if !self.dirty {
+            return;
+        }
+        if self.pending.is_some() {
+            self.proxy_cancel.store(true, std::sync::atomic::Ordering::Relaxed);
             return;
         }
         #[cfg(not(target_arch = "wasm32"))]
@@ -207,12 +244,27 @@ impl CameraRawDialog {
             let job = self.proxy_job();
             let (tx, rx) = std::sync::mpsc::channel::<Result<ProxyFrame, String>>();
             let repaint = ctx.clone();
+            self.proxy_cancel = ProxyCancel::default();
+            let cancel = self.proxy_cancel.0.clone();
             let spawned = std::thread::Builder::new().name("camera-raw-proxy".into()).spawn(move || {
-                let frame = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job.run())).map_err(|_| "Camera Raw preview failed".to_string());
-                // The dialog may have closed or rendered on its own meanwhile; then nobody listens.
-                if tx.send(frame).is_ok() {
-                    repaint.request_repaint();
+                let _guard = PROXY_WORKER.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let stopped = || cancel.load(std::sync::atomic::Ordering::Relaxed);
+                if !stopped() {
+                    let frame =
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job.run_until(&stopped))).map_err(|_| "Camera Raw preview failed".to_string());
+                    if !stopped() {
+                        match frame {
+                            Ok(Some(frame)) => {
+                                let _ = tx.send(Ok(frame));
+                            }
+                            Ok(None) => {}
+                            Err(error) => {
+                                let _ = tx.send(Err(error));
+                            }
+                        }
+                    }
                 }
+                repaint.request_repaint();
             });
             match spawned {
                 Ok(_) => {
@@ -237,6 +289,10 @@ impl CameraRawDialog {
             Err(std::sync::mpsc::TryRecvError::Disconnected) => Err("Camera Raw preview worker stopped".to_string()),
         };
         self.pending = None;
+        // Obsolete work never flashes on screen or replaces a failure for newer settings.
+        if self.dirty || self.proxy_cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            return Ok(());
+        }
         self.publish(ctx, frame?);
         Ok(())
     }
@@ -283,7 +339,16 @@ struct ProxyFrame {
 }
 
 impl ProxyJob {
-    fn run(self) -> ProxyFrame {
+    fn run(self) -> Option<ProxyFrame> {
+        #[cfg(not(target_arch = "wasm32"))]
+        let _guard = PROXY_WORKER.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.run_until(&|| false)
+    }
+
+    fn run_until(self, stop: &dyn Fn() -> bool) -> Option<ProxyFrame> {
+        if stop() {
+            return None;
+        }
         let t0 = crate::gpu_canvas::now_ms();
         let (pw, ph) = self.size;
         let mut px = self.proxy.to_vec();
@@ -294,7 +359,12 @@ impl ProxyJob {
             imagenor_io::raw::retone(&mut px, pw, ph, curve, tone);
             (p.shadows, p.highlights, p.clarity, p.texture, p.dehaze) = (0.0, 0.0, 0.0, 0.0, 0.0);
         }
-        imagenor_algo::camera_raw::develop(&mut px, pw, ph, &p, self.float);
+        if stop() || !imagenor_algo::camera_raw::develop_until(&mut px, pw, ph, &p, self.float, stop) {
+            return None;
+        }
+        if stop() {
+            return None;
+        }
         if let Some(mask) = &self.selection {
             let blend = |(out, (original, coverage)): (&mut [f32; 4], (&[f32; 4], &f32))| {
                 for (out, original) in out.iter_mut().zip(original) {
@@ -310,11 +380,20 @@ impl ProxyJob {
             #[cfg(target_arch = "wasm32")]
             px.iter_mut().zip(self.proxy.iter().zip(mask.iter())).for_each(blend);
         }
+        if stop() {
+            return None;
+        }
         let histogram_start = crate::gpu_canvas::now_ms();
         let histogram = RgbHistogram::from_rgba(&px);
         let histogram_ms = crate::gpu_canvas::now_ms() - histogram_start;
+        if stop() {
+            return None;
+        }
         let image = CameraRawDialog::image(&px, pw, ph, &self.display);
-        ProxyFrame { px, histogram, histogram_ms, image, display: self.display, ms: crate::gpu_canvas::now_ms() - t0 }
+        if stop() {
+            return None;
+        }
+        Some(ProxyFrame { px, histogram, histogram_ms, image, display: self.display, ms: crate::gpu_canvas::now_ms() - t0 })
     }
 }
 
@@ -346,6 +425,7 @@ pub struct RawOpen {
     pub developed_with: imagenor_io::raw::Demosaic,
     /// The method chosen in the dialog: Open re-develops when it differs from `developed_with`.
     pub demosaic: imagenor_io::raw::Demosaic,
+    pub(crate) revision: u64,
 }
 
 /// Should an interactive open of `name` show the open-time Camera Raw dialog? `warnings` are
@@ -377,15 +457,18 @@ pub fn queue_open_dialog(
     // The method the open actually used (`jobs::import_options` at the job's start), from its
     // note: the preference may have changed while a background open ran.
     let method = imagenor_io::raw::developed_demosaic(warnings).unwrap_or_else(|| app.session.prefs().raw_defaults.demosaic.method());
-    app.pending_raw_open = Some(RawOpen {
+    batch::admit_source(app, document, bytes.map_or(0, |b| b.len()))?;
+    let revision = document_index(app, document).map(|i| app.session.documents()[i].revision).unwrap_or(0);
+    let raw = RawOpen {
         document,
         name: name.to_string(),
         path: path.map(str::to_string),
         bytes: bytes.map(|b| std::sync::Arc::new(b.to_vec())),
         developed_with: method,
         demosaic: method,
-    });
-    Ok(())
+        revision,
+    };
+    batch::enqueue(app, raw)
 }
 
 /// Opens the queued open-time dialog on its document's (only) layer.
@@ -397,7 +480,7 @@ fn open_raw(app: &mut ImagenorApp, ctx: &egui::Context, raw: RawOpen) -> Result<
     let curve = match (&raw.bytes, &raw.path) {
         (Some(b), _) => Some(imagenor_io::raw::tone_curve(b)),
         #[cfg(not(target_arch = "wasm32"))]
-        (None, Some(p)) => std::fs::read(p).ok().map(|b| imagenor_io::raw::tone_curve(&b)),
+        (None, Some(p)) => imagenor_format::read_file_limited(std::path::Path::new(p), 512 << 20).ok().map(|b| imagenor_io::raw::tone_curve(&b)),
         _ => None,
     };
     if let Some(d) = app.camera_raw.as_mut() {
@@ -487,9 +570,10 @@ fn commit_open_raw(app: &mut ImagenorApp, params: &CameraRaw, raw: &RawOpen) -> 
         let bytes = match source {
             imagenor_engine::jobs::OpenSource::Bytes(b) => b,
             #[cfg(not(target_arch = "wasm32"))]
-            imagenor_engine::jobs::OpenSource::Path(p) => {
-                std::sync::Arc::new(std::fs::read(&p).map_err(|e| imagenor_engine::EngineError::Other(format!("{p}: {e}")))?)
-            }
+            imagenor_engine::jobs::OpenSource::Path(p) => std::sync::Arc::new(
+                imagenor_format::read_file_limited(std::path::Path::new(&p), 512 << 20)
+                    .map_err(|e| imagenor_engine::EngineError::Other(format!("{p}: {e}")))?,
+            ),
             #[cfg(target_arch = "wasm32")]
             imagenor_engine::jobs::OpenSource::Path(p) => return Err(imagenor_engine::EngineError::Other(format!("{p}: cannot read files here"))),
         };
@@ -615,6 +699,11 @@ pub fn on_redevelop_event(app: &mut ImagenorApp, e: &imagenor_engine::jobs::JobE
         {
             mark_unmodified(app, index);
         }
+        batch::redevelop_finished(
+            app,
+            matches!(e.outcome, imagenor_engine::jobs::JobOutcome::Done(_)),
+            matches!(e.outcome, imagenor_engine::jobs::JobOutcome::Cancelled),
+        );
         // The usual filter reporting still applies.
         return false;
     }
@@ -623,17 +712,25 @@ pub fn on_redevelop_event(app: &mut ImagenorApp, e: &imagenor_engine::jobs::JobE
             Ok(_) => {
                 app.ui.status = crate::i18n::fmt(tl!("Opened {name}"), &[("name", &pending.raw.name)]);
                 app.ui.status_error = false;
+                if app.raw_redevelop.is_none() {
+                    batch::redevelop_finished(app, true, false);
+                }
             }
-            Err(err) => crate::notices::error(app, format!("{}: {err}", e.label)),
+            Err(err) => {
+                crate::notices::error(app, format!("{}: {err}", e.label));
+                batch::redevelop_finished(app, false, false);
+            }
         },
         imagenor_engine::jobs::JobOutcome::Failed(err) => {
             // The document stays open, developed with the defaults.
             app.sync_views();
             crate::notices::error(app, format!("{}: {err}", e.label));
+            batch::redevelop_finished(app, false, false);
         }
         imagenor_engine::jobs::JobOutcome::Cancelled => {
             app.ui.status = crate::i18n::fmt(tl!("Cancelled {label}"), &[("label", &e.label)]);
             app.ui.status_error = false;
+            batch::redevelop_finished(app, false, true);
         }
     }
     true
@@ -641,6 +738,14 @@ pub fn on_redevelop_event(app: &mut ImagenorApp, e: &imagenor_engine::jobs::JobE
 
 /// Cancel: closes the dialog; for the open-time dialog also the document it was opening.
 fn cancel(app: &mut ImagenorApp) {
+    if save_images::defer_close(app) {
+        return;
+    }
+    if app.camera_raw.as_ref().is_some_and(|d| d.filmstrip.is_some()) {
+        batch::cancel(app);
+        return;
+    }
+
     let Some(d) = app.camera_raw.take() else { return };
     if let (Target::OpenRaw, Some(raw)) = (d.target, &d.raw_open)
         && let Some(index) = document_index(app, raw.document)
@@ -814,10 +919,14 @@ fn open_pixels(
         raw_open: None,
         raw_curve: None,
         pending: None,
+        proxy_cancel: ProxyCancel::default(),
         preview_error: None,
         undo: Vec::new(),
         redo: Vec::new(),
         edit_origin: None,
+        filmstrip: None,
+        settings_picker: None,
+        save_prompt: None,
     };
     d.render(ctx);
     app.camera_raw = Some(d);
@@ -855,13 +964,34 @@ pub fn menu(app: &mut ImagenorApp, ctx: &egui::Context, id: &str, params: &Value
     };
     for (key, value) in fields {
         match key.as_str() {
-            "set" | "scope" | "view" | "demosaic" => {}
-            "before" | "commit" | "cancel" | "saveSettings" | "loadSettings" | "undo" | "redo" if value.is_boolean() => {}
-            "before" | "commit" | "cancel" | "saveSettings" | "loadSettings" | "undo" | "redo" => {
+            "set" | "scope" | "view" | "demosaic" | "sync" | "copy" | "saveImages" => {}
+            "before" | "commit" | "cancel" | "saveSettings" | "loadSettings" | "undo" | "redo" | "paste" | "resetToOpen" | "resetToDefault"
+            | "applyPrevious" | "done" | "batchStatus" | "saveStatus"
+                if value.is_boolean() => {}
+            "before" | "commit" | "cancel" | "saveSettings" | "loadSettings" | "undo" | "redo" | "paste" | "resetToOpen" | "resetToDefault"
+            | "applyPrevious" | "done" | "batchStatus" | "saveStatus" => {
                 return Some(Err(format!("Camera Raw {key} must be a boolean")));
             }
             _ => return Some(Err(format!("unknown Camera Raw ui property {key}"))),
         }
+    }
+    if ui.get("batchStatus").and_then(Value::as_bool) == Some(true) {
+        if fields.len() != 1 {
+            return Some(Err("batchStatus must be sent on its own".into()));
+        }
+        return Some(Ok(batch::status(app)));
+    }
+    if ui.get("saveStatus").and_then(Value::as_bool) == Some(true) {
+        if fields.len() != 1 {
+            return Some(Err("saveStatus must be sent on its own".into()));
+        }
+        return Some(Ok(save_images::status(app)));
+    }
+    if app.raw_open_batch.is_some() {
+        return Some(Err("RAW images are still opening".into()));
+    }
+    if ["commit", "cancel", "done", "saveImages"].iter().filter(|k| ui.get(**k).is_some_and(|v| v != &Value::Bool(false))).count() > 1 {
+        return Some(Err("Camera Raw finish actions must be sent separately".into()));
     }
     if ui.get("commit").and_then(Value::as_bool) == Some(true) && ui.get("cancel").and_then(Value::as_bool) == Some(true) {
         return Some(Err("Camera Raw cannot commit and cancel together".into()));
@@ -873,6 +1003,14 @@ pub fn menu(app: &mut ImagenorApp, ctx: &egui::Context, id: &str, params: &Value
             }
             return Some(run(app));
         }
+    }
+    if app.raw_save_images.is_some() && ["commit", "done"].iter().any(|k| ui.get(*k) == Some(&Value::Bool(true))) {
+        return Some(Err("Stop Saving or wait for it to finish before opening or finishing RAW images".into()));
+    }
+    if let Some(options) = ui.get("saveImages")
+        && let Err(e) = save_images::validate(app, options)
+    {
+        return Some(Err(e));
     }
     let was_closed = app.camera_raw.is_none();
     let previous_view = app.ui.camera_raw_scope.clone();
@@ -893,14 +1031,21 @@ fn menu_update(app: &mut ImagenorApp, ctx: &egui::Context, ui: &Value) -> Option
     // Stage both filter and presentation updates. No texture, preference or dialog mutation
     // occurs until every part of the request has passed validation.
     let d = app.camera_raw.as_ref()?;
-    let mut next_params = d.params.clone();
+    let mut plan = match batch::prepare(d, &app.ui, ui) {
+        Ok(p) => p,
+        Err(e) => return Some(Err(e)),
+    };
+    let mut next_params = plan.current().params.clone();
     if let Some(set) = ui.get("set") {
         if !set.is_object() {
             return Some(Err("bad Camera Raw settings: expected an object".into()));
         }
-        let mut cur = serde_json::to_value(&d.params).unwrap_or(json!({}));
+        let mut cur = serde_json::to_value(&next_params).unwrap_or(json!({}));
         if let (Value::Object(c), Value::Object(s)) = (&mut cur, set) {
             for (k, v) in s {
+                if matches!(k.as_str(), "select" | "show") && plan.is_filmstrip() {
+                    continue;
+                }
                 if !c.contains_key(k) {
                     return Some(Err(format!("unknown Camera Raw setting {k}")));
                 }
@@ -911,7 +1056,7 @@ fn menu_update(app: &mut ImagenorApp, ctx: &egui::Context, ui: &Value) -> Option
             Ok(p) => p,
             Err(e) => return Some(Err(format!("bad Camera Raw settings: {e}"))),
         };
-        if let Err(e) = next_params.validate_changes(&d.original) {
+        if let Err(e) = next_params.validate_changes(&plan.original().params) {
             return Some(Err(format!("bad Camera Raw settings: {e}")));
         }
     }
@@ -937,6 +1082,12 @@ fn menu_update(app: &mut ImagenorApp, ctx: &egui::Context, ui: &Value) -> Option
             None => return Some(Err("demosaic must be ahd, mhc or bilinear".into())),
         },
     };
+    if let Err(e) = plan.finish(&next_params, demosaic) {
+        return Some(Err(e));
+    }
+    if let Err(e) = batch::install(app, ctx, plan) {
+        return Some(Err(e));
+    }
     let d = app.camera_raw.as_mut()?;
     if let (Some(m), Some(raw)) = (demosaic, d.raw_open.as_mut()) {
         raw.demosaic = m;
@@ -944,7 +1095,11 @@ fn menu_update(app: &mut ImagenorApp, ctx: &egui::Context, ui: &Value) -> Option
     if let Some(view) = navigation {
         app.ui.camera_raw_preview = view;
     }
-    if d.params.point_curve != next_params.point_curve {
+    if d.params.point_curve != next_params.point_curve
+        || d.params.point_curve_red != next_params.point_curve_red
+        || d.params.point_curve_green != next_params.point_curve_green
+        || d.params.point_curve_blue != next_params.point_curve_blue
+    {
         d.curve_state = Default::default();
     }
     if d.params != next_params {
@@ -979,6 +1134,12 @@ fn menu_update(app: &mut ImagenorApp, ctx: &egui::Context, ui: &Value) -> Option
         cancel(app);
         return Some(Ok(json!({"cancelled": true})));
     }
+    if ui.get("done").and_then(Value::as_bool) == Some(true) {
+        return Some(batch::done(app));
+    }
+    if let Some(options) = ui.get("saveImages") {
+        return Some(save_images::start(app, options));
+    }
     if ui.get("commit").and_then(Value::as_bool) == Some(true) {
         return Some(commit(app));
     }
@@ -1006,7 +1167,11 @@ fn load_settings(app: &mut ImagenorApp) -> Result<Value, String> {
         let mut next = d.params.clone();
         let report = imagenor_io::camera_raw_xmp::load(&mut next, &bytes).map_err(|e| format!("{file}: {e}"))?;
         next.validate_changes(&d.original).map_err(|e| format!("{file}: {e}"))?;
-        if d.params.point_curve != next.point_curve {
+        if d.params.point_curve != next.point_curve
+            || d.params.point_curve_red != next.point_curve_red
+            || d.params.point_curve_green != next.point_curve_green
+            || d.params.point_curve_blue != next.point_curve_blue
+        {
             d.curve_state = Default::default();
         }
         if d.params != next {
@@ -1014,6 +1179,7 @@ fn load_settings(app: &mut ImagenorApp) -> Result<Value, String> {
             d.dirty = true;
             d.params = next;
         }
+        batch::publish(d)?;
         app.ui.status_error = false;
         app.ui.status = if report.ignored.is_empty() {
             crate::i18n::fmt(tl!("Loaded Camera Raw settings from {file}"), &[("file", &file)])
@@ -1037,6 +1203,9 @@ fn report_file_error(app: &mut ImagenorApp, r: Result<Value, String>) {
 const RAW_UNDO_LIMIT: usize = 40;
 
 fn remember_edit(d: &mut CameraRawDialog) {
+    if d.filmstrip.is_some() {
+        return;
+    }
     if d.undo.len() == RAW_UNDO_LIMIT {
         d.undo.remove(0);
     }
@@ -1045,6 +1214,9 @@ fn remember_edit(d: &mut CameraRawDialog) {
 }
 
 fn undo_edit(d: &mut CameraRawDialog) -> bool {
+    if d.filmstrip.is_some() {
+        return batch::history(d, false);
+    }
     let Some(prev) = d.undo.pop() else { return false };
     d.redo.push(d.params.clone());
     if d.params.point_curve != prev.point_curve {
@@ -1057,6 +1229,9 @@ fn undo_edit(d: &mut CameraRawDialog) -> bool {
 }
 
 fn redo_edit(d: &mut CameraRawDialog) -> bool {
+    if d.filmstrip.is_some() {
+        return batch::history(d, true);
+    }
     let Some(next) = d.redo.pop() else { return false };
     d.undo.push(d.params.clone());
     if d.params.point_curve != next.point_curve {
@@ -1078,6 +1253,10 @@ fn history_keys(d: &mut CameraRawDialog, ctx: &egui::Context) {
 }
 
 fn commit(app: &mut ImagenorApp) -> Result<Value, String> {
+    if app.camera_raw.as_ref().is_some_and(|d| d.filmstrip.is_some()) {
+        return batch::open_selected(app);
+    }
+
     let d = app.camera_raw.as_ref().ok_or(tl!("Camera Raw isn't open"))?;
     let result = match d.target {
         Target::NewFilter => {
@@ -1208,11 +1387,7 @@ fn curve_editor(ui: &mut egui::Ui, p: &mut CameraRaw, dirty: &mut bool, state: &
 }
 
 pub fn show(app: &mut ImagenorApp, ctx: &egui::Context) {
-    if app.camera_raw.is_none()
-        && let Some(raw) = app.pending_raw_open.take()
-        && let Err(e) = open_raw(app, ctx, raw)
-    {
-        // The document stays open, developed with the defaults.
+    if let Err(e) = batch::open_pending(app, ctx) {
         app.ui.status = e;
         app.ui.status_error = true;
     }
@@ -1247,11 +1422,12 @@ pub fn show(app: &mut ImagenorApp, ctx: &egui::Context) {
 impl CameraRawDialog {
     /// "Camera Raw (name)" for the open-time dialog, "Camera Raw Filter (layer)" otherwise.
     fn window_title(&self) -> String {
-        if self.target == Target::OpenRaw {
+        let title = if self.target == Target::OpenRaw {
             crate::i18n::fmt(tl!("Camera Raw ({name})"), &[("name", &self.layer_name)])
         } else {
             crate::i18n::fmt(tl!("Camera Raw Filter ({layer})"), &[("layer", &self.layer_name)])
-        }
+        };
+        format!("{title}{}", batch::title_suffix(self))
     }
 }
 
@@ -1262,9 +1438,18 @@ fn draw(app: &mut ImagenorApp, ctx: &egui::Context, own_window: bool) {
     let screen = ctx.content_rect();
     let current_display = app.session.active().and_then(|st| app.session.color.canvas_display(&st.doc).ok());
     let mut action: Option<&str> = None;
+    let mut strip_click = None;
+    let can_paste = app.ui.camera_raw_copied.is_some();
+    let can_previous = app.ui.camera_raw_previous.is_some();
+    let save_progress = save_images::progress(app);
+    let save_summary = save_images::summary(app);
+    let writer_available = app.services.write.is_some();
+    let save_available = !imagenor_engine::file_cmds::raw_save_formats().is_empty();
     egui::Area::new(egui::Id::new("camera-raw-dialog")).order(egui::Order::Foreground).fixed_pos(screen.min).show(ctx, |ui| {
         let Some(d) = app.camera_raw.as_mut() else { return };
-        history_keys(d, ctx);
+        if d.settings_picker.is_none() && d.save_prompt.is_none() {
+            history_keys(d, ctx);
+        }
         let pointer = ctx.input(|i| i.pointer.primary_down());
         if pointer && d.edit_origin.is_none() {
             d.edit_origin = Some(d.params.clone());
@@ -1298,7 +1483,15 @@ fn draw(app: &mut ImagenorApp, ctx: &egui::Context, own_window: bool) {
         let body = ERect::from_min_max(pos2(full.left(), title.bottom()), pos2(full.right(), full.bottom() - footer_h));
         let scope = &mut app.ui.camera_raw_scope;
         // Clip both pixels and scope overlays before painting the settings dock/footer.
-        let preview_body = ERect::from_min_max(body.min, pos2((body.right() - PANEL_W).max(body.left() + 1.0), body.bottom()));
+        let strip_width = batch::width(d);
+        if strip_width > 0.0 {
+            let (click, settings) =
+                batch::paint_strip(d, ui, ERect::from_min_max(body.min, pos2(body.left() + strip_width, body.bottom())), can_paste, can_previous);
+            strip_click = click;
+            action = settings.or(action);
+        }
+        let preview_body =
+            ERect::from_min_max(pos2(body.left() + strip_width, body.top()), pos2((body.right() - PANEL_W).max(body.left() + 1.0), body.bottom()));
         let view = ERect::from_min_max(
             preview_body.min + vec2(16.0, 16.0),
             pos2((preview_body.right() - 16.0).max(preview_body.left() + 17.0), (preview_body.bottom() - 48.0).max(preview_body.top() + 17.0)),
@@ -1345,6 +1538,11 @@ fn draw(app: &mut ImagenorApp, ctx: &egui::Context, own_window: bool) {
         let mut props = ui.new_child(egui::UiBuilder::new().max_rect(right.shrink2(vec2(14.0, 10.0))));
         // This header is outside the settings scroll area and follows the same Before/After
         // selector as the texture. Both derive from the same completed preview revision.
+        action = batch::settings_menu(&mut props, d, can_paste, can_previous).or(action);
+        batch::sidecar_note(&mut props, d);
+        if let Some((label, details, error)) = &save_summary {
+            props.label(egui::RichText::new(label).color(if *error { t.danger } else { t.text_faint })).on_hover_text(details);
+        }
         super::camera_raw_scope_ui::header(&mut props, d, scope);
         d.scope.alt_tone = None;
         let mut dirty = false;
@@ -1470,11 +1668,33 @@ fn draw(app: &mut ImagenorApp, ctx: &egui::Context, own_window: bool) {
         if let Some(role) = widgets::dialog_buttons(
             &mut fu,
             &[
-                widgets::DialogButton::new(widgets::ButtonRole::Default, ok_label, 90.0),
+                widgets::DialogButton::new(widgets::ButtonRole::Default, ok_label, 90.0).enabled(save_progress.is_none()),
                 widgets::DialogButton::new(widgets::ButtonRole::Cancel, tl!("Cancel"), 90.0),
             ],
         ) {
             action = Some(if role == widgets::ButtonRole::Default { "ok" } else { "cancel" });
+        }
+        if d.filmstrip.is_some() {
+            if fu
+                .add_enabled(save_progress.is_none() && writer_available && batch::done_available(d), egui::Button::new("Done"))
+                .on_hover_text("Save settings beside the original RAW files")
+                .clicked()
+            {
+                action = Some("done");
+            }
+            match save_progress {
+                Some((fraction, stopping)) => {
+                    if fu.add_enabled(!stopping, egui::Button::new(if stopping { "Stopping…" } else { "Stop Saving" })).clicked() {
+                        action = Some("stop_saving");
+                    }
+                    fu.label(format!("Saving {:.0}%", fraction * 100.0));
+                }
+                None => {
+                    if fu.add_enabled(save_available, egui::Button::new("Save Images…")).on_hover_text("Save selected RAW images to folders").clicked() {
+                        action = Some("save_images");
+                    }
+                }
+            }
         }
         fu.add_space(12.0);
         widgets::checkbox(&mut fu, &mut d.show_before, tl!("Before (Y)"));
@@ -1494,14 +1714,28 @@ fn draw(app: &mut ImagenorApp, ctx: &egui::Context, own_window: bool) {
             remember_edit(d);
             d.params = edited;
         }
+        if !pointer && let Err(e) = batch::publish(d) {
+            app.ui.status = e;
+            app.ui.status_error = true;
+        }
+        if d.settings_picker.is_none() && d.save_prompt.is_none() {
+            action = batch::keys(d, ctx).or(action);
+        }
     });
+    if let Some(click) = strip_click
+        && let Err(e) = batch::click(app, ctx, click)
+    {
+        app.ui.status = e;
+        app.ui.status_error = true;
+    }
     super::camera_raw_scope_ui::persist(app, ctx);
-    if ctx.input(|i| i.key_pressed(egui::Key::Y))
+    if !batch::subdialog_open(app)
+        && ctx.input(|i| i.key_pressed(egui::Key::Y))
         && let Some(d) = app.camera_raw.as_mut()
     {
         d.show_before = !d.show_before;
     }
-    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+    if !batch::subdialog_open(app) && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
         action = Some("cancel");
     }
     match action {
@@ -1519,12 +1753,22 @@ fn draw(app: &mut ImagenorApp, ctx: &egui::Context, own_window: bool) {
             let r = load_settings(app);
             report_file_error(app, r);
         }
-        _ => {}
+        Some("stop_saving") => save_images::stop(app),
+        Some(other) => {
+            if let Err(e) = batch::action(app, ctx, other) {
+                app.ui.status = e;
+                app.ui.status_error = true;
+            }
+        }
+        None => {}
     }
+    batch::show_picker(app, ctx);
+    save_images::show(app, ctx);
 }
 
 #[cfg(test)]
 mod tests {
+    mod priority_tests;
     use super::*;
 
     #[test]
@@ -1640,11 +1884,11 @@ mod tests {
         d.dirty = true;
         d.request_render(&ctx);
         finish_worker(d, &ctx);
-        assert_eq!(d.preview_revision, revision + 1);
+        assert_eq!(d.preview_revision, revision, "obsolete settings are not published");
         assert!(d.dirty, "the newer settings are still to be developed");
         d.request_render(&ctx);
         finish_worker(d, &ctx);
-        assert_eq!(d.preview_revision, revision + 2);
+        assert_eq!(d.preview_revision, revision + 1);
         let (from_worker, histogram) = (d.processed.clone(), d.after_histogram.channels);
         d.render(&ctx);
         assert_eq!(d.processed, from_worker, "the worker develops exactly what the UI thread does");
@@ -2066,7 +2310,8 @@ mod tests {
                     path: None,
                     bytes: None,
                     developed_with: Default::default(),
-                    demosaic: Default::default()
+                    demosaic: Default::default(),
+                    revision: 0
                 }
             )
             .is_err()
@@ -2141,3 +2386,12 @@ mod tests {
 #[cfg(test)]
 #[path = "camera_raw_identity_tests.rs"]
 mod identity_tests;
+
+#[cfg(test)]
+#[path = "camera_raw_cancel_ui_tests.rs"]
+mod cancellation_tests;
+
+/// Camera Raw file-operation completions, routed by job identity.
+pub fn on_job_event(app: &mut ImagenorApp, e: &imagenor_engine::jobs::JobEvent) -> bool {
+    save_images::on_event(app, e) || on_redevelop_event(app, e)
+}

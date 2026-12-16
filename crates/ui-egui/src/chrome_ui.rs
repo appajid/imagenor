@@ -119,7 +119,7 @@ fn status_info_text_with_units(doc: &Document, key: &str, tool: &str, profile: &
     }
 }
 
-fn profile_name(doc: &Document) -> String {
+pub(crate) fn profile_name(doc: &Document) -> String {
     let mode = crate::canvas::mode_label(doc);
     let Some(bytes) = doc.icc_profile.as_ref() else {
         return crate::i18n::fmt(tl!("Untagged {mode}"), &[("mode", tl!(mode))]);

@@ -485,6 +485,7 @@ pub fn translate(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let mask_target = p.get("target").and_then(Value::as_str) == Some("mask");
     let before = s.active().ok_or(EngineError::NoDocument)?.doc.clone();
+    let mut shift = (0_i32, 0_i32);
     let ids = s.edit("Move", |doc, _| {
         let (alone, rest): (Vec<LayerId>, Vec<LayerId>) = roots.iter().partition(|id| mask_target && doc.layer(**id).is_some_and(moves_mask_alone));
         let mut ids = move_targets(doc, &rest);
@@ -493,6 +494,7 @@ pub fn translate(s: &mut Session, p: &Value) -> Result<Value> {
         }
         let moves: Vec<_> = ids.iter().map(|&id| (id, dx, dy)).collect();
         move_layers(doc, &before, &moves)?;
+        let moved_whole = ids.clone();
         for id in alone {
             let locks = doc.effective_locks(id);
             let l = doc.layer_mut(id).ok_or(EngineError::NoLayer(id))?;
@@ -504,17 +506,18 @@ pub fn translate(s: &mut Session, p: &Value) -> Result<Value> {
             }
             ids.push(id);
         }
-        // A board moved past any canvas edge grows the canvas, as a new one does (#1531, #3070).
-        if ids.iter().any(|id| doc.layer(*id).is_some_and(|l| l.artboard().is_some())) {
-            crate::artboard_cmds::fit_canvas(doc);
-        }
-        // The Move tool carries the selection along when it moves several layers whole, as
-        // Photoshop does (#7538): one step, so Undo takes both back.
+        // Carry the selection before growth, so the same origin shift reaches it and its layer.
         if carry {
             doc.selection = doc.selection.as_ref().map(|sel| shift_surface(sel, dx, dy));
         }
+        if ids.iter().any(|id| doc.layer(*id).is_some_and(|layer| layer.artboard().is_some())) {
+            shift = crate::artboard_cmds::fit_canvas_shift(doc);
+        }
+        let loose = crate::artboard_cmds::fit_canvas_for_moved_layers(doc, &moved_whole);
+        shift = (shift.0.saturating_add(loose.0), shift.1.saturating_add(loose.1));
         Ok(ids)
     })?;
+    crate::artboard_cmds::follow_shift(s, shift);
     note_damage(s, &before, &ids);
     Ok(Value::Null)
 }
@@ -1489,10 +1492,53 @@ fn lock_layers(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn rename_layer(s: &mut Session, p: &Value) -> Result<Value> {
-    let name = p.get("name").and_then(Value::as_str).filter(|n| !n.trim().is_empty()).ok_or_else(|| bad("layer.renameLayer", "missing `name`"))?.to_string();
-    let id = crate::commands::layer_param(s, p)?;
+    const ID: &str = "layer.renameLayer";
+    let name = p.get("name").and_then(Value::as_str).filter(|n| !n.trim().is_empty()).ok_or_else(|| bad(ID, "missing `name`"))?.to_string();
+    let ids = match p.get("layers") {
+        None | Some(Value::Null) => vec![crate::commands::layer_param(s, p)?],
+        Some(Value::Array(list)) => {
+            let doc = &s.active().ok_or(EngineError::NoDocument)?.doc;
+            if list.len() > 100_000 {
+                return Err(bad(ID, "too many layers to rename at once"));
+            }
+            let mut ids = Vec::with_capacity(list.len());
+            let mut seen = std::collections::BTreeSet::new();
+            for v in list {
+                let id = LayerId(v.as_u64().ok_or_else(|| bad(ID, "`layers` lists layer ids"))?);
+                doc.layer(id).ok_or(EngineError::NoLayer(id))?;
+                if seen.insert(id) {
+                    ids.push(id);
+                }
+            }
+            if ids.is_empty() {
+                return Err(bad(ID, "`layers` is empty"));
+            }
+            ids
+        }
+        Some(_) => return Err(bad(ID, "`layers` must be a list of layer ids")),
+    };
+    let number = match p.get("number") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return Err(bad(ID, "`number` must be true or false")),
+    };
+    let start = match p.get("start") {
+        None | Some(Value::Null) => 1,
+        Some(v) => v.as_u64().filter(|n| *n <= 999_999_999).ok_or_else(|| bad(ID, "`start` must be a whole number from 0 to 999999999"))?,
+    };
+    let digits = match p.get("digits") {
+        None | Some(Value::Null) => 3,
+        Some(v) => v.as_u64().filter(|n| (1..=9).contains(n)).and_then(|n| usize::try_from(n).ok()).ok_or_else(|| bad(ID, "`digits` must be from 1 to 9"))?,
+    };
+    if ids.len().checked_mul(name.len().saturating_add(32)).is_none_or(|bytes| bytes > 64 * 1024 * 1024) {
+        return Err(bad(ID, "renamed layer names would exceed 64 MiB"));
+    }
+    let names: Vec<(LayerId, String)> =
+        ids.iter().zip(start..).map(|(id, n)| (*id, if number { format!("{name} {n:0digits$}") } else { name.clone() })).collect();
     s.edit("Rename Layer", |doc, _| {
-        doc.layer_mut(id).ok_or(EngineError::NoLayer(id))?.name = name;
+        for (id, name) in &names {
+            doc.layer_mut(*id).ok_or(EngineError::NoLayer(*id))?.name.clone_from(name);
+        }
         Ok(())
     })?;
     Ok(Value::Null)
@@ -1800,7 +1846,15 @@ pub fn specs() -> Vec<CommandSpec> {
             has_layer,
             lock_layers
         ),
-        spec!("layer.renameLayer", "Rename Layer", &["Layer"], None, r##"{"layer":id?,"name":str}"##, has_layer, rename_layer),
+        spec!(
+            "layer.renameLayer",
+            "Rename Layer",
+            &["Layer"],
+            None,
+            r##"{"layer":id?,"layers":[id]?,"name":str,"number":bool=false,"start":0..999999999=1,"digits":1..9=3}"##,
+            has_layer,
+            rename_layer
+        ),
     ]
 }
 

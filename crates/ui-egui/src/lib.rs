@@ -49,6 +49,7 @@ mod camera_raw_detail_ui;
 mod camera_raw_preview_ui;
 mod camera_raw_scope_ui;
 pub mod camera_raw_ui;
+pub(crate) mod camera_raw_workspace;
 pub mod canvas;
 pub mod canvas_autoscroll;
 mod canvas_popup;
@@ -173,6 +174,8 @@ pub mod parity;
 pub mod patch_preview;
 pub(crate) mod pattern_fill_ui;
 pub mod pattern_preview;
+pub mod pdf_options_ui;
+pub mod pen_barrel;
 pub mod perspective_crop_ui;
 pub mod perspective_ui;
 pub mod pixel_grid;
@@ -183,6 +186,7 @@ pub mod preset_files_ui;
 pub mod preset_panels;
 pub mod press_menu;
 mod pressure_curve_ui;
+mod profile_import_ui;
 pub mod props_layout;
 pub mod proxy;
 pub mod puppet_ui;
@@ -240,6 +244,7 @@ pub(crate) mod tool_memory;
 mod tool_reset;
 mod tool_shortcuts;
 pub mod touch_twins;
+mod transform_clip;
 pub mod transform_fx;
 pub mod transform_tex;
 pub mod transform_tool;
@@ -276,17 +281,18 @@ pub use file_open::OsEvent;
 pub use state::{Tool, UiState};
 
 /// The error a save gets while another save waits on its format prompt.
-pub(crate) const SAVE_OPTIONS_OPEN: &str = "Answer the TIFF, Targa, DDS or JPEG Options before starting another save";
+pub(crate) const SAVE_OPTIONS_OPEN: &str = "Answer the TIFF, Targa, DDS, JPEG or PDF Options before starting another save";
 
 /// The format answers a save takes instead of asking: the Targa bits per pixel (`"tgaBits"`),
 /// the DDS options (`"ddsCompression"`, `"ddsMipmaps"`) and JPEG Options (`"quality"` 0–12,
 /// `"jpegFormat"`). `None` asks in Save As and takes the default in automation saves, which never
 /// prompt.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct FormatChoices {
     pub tga_bits: Option<imagenor_io::TgaBits>,
     pub dds: Option<imagenor_io::DdsOptions>,
     pub jpeg: Option<jpeg_options_ui::JpegChoice>,
+    pub pdf: Option<imagenor_engine::file_cmds::PdfParams>,
 }
 
 impl FormatChoices {
@@ -296,6 +302,7 @@ impl FormatChoices {
             tga_bits: targa_options_ui::bits_param(params, cmd)?,
             dds: dds_options_ui::options_param(params, cmd)?,
             jpeg: jpeg_options_ui::choice_param(params, cmd)?,
+            pdf: pdf_options_ui::params_param(params, cmd)?,
         })
     }
 
@@ -306,11 +313,12 @@ impl FormatChoices {
             tga_bits: targa_options_ui::bits_param(params, cmd)?,
             dds: dds_options_ui::options_param(params, cmd)?,
             jpeg: jpeg_options_ui::recorded_choice(params, cmd)?,
+            pdf: pdf_options_ui::params_param(params, cmd)?,
         })
     }
 
     /// The export settings with these answers applied.
-    pub fn apply(self, settings: ExportSettings) -> ExportSettings {
+    pub fn apply(&self, settings: ExportSettings) -> ExportSettings {
         let settings = ExportSettings { tga_bits: self.tga_bits.or(settings.tga_bits), dds: self.dds.unwrap_or(settings.dds), ..settings };
         match self.jpeg {
             Some(j) => j.apply(settings),
@@ -319,7 +327,7 @@ impl FormatChoices {
     }
 
     /// Adds the answers to a recorded save step.
-    pub(crate) fn record(self, step: &mut Value) {
+    pub(crate) fn record(&self, step: &mut Value) {
         if let Some(bits) = self.tga_bits {
             step["tgaBits"] = bits.bits().into();
         }
@@ -328,6 +336,9 @@ impl FormatChoices {
         }
         if let Some(j) = self.jpeg {
             j.record(step);
+        }
+        if let Some(pdf) = &self.pdf {
+            pdf.record(step);
         }
     }
 }
@@ -339,6 +350,9 @@ pub type ImportFn = Box<dyn Fn(&str, &[u8], &imagenor_io::ImportOptions) -> Resu
 pub struct ExportSettings {
     /// JPEG quality 1–100 (None = codec default).
     pub jpeg_quality: Option<u8>,
+    /// JPEG chroma sampling: `true` is 4:2:0, `false` keeps full 4:4:4 colour detail.
+    /// Export As keeps full chroma above quality 50 so saturated text and graphics stay sharp.
+    pub jpeg_chroma_subsampling: bool,
     /// JPEG Options › Format Options: baseline, baseline optimized or progressive.
     pub jpeg_format: imagenor_codecs::JpegFormat,
     /// WebP: lossless (VP8L) rather than lossy (VP8 at [`Self::webp_quality`]).
@@ -377,12 +391,14 @@ pub struct ExportSettings {
     /// Read and embed the files linked smart objects name ([`imagenor_io::ExportOptions::read_linked_files`]).
     /// Off for automation saves, which are granted only their target.
     pub read_linked_files: bool,
+    pub pdf: imagenor_io::PdfOptions,
 }
 
 impl Default for ExportSettings {
     fn default() -> Self {
         ExportSettings {
             jpeg_quality: None,
+            jpeg_chroma_subsampling: true,
             jpeg_format: imagenor_codecs::JpegFormat::Baseline,
             webp_lossless: true,
             webp_quality: None,
@@ -397,6 +413,7 @@ impl Default for ExportSettings {
             document_path: None,
             pcraft_cache: None,
             read_linked_files: true,
+            pdf: imagenor_io::PdfOptions::default(),
         }
     }
 }
@@ -409,6 +426,7 @@ impl ExportSettings {
         if let Some(q) = self.jpeg_quality {
             opts.encode.jpeg_quality = q;
         }
+        opts.encode.jpeg_chroma_subsampling = self.jpeg_chroma_subsampling;
         opts.encode.jpeg_format = self.jpeg_format;
         opts.encode.webp_lossless = self.webp_lossless;
         if let Some(q) = self.webp_quality {
@@ -425,6 +443,7 @@ impl ExportSettings {
         opts.document_path = self.document_path.clone();
         opts.pcraft_cache = self.pcraft_cache.clone();
         opts.read_linked_files = self.read_linked_files;
+        opts.pdf = self.pdf.clone();
         opts
     }
 }
@@ -557,6 +576,8 @@ pub type WindowFrameFn = Box<dyn FnMut()>;
 pub type CaptionStyleFn = Box<dyn Fn(&egui::Context) -> CaptionStyle>;
 /// Physical right mouse button or stylus barrel button down (Windows; read for brush resize).
 pub type RightButtonDownFn = Box<dyn Fn() -> bool + Send + Sync>;
+/// Native pen side-button edge/contact report, consumed once per UI frame.
+pub type PenBarrelFn = Box<dyn FnMut() -> pen_barrel::BarrelInput>;
 
 /// Platform services injected by the app binary (file dialogs, codecs), keeping this crate free of
 /// I/O dependencies.
@@ -666,6 +687,7 @@ pub struct Services {
     pub caption_style: Option<CaptionStyleFn>,
     /// Physical right mouse button or pen barrel button currently down.
     pub right_button_down: Option<RightButtonDownFn>,
+    pub pen_barrel: Option<PenBarrelFn>,
     /// The persistent brush preset store, loading in the background (desktop; see
     /// `imagenor_engine::preset_store`). Attached to the session once it arrives; without
     /// one, brush presets are session-only unless the shell attached a store before startup.
@@ -687,7 +709,7 @@ pub struct Services {
 pub(crate) type HistJob = (DocId, u64, std::sync::mpsc::Receiver<(DocId, f64, std::sync::Arc<tone::Histograms>)>);
 
 /// The Info panel's cached sample: pixel x, y, document revision and Eyedropper Sample Size.
-type InfoSampleKey = (i32, i32, u64, u32);
+type InfoSampleKey = (imagenor_doc::DocId, i32, i32, u64, u32, u32);
 
 pub struct ImagenorApp {
     pub session: Session,
@@ -901,6 +923,9 @@ pub struct ImagenorApp {
     /// A raw file just opened interactively, waiting for the open-time Camera Raw dialog (shown
     /// on the next frame, which has the egui context).
     pub(crate) pending_raw_open: Option<camera_raw_ui::RawOpen>,
+    pub(crate) pending_raw_opens: std::collections::VecDeque<camera_raw_ui::RawOpen>,
+    pub(crate) raw_open_batch: Option<camera_raw_ui::OpenPlan>,
+    pub(crate) raw_save_images: Option<camera_raw_ui::RawSaveJob>,
     /// The open-time re-develop (or its Camera Raw step) running in the background.
     pub(crate) raw_redevelop: Option<camera_raw_ui::Redevelop>,
     /// Filter › Adaptive Wide Angle dialog (wide_angle_ui).
@@ -930,6 +955,7 @@ pub struct ImagenorApp {
     pub(crate) clone_preview: Option<crate::canvas::ClonePreviewCache>,
     /// Info panel sample cache: ((x, y, revision, Sample Size), composite RGBA).
     info_sample: Option<(InfoSampleKey, [f32; 4])>,
+    info_cmyk_sample: Option<(InfoSampleKey, Option<[f32; 4]>)>,
     /// Guide being dragged (from a ruler or with the Move tool).
     pub(crate) guide_drag: Option<rulers::GuideDrag>,
     /// Move tool marquee selecting layers (`move_box`).
@@ -996,6 +1022,7 @@ pub struct ImagenorApp {
     pub(crate) jpeg_options: Option<jpeg_options_ui::Prompt>,
     /// A save to a DDS texture parked behind the DDS Options prompt (see `dds_options_ui`).
     pub(crate) dds_options: Option<dds_options_ui::Prompt>,
+    pub(crate) pdf_options: Option<pdf_options_ui::Prompt>,
     /// Files read but not opened yet: the first waits on its profile prompt, the rest behind it
     /// (see `open_prompt`).
     pub(crate) held_opens: std::collections::VecDeque<open_prompt::Held>,
@@ -1124,6 +1151,7 @@ impl ImagenorApp {
             canvas_hover_layer: None,
             clone_preview: None,
             info_sample: None,
+            info_cmyk_sample: None,
             os_clip_sig: None,
             clip_unmirrored: true,
             clip_external: false,
@@ -1140,6 +1168,9 @@ impl ImagenorApp {
             gradient: Default::default(),
             camera_raw: None,
             pending_raw_open: None,
+            pending_raw_opens: Default::default(),
+            raw_open_batch: None,
+            raw_save_images: None,
             raw_redevelop: None,
             wide_angle: None,
             dialog_edits: Default::default(),
@@ -1167,6 +1198,7 @@ impl ImagenorApp {
             targa_options: None,
             jpeg_options: None,
             dds_options: None,
+            pdf_options: None,
             held_opens: Default::default(),
             allow_close: false,
             stylus: Default::default(),
@@ -1295,6 +1327,9 @@ impl ImagenorApp {
             }
             self.sync_mask_targets();
         }
+        if let Ok(value) = &result {
+            crate::shortcut_dispatch::warn_weak_channel_load(self, id, value);
+        }
         result
     }
 
@@ -1335,6 +1370,9 @@ impl ImagenorApp {
         }
         if let Some(r) = crate::crop_ui::intercept(self, id) {
             return r;
+        }
+        if let Some(result) = type_tool::edit_steps::intercept(self, id, &params) {
+            return result;
         }
         let t0 = gpu_canvas::now_ms();
         // The OS clipboard is read only on an explicit paste, never in the background (privacy, CPU).
@@ -1425,6 +1463,15 @@ impl ImagenorApp {
                     | "select.object"
                     | "select.loadSelection"
                     | "select.loadLuminosity"
+                    | "channel.load.slot3"
+                    | "channel.load.slot4"
+                    | "channel.load.slot5"
+                    | "channel.load.slot6"
+                    | "channel.load.slot7"
+                    | "channel.load.slot8"
+                    | "channel.load.slot9"
+                    | "channel.load.slot10"
+                    | "channel.load.slot11"
                     | "path.toSelection"
             )
             && self.session.active().is_some_and(|st| st.doc.selection.is_some())
@@ -1770,9 +1817,14 @@ impl ImagenorApp {
                 // Confirming the document's own file: ask first if another app changed it (#6596).
                 if plain_save
                     && own.as_deref() == Some(path.as_str())
-                    && let Some(r) = crate::disk_change_prompt::intercept(app, doc, &path, true, choices)
+                    && let Some(r) = crate::disk_change_prompt::intercept(app, doc, &path, true, choices.clone())
                 {
                     return r;
+                }
+                if choices.pdf.is_none() && pdf_options_ui::is_pdf_path(&path) {
+                    let copy = app.saves_copy(&path, None)?;
+                    pdf_options_ui::park(app, path.clone(), copy, "file.saveAs")?;
+                    return Ok(serde_json::json!({"path": path, "warnings": []}));
                 }
                 let r = app.save_to(path.clone(), choices)?;
                 if plain_save && own.as_deref() == Some(path.as_str()) {
@@ -1820,7 +1872,7 @@ impl ImagenorApp {
         if self.save_options_open() {
             return Err(SAVE_OPTIONS_OPEN.into());
         }
-        let r = self.write_save(path, None, choices)?;
+        let r = self.write_save(path, None, &choices)?;
         // JPEG Options are recorded only where they change something
         // ([`jpeg_options_ui::plain_save_step`]); the Targa and DDS answers as given.
         let mut step = jpeg_options_ui::plain_save_step(choices.jpeg);
@@ -1832,7 +1884,7 @@ impl ImagenorApp {
     /// Writes the Save As and journals it as a `file.saveAs` step with its path (and TIFF,
     /// Targa, DDS or JPEG answer), so an action being recorded keeps it (#2032).
     fn save_as_step(&mut self, path: String, tiff_layers: Option<bool>, choices: FormatChoices) -> Result<Value, String> {
-        let r = self.write_save(path.clone(), tiff_layers, choices)?;
+        let r = self.write_save(path.clone(), tiff_layers, &choices)?;
         let mut step = serde_json::json!({"path": path});
         if let Some(layers) = tiff_layers {
             step["tiffLayers"] = layers.into();
@@ -1850,6 +1902,7 @@ impl ImagenorApp {
         let parked = [
             self.targa_options.as_mut().map(|p| (&p.path, &mut p.record)),
             self.dds_options.as_mut().map(|p| (&p.path, &mut p.record)),
+            self.pdf_options.as_mut().map(|p| (&p.path, &mut p.record)),
             self.jpeg_options.as_mut().map(|p| (&p.path, &mut p.record)),
         ];
         if let Some((_, record)) = parked.into_iter().flatten().find(|(p, record)| p.as_str() == path && **record == "file.saveAs") {
@@ -1949,9 +2002,13 @@ impl ImagenorApp {
     /// `Some(false)` discards the layers and saves a copy. `choices` are the Targa bits per pixel
     /// (`None`: 32 with an alpha channel or transparency, else 24), the DDS options and the JPEG
     /// Options.
-    fn write_save(&mut self, path: String, tiff_layers: Option<bool>, choices: FormatChoices) -> Result<Value, String> {
+    fn write_save(&mut self, path: String, tiff_layers: Option<bool>, choices: &FormatChoices) -> Result<Value, String> {
         let copy = self.saves_copy(&path, tiff_layers)?;
-        let settings = choices.apply(ExportSettings { tiff_layers: tiff_layers.unwrap_or(ExportSettings::default().tiff_layers), ..self.save_settings() });
+        let mut settings = choices.apply(ExportSettings { tiff_layers: tiff_layers.unwrap_or(ExportSettings::default().tiff_layers), ..self.save_settings() });
+        if let Some(pdf) = &choices.pdf {
+            let request = imagenor_engine::file_cmds::PdfRequest::resolve_for_session(&self.session, pdf).map_err(|e| e.to_string())?;
+            settings.pdf = request.options_for(&self.session.active().ok_or("no document")?.doc);
+        }
         match self.write_document(path.clone(), &settings, copy)? {
             Some((path, warnings)) => Ok(serde_json::json!({"path": path, "warnings": warnings})),
             None => Ok(serde_json::json!({"path": path, "warnings": [], "pending": true, "job": self.jobs.last_started.map(|j| j.0)})),
@@ -2099,13 +2156,15 @@ impl ImagenorApp {
     /// Another app changed `doc`'s own file at `path` since the document was opened from it or
     /// last saved to it. A file that is gone, or one never stamped, counts as unchanged.
     pub(crate) fn changed_on_disk(&self, doc: imagenor_doc::DocId, path: &str) -> bool {
-        let Some((own, then)) = self.disk_stamps.get(&doc) else { return false };
+        let Some((own, then)) = self.disk_stamps.get(&doc) else {
+            return false;
+        };
         own == path && self.services.file_stamp.as_ref().and_then(|stamp| stamp(path)).is_some_and(|now| now != *then)
     }
 
     /// TIFF, Targa, DDS or JPEG Options is waiting on an answer before a save is written.
     pub(crate) fn save_options_open(&self) -> bool {
-        self.tiff_options.is_some() || self.targa_options.is_some() || self.dds_options.is_some() || self.jpeg_options.is_some()
+        self.tiff_options.is_some() || self.targa_options.is_some() || self.dds_options.is_some() || self.jpeg_options.is_some() || self.pdf_options.is_some()
     }
 
     /// Writes a save that waited on a format prompt (Targa, DDS or JPEG Options) once answered:
@@ -2160,7 +2219,11 @@ impl ImagenorApp {
         let reply = |path: &str, warnings: &[String]| json!({"path": path, "warnings": warnings});
         // Only the target is granted: a linked smart object's stored path is document data, so
         // PSD export writes that layer as pixels instead of embedding the file.
-        let settings = ExportSettings { read_linked_files: false, ..choices.apply(self.save_settings()) };
+        let mut settings = ExportSettings { read_linked_files: false, ..choices.apply(self.save_settings()) };
+        if let Some(pdf) = &choices.pdf {
+            let request = imagenor_engine::file_cmds::PdfRequest::resolve_for_session(&self.session, pdf).map_err(|e| e.to_string())?;
+            settings.pdf = request.options_for(&self.session.active().ok_or("no document")?.doc);
+        }
         // #2017: the File › Save worker path, so the encode doesn't block the frame loop.
         if self.background_jobs
             && let Some(save) = self.services.automation_save.clone()
@@ -2184,7 +2247,9 @@ impl ImagenorApp {
     }
 
     fn drain_control(&mut self, ctx: &egui::Context) {
-        let Some(rx) = self.control_rx.take() else { return };
+        let Some(rx) = self.control_rx.take() else {
+            return;
+        };
         while let Ok(req) = rx.try_recv() {
             let reply = req.reply.clone();
             if req.deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) || !req.dispatch.start() {
@@ -2388,6 +2453,11 @@ impl eframe::App for ImagenorApp {
         // After the control channel's own events (`ui.type`) join the OS's, before any widget.
         widgets::cap_text_events(&mut raw_input.events);
         self.control_click.normalize(&mut raw_input.events, cfg!(target_os = "macos"));
+        if let Some(read) = self.services.pen_barrel.as_mut() {
+            let input = read();
+            let modifiers = pen_barrel::batch_modifiers(raw_input, ctx.input(|i| i.modifiers));
+            self.stylus.barrel.apply(input, &mut raw_input.events, modifiers);
+        }
         // A pen held still is no touch screen's press-and-hold right click (stylus.rs).
         let pen_down = self.stylus.pen_contacts.observe(&raw_input.events);
         stylus::pen_hold_is_no_right_click(ctx, pen_down);
@@ -2500,6 +2570,7 @@ impl eframe::App for ImagenorApp {
         targa_options_ui::show(self, &ctx);
         jpeg_options_ui::show(self, &ctx);
         dds_options_ui::show(self, &ctx);
+        pdf_options_ui::show(self, &ctx);
         distort_ui::show(self, &ctx);
         camera_raw_ui::show(self, &ctx);
         wide_angle_ui::show(self, &ctx);
@@ -2625,7 +2696,9 @@ impl ImagenorApp {
     /// is an adjustment layer (no pixels of its own), or every colour channel is off and that mask
     /// is the picture. An alpha channel or Quick Mask wins, as the engine routes those itself.
     pub fn layer_mask_targeted(&self) -> bool {
-        let Some(st) = self.session.active() else { return false };
+        let Some(st) = self.session.active() else {
+            return false;
+        };
         let layer_mask = st.channel_view.target == imagenor_engine::channel_cmds::ChannelTarget::LayerMask;
         let composite = (st.channel_view.target == imagenor_engine::channel_cmds::ChannelTarget::Composite || layer_mask) && st.doc.quick_mask.is_none();
         let has_mask = st.active_layer.and_then(|id| st.doc.layer(id)).is_some_and(|l| l.mask.is_some());
@@ -2743,7 +2816,9 @@ impl ImagenorApp {
         let frame = layer_thumb_frame(layer, canvas, clip);
         let mut px = [0.0f32; 8];
         let img = thumb_image(frame, 64, |x, y| {
-            let Some(s) = layer.surface() else { return [0.0; 4] };
+            let Some(s) = layer.surface() else {
+                return [0.0; 4];
+            };
             let n = s.channels();
             s.read_pixel(x, y, &mut px[..n]);
             imagenor_raster::to_rgba(&s.format(), &px[..n])
@@ -2993,7 +3068,10 @@ impl ImagenorApp {
             _ => false,
         };
         if !current {
-            let comp = imagenor_compose::thumbnail(&doc, 56);
+            let proxy = imagenor_compose::thumbnail_proxy(&doc, 56);
+            let thumb_doc = proxy.as_ref().unwrap_or(&doc);
+            let (tw, th) = imagenor_compose::thumbnail_size(&doc, 56);
+            let comp = imagenor_compose::render_reduced(thumb_doc, tw, th).to_rgba8();
             let (w, h) = (comp.width as usize, comp.height as usize);
             let side = w.max(h);
             let make = |f: &dyn Fn(&[u8]) -> egui::Color32, name: &str| {
@@ -3009,10 +3087,27 @@ impl ImagenorApp {
             };
             let fmt = doc.pixel_format();
             let colors = fmt.mode.color_channels();
+            let ink_samples = (fmt.mode == imagenor_doc::ColorMode::Cmyk).then(|| {
+                let xs: Vec<_> = (0..w).map(|x| ((x as f64 + 0.5) * f64::from(thumb_doc.size.width) / w as f64) as i32).collect();
+                let ys: Vec<_> = (0..h).map(|y| ((y as f64 + 0.5) * f64::from(thumb_doc.size.height) / h as f64) as i32).collect();
+                channel_view::ink_samples(thumb_doc, &xs, &ys)
+            });
             let mut texs = vec![make(&|p| egui::Color32::from_rgb(p[0], p[1], p[2]), "composite")];
             if colors > 1 {
                 for k in 0..colors {
                     let cmyk = fmt.mode == imagenor_doc::ColorMode::Cmyk;
+                    if cmyk {
+                        let mut px = vec![egui::Color32::TRANSPARENT; side * side];
+                        let (ox, oy) = ((side - w) / 2, (side - h) / 2);
+                        for (i, ink) in ink_samples.iter().flatten().enumerate() {
+                            let byte = ((1.0 - ink[k]).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                            if let Some(p) = px.get_mut((i / w + oy) * side + i % w + ox) {
+                                *p = channel_tint(fmt.mode, k, byte, show_color);
+                            }
+                        }
+                        texs.push((format!("chan-c{k}"), egui::ColorImage::new([side, side], px)));
+                        continue;
+                    }
                     texs.push(make(
                         &|p| {
                             let rgba = [p[0], p[1], p[2], 255].map(|v| f32::from(v) / 255.0);
@@ -3136,7 +3231,9 @@ impl ImagenorApp {
         if !self.session.prefs().general.export_clipboard {
             return;
         }
-        let (Some(set), Some(clip)) = (self.services.clipboard_set_image.as_mut(), self.session.clipboard.as_ref()) else { return };
+        let (Some(set), Some(clip)) = (self.services.clipboard_set_image.as_mut(), self.session.clipboard.as_ref()) else {
+            return;
+        };
         let b = clip.bounds;
         if b.is_empty() {
             return;
@@ -3179,7 +3276,9 @@ impl ImagenorApp {
     /// it is dropped rather than pasted. Unexported internal copies survive unavailable or empty
     /// system clipboards.
     pub(crate) fn import_os_clipboard(&mut self) -> Result<bool, String> {
-        let Some(get) = self.services.clipboard_get_image.as_mut() else { return Ok(false) };
+        let Some(get) = self.services.clipboard_get_image.as_mut() else {
+            return Ok(false);
+        };
         // A read failure says nothing about the clipboard contents. Keep our editable copy and
         // its signature rather than treating the failure as an empty image.
         let image = match get() {
@@ -3225,6 +3324,9 @@ impl ImagenorApp {
 }
 
 #[cfg(test)]
+mod legacy_channel_ui_tests;
+
+#[cfg(test)]
 mod navigator_gpu_tests;
 
 #[cfg(test)]
@@ -3261,6 +3363,8 @@ mod tool_shortcut_tests;
 #[cfg(test)]
 mod pixel_aspect_tests;
 
+#[cfg(test)]
+mod transform_clip_tests;
 #[cfg(test)]
 mod transform_fx_tests;
 
@@ -3860,3 +3964,23 @@ mod browse_field_tests;
 mod options_hit_area_tests;
 #[cfg(test)]
 mod select_and_mask_button_tests;
+
+#[cfg(test)]
+mod native_cmyk_roles_tests;
+
+#[cfg(test)]
+mod native_cmyk_vector_ui_tests;
+
+mod grayscale_mode_prompt;
+
+#[cfg(test)]
+mod offcanvas_priority_ui_tests;
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod document_fonts_priority_ui_tests;
+
+mod convert_layers_filters_prompt;
+
+#[cfg(test)]
+#[path = "pen_barrel_priority_ui_tests.rs"]
+mod pen_barrel_priority_ui_tests;

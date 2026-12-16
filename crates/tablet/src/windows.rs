@@ -9,6 +9,19 @@
 #![allow(unsafe_code, clippy::upper_case_acronyms)]
 
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+struct State {
+    pointer: Option<u32>,
+    tracker: crate::barrel::Tracker,
+    repaint: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+static STATE: Mutex<State> = Mutex::new(State { pointer: None, tracker: crate::barrel::Tracker::new(), repaint: None });
+
+/// Consume edge/contact flags once per native UI frame.
+pub fn take_barrel() -> crate::barrel::Report {
+    STATE.lock().unwrap_or_else(|p| p.into_inner()).tracker.take()
+}
 
 static BARREL_DOWN: AtomicBool = AtomicBool::new(false);
 
@@ -69,8 +82,13 @@ unsafe extern "system" {
     ) -> *mut std::ffi::c_void;
     fn UnhookWindowsHookEx(hhk: *mut std::ffi::c_void) -> i32;
     fn CallNextHookEx(hhk: *mut std::ffi::c_void, n_code: i32, w_param: usize, l_param: isize) -> isize;
-    fn GetCurrentThreadId() -> u32;
     fn GetPointerPenInfo(pointer_id: u32, pen_info: *mut POINTER_PEN_INFO) -> i32;
+    fn GetPointerPenInfoHistory(pointer_id: u32, entries_count: *mut u32, pen_info: *mut POINTER_PEN_INFO) -> i32;
+}
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GetCurrentThreadId() -> u32;
 }
 
 const WH_GETMESSAGE: i32 = 3;
@@ -97,32 +115,90 @@ pub fn is_barrel_pressed(pen_flags: Option<u32>, pointer_message_flags: u32) -> 
     }
 }
 
+/// Windows returns newest first; bound the history scratch space before asking for it.
+fn pen_history(pointer_id: u32, current: POINTER_PEN_INFO) -> Vec<POINTER_PEN_INFO> {
+    let count = current.pointer_info.history_count;
+    if !(2..=256).contains(&count) {
+        return vec![current];
+    }
+    // SAFETY: this FFI output structure contains only integers, pointers and POINT values;
+    // zero initializes every field, and Windows writes at most the supplied capacity.
+    let mut frames: Vec<POINTER_PEN_INFO> = (0..count).map(|_| unsafe { std::mem::zeroed() }).collect();
+    let mut read = count;
+    // SAFETY: frames has count initialized, correctly aligned elements and lives through the
+    // call; read advertises exactly that writable capacity. No borrowed output escapes.
+    let ok = unsafe { GetPointerPenInfoHistory(pointer_id, &mut read, frames.as_mut_ptr()) };
+    if ok == 0 || read == 0 || read > count {
+        return vec![current];
+    }
+    frames.truncate(read as usize);
+    frames
+}
+
 unsafe extern "system" fn get_msg_proc(code: i32, w_param: usize, l_param: isize) -> isize {
-    if code >= 0 && l_param != 0 {
-        // SAFETY: Win32 guarantees that for code >= 0, l_param points to a valid MSG struct
-        // dispatched to this thread's message queue.
+    // PM_REMOVE only: PeekMessage(PM_NOREMOVE) must not consume the same edge repeatedly.
+    if code == 0 && w_param == 1 && l_param != 0 {
+        // SAFETY: WH_GETMESSAGE's HC_ACTION callback receives a valid MSG pointer.
         let msg = unsafe { &*(l_param as *const MSG) };
-        match msg.message {
-            WM_POINTERDOWN | WM_POINTERUPDATE => {
-                let pointer_id = (msg.w_param & 0xFFFF) as u32;
-                let pointer_message_flags = (msg.w_param >> 16) as u32;
-                // SAFETY: `pen_info` is a stack-allocated buffer initialized to zero, and `pointer_id`
-                // is the pointer identifier from the valid WM_POINTER message.
-                let pen_flags = unsafe {
+        let pointer_id = (msg.w_param & 0xFFFF) as u32;
+        let mut state = STATE.lock().unwrap_or_else(|p| p.into_inner());
+        let changed = match msg.message {
+            WM_POINTERDOWN | WM_POINTERUPDATE | WM_POINTERUP => {
+                // SAFETY: a properly sized, zero-initialized output lives through the OS call;
+                // the pointer identifier is from the message being removed on this UI thread.
+                let info = unsafe {
                     let mut info: POINTER_PEN_INFO = std::mem::zeroed();
-                    (GetPointerPenInfo(pointer_id, &mut info) != 0).then_some(info.pen_flags)
+                    (GetPointerPenInfo(pointer_id, &mut info) != 0).then_some(info)
                 };
-                let is_barrel = is_barrel_pressed(pen_flags, pointer_message_flags);
-                BARREL_DOWN.store(is_barrel, Ordering::Relaxed);
+                if let Some(info) = info {
+                    state.pointer = Some(pointer_id);
+                    let frames = pen_history(pointer_id, info);
+                    for (index, info) in frames.iter().enumerate().rev() {
+                        let flags = info.pointer_info.pointer_flags | if index == 0 { (msg.w_param >> 16) as u32 } else { 0 };
+                        let held = is_barrel_pressed(Some(info.pen_flags), flags) || info.pointer_info.button_change_type == 3;
+                        let contact = flags & 0x10000 != 0 || (index == 0 && msg.message == WM_POINTERDOWN);
+                        let tipless = info.pen_mask & 1 != 0 && info.pressure == 0;
+                        if flags & 0x8000 != 0 {
+                            state.tracker.clear();
+                        } else {
+                            state.tracker.observe(held, contact, tipless, info.pointer_info.dw_time);
+                        }
+                    }
+                    true
+                } else if state.pointer == Some(pointer_id) {
+                    let held = is_barrel_pressed(None, (msg.w_param >> 16) as u32);
+                    let contact = msg.message == WM_POINTERDOWN;
+                    state.tracker.observe(held, contact, false, msg.time);
+                    true
+                } else {
+                    false
+                }
             }
-            WM_POINTERUP | WM_POINTERLEAVE => {
-                BARREL_DOWN.store(false, Ordering::Relaxed);
+            WM_POINTERLEAVE if state.pointer == Some(pointer_id) => {
+                state.pointer = None;
+                state.tracker.leave();
+                true
             }
-            _ => {}
+            0x024C if state.pointer == Some(pointer_id) => {
+                state.pointer = None;
+                state.tracker.clear();
+                true
+            }
+            0x0008 => {
+                state.pointer = None;
+                state.tracker.clear();
+                true
+            }
+            _ => false,
+        };
+        BARREL_DOWN.store(state.tracker.held(), Ordering::Relaxed);
+        let wake = changed.then(|| state.repaint.clone()).flatten();
+        drop(state);
+        if let Some(wake) = wake {
+            wake();
         }
     }
-    // SAFETY: CallNextHookEx passes the parameters down the hook chain. MSDN notes the first
-    // parameter is ignored and can be null.
+    // SAFETY: forwarding the original hook arguments; Win32 ignores the first parameter.
     unsafe { CallNextHookEx(std::ptr::null_mut(), code, w_param, l_param) }
 }
 
@@ -135,6 +211,11 @@ pub struct Monitor {
 impl Monitor {
     /// Installs the thread-local pointer message hook on the UI thread.
     pub fn install() -> Result<Self, crate::Error> {
+        Self::install_with_repaint(|| {})
+    }
+
+    /// Wake the native event loop even for a driver click with no winit pointer event.
+    pub fn install_with_repaint(repaint: impl Fn() + Send + Sync + 'static) -> Result<Self, crate::Error> {
         // SAFETY: GetCurrentThreadId has no preconditions. SetWindowsHookExW installs
         // a thread-specific WH_GETMESSAGE hook on the calling thread's message queue
         // using our extern "system" callback.
@@ -145,6 +226,7 @@ impl Monitor {
         if hook.is_null() {
             return Err(crate::Error::Platform("SetWindowsHookExW returned null".into()));
         }
+        STATE.lock().unwrap_or_else(|p| p.into_inner()).repaint = Some(Arc::new(repaint));
         Ok(Self { hook })
     }
 }
@@ -157,6 +239,10 @@ impl Drop for Monitor {
             UnhookWindowsHookEx(self.hook);
         }
         BARREL_DOWN.store(false, Ordering::Relaxed);
+        let mut state = STATE.lock().unwrap_or_else(|p| p.into_inner());
+        state.pointer = None;
+        state.tracker.clear();
+        state.repaint = None;
     }
 }
 

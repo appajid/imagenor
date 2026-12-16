@@ -56,6 +56,8 @@ pub fn sample_stops(stops: &[(f32, [f32; 4])], t: f32) -> [f32; 4] {
 }
 
 /// Composites `color(i)` over `area` of the surface with per-pixel coverage.
+/// `on_inks` enables the Gradient tool's native CMYK blend modes (#19217).
+#[allow(clippy::too_many_arguments)]
 fn composite_area(
     s: &mut Surface,
     area: Rect,
@@ -64,11 +66,17 @@ fn composite_area(
     color: impl Fn(i32, i32) -> [f32; 4] + Sync,
     lock_transparency: bool,
     inks: Option<[f32; 4]>,
+    on_inks: bool,
 ) {
     // Composite tile by tile (in parallel on native); tiles with zero coverage are left untouched,
     // so their copy-on-write storage (and GPU residency) survives.
     let fmt = s.format();
     let n = fmt.channels();
+    let levels = match fmt.sample {
+        imagenor_color::SampleType::U8 => Some(255.0),
+        imagenor_color::SampleType::U16 => Some(65535.0),
+        _ => None,
+    };
     let tiles: Vec<Rect> = area.tiles().map(|tc| tc.rect().intersect(&area)).filter(|r| !r.is_empty()).collect();
     let src: &Surface = s;
     let work = |r: &Rect| -> Option<(Rect, Vec<f32>)> {
@@ -88,6 +96,23 @@ fn composite_area(
                 }
                 let i = ((y - r.y0) as usize * w + (x - r.x0) as usize) * n;
                 let px = &mut region[i..i + n];
+                if on_inks
+                    && let Some(levels) = levels
+                    && blend::blends_inks(blend_mode)
+                {
+                    // Blend stored 8/16-bit ink levels. Only alpha is needed from the
+                    // backdrop; avoid converting its colours to RGB just to read it.
+                    let source = color(x, y);
+                    from_rgba_into(&fmt, source, &mut enc);
+                    let inks = [enc[0], enc[1], enc[2], enc[3]].map(|v| (v.clamp(0.0, 1.0) * levels).round() / levels);
+                    let alpha = if fmt.alpha { px[4] } else { 1.0 };
+                    let (out, alpha) = blend::composite_inks(blend_mode, [px[0], px[1], px[2], px[3]], alpha, inks, source[3] * k, lock_transparency);
+                    px[..4].copy_from_slice(&out);
+                    if fmt.alpha {
+                        px[4] = alpha;
+                    }
+                    continue;
+                }
                 let d = imagenor_raster::to_rgba(&fmt, px);
                 let o = if lock_transparency { blend::composite_atop(blend_mode, d, color(x, y), k) } else { blend::composite(blend_mode, d, color(x, y), k) };
                 from_rgba_into(&fmt, o, &mut enc);
@@ -132,6 +157,7 @@ pub fn paint_gradient(
     selection: Option<&Surface>,
     lock_transparency: bool,
 ) {
+    let on_inks = s.format().mode == imagenor_color::ColorMode::Cmyk;
     composite_area(
         s,
         area,
@@ -151,6 +177,7 @@ pub fn paint_gradient(
         },
         lock_transparency,
         None,
+        on_inks,
     );
 }
 
@@ -249,6 +276,7 @@ pub fn bucket_fill_region_inks(
         src,
         lock_transparency,
         inks,
+        false,
     );
 }
 
@@ -334,3 +362,7 @@ mod tests {
         assert_eq!(s.rgba(-4, 4), [0.0; 4], "outside the region");
     }
 }
+
+#[cfg(test)]
+#[path = "gradient_cmyk_ink_blend_tests.rs"]
+mod gradient_cmyk_ink_blend_tests;

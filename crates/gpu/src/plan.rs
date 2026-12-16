@@ -1221,8 +1221,8 @@ impl<'a> Planner<'a> {
             }
         }
         for &(_, e) in &rev {
-            if let Effect::GradientOverlay { common, gradient, .. } = e {
-                l = self.paint(l, content, Cov::One, &Paint::Gradient(gradient), common.blend, common.opacity, F_GATE, clip, sb);
+            if let Effect::GradientOverlay { common, gradient, dither, .. } = e {
+                l = self.paint(l, content, Cov::One, &Paint::Gradient(gradient, *dither), common.blend, common.opacity, F_GATE, clip, sb);
             }
         }
         for &(_, e) in &rev {
@@ -1246,7 +1246,20 @@ impl<'a> Planner<'a> {
                 l = self.paint(l, content, Cov::Map(map(i, 0), 0.0), &Paint::Color(s.color.to_rgb()), s.common.blend, s.common.opacity, F_REL, clip, sb);
             }
         }
-        if let Some(s) = vstroke {
+        if let Some(mut s) = vstroke {
+            if premerge {
+                let src = self.retain(s);
+                let opaque = init(self, src, None, INIT_OPAQUE, 1.0);
+                let mut p = Pass::new(Kernel::Blend, 0);
+                p.a = Some(self.retain(w));
+                p.b = Some(opaque);
+                p.mode = layer.blend;
+                p.flags = gamma_flag(layer);
+                p.extra[3] = imagenor_compose::text_gamma(layer);
+                p.clip = Some(clip);
+                let blended = self.emit(p);
+                s = init(self, blended, Some(s), INIT_ALPHA, 1.0);
+            }
             let mut p = Pass::new(Kernel::FxInit, 0);
             p.a = Some(l);
             p.b = Some(self.retain(content));
@@ -1430,7 +1443,7 @@ impl<'a> Planner<'a> {
     fn fx_paint(&self, p: &'a FxPaint, anchor: (f64, f64)) -> Paint<'a> {
         match p {
             FxPaint::Color(c) => Paint::Color(c.to_rgb()),
-            FxPaint::Gradient(g) => Paint::Gradient(g),
+            FxPaint::Gradient(g) => Paint::Gradient(g, false),
             FxPaint::Pattern { name, id, scale } => match imagenor_doc::pattern::find(self.cx.patterns, id, name).filter(|p| p.is_paintable()) {
                 Some(pat) => Paint::Pattern(pat, placement(anchor, true, (0.0, 0.0), *scale, 0.0)),
                 None => Paint::None,
@@ -1475,7 +1488,7 @@ impl<'a> Planner<'a> {
         match paint {
             Paint::None => {}
             Paint::Color(c) => p.color = [c[0], c[1], c[2], 1.0],
-            Paint::Gradient(g) => {
+            Paint::Gradient(g, dither) => {
                 // effects::paint_fx: whole-pixel end points (fill_layout::gradient_layout).
                 let (angle, scale, offset) = imagenor_compose::fill_layout::gradient_layout(g.style, g.angle, g.scale, g.offset, sb);
                 p.params[0] = [angle, scale, if g.reverse { 1.0 } else { 0.0 }, style_index(g.style)];
@@ -1483,6 +1496,8 @@ impl<'a> Planner<'a> {
                 p.params[2][0] = offset.0;
                 p.params[2][1] = offset.1;
                 p.params[2][2] = 1.0;
+                p.params[3][0] = if *dither { 1.0 } else { 0.0 };
+                p.params[3][1] = imagenor_compose::adjustment_quantum(self.cx.depth).unwrap_or(0.0);
                 p.lut = Some(gradient_rows(g));
             }
             Paint::GlowGradient(g, gain) => {
@@ -1545,7 +1560,7 @@ impl<'a> Planner<'a> {
 enum Paint<'a> {
     None,
     Color([f32; 3]),
-    Gradient(&'a Gradient),
+    Gradient(&'a Gradient, bool),
     /// A glow's gradient with its opacity gain (`effects::paint_glow`).
     GlowGradient(&'a Gradient, f32),
     Pattern(&'a Pattern, Placement),
@@ -1637,8 +1652,10 @@ fn to_row(t: &[f32]) -> [f32; 4096] {
 /// and a CMYK document on its inks (`cmyk_channel_adjustment`), which only the CPU does.
 pub fn adjustment_on_gpu(adj: &Adjustment, mode: imagenor_color::ColorMode) -> bool {
     use imagenor_compose::adjust::{cmyk_channel_adjustment, lab_channel_adjustment};
+    // A CMYK Channel Mixer mixes inks, in any document.
     let tone_in_space =
-        matches!(adj, Adjustment::Levels { space: ToneSpace::Cmyk | ToneSpace::Lab, .. } | Adjustment::Curves { space: ToneSpace::Cmyk | ToneSpace::Lab, .. });
+        matches!(adj, Adjustment::Levels { space: ToneSpace::Cmyk | ToneSpace::Lab, .. } | Adjustment::Curves { space: ToneSpace::Cmyk | ToneSpace::Lab, .. })
+            || imagenor_compose::adjust::cmyk_mixer(adj);
     let own_channels = match mode {
         imagenor_color::ColorMode::Lab => lab_channel_adjustment(adj),
         imagenor_color::ColorMode::Cmyk => cmyk_channel_adjustment(adj),
@@ -1735,7 +1752,7 @@ pub fn adjustment_program(adj: &Adjustment, transfer: Transfer, depth: imagenor_
             p[2] = [b[4], b[5], b[6], 0.0];
             (9, p, None)
         }
-        Adjustment::ChannelMixer { matrix, monochrome } => {
+        Adjustment::ChannelMixer { matrix, monochrome, .. } => {
             // compose::adjust: 32-bit documents cut each percentage to 1/1024, count 255/512 of
             // the constant and don't clip (the shader checks F_HDR).
             let hdr = depth == imagenor_color::SampleType::F32;

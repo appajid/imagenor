@@ -56,3 +56,4 @@ imagenor-psd = { workspace = true, features = ["testgen"] }
 imagenor-raw = { workspace = true, features = ["testgen"] }
 imagenor-testkit = { workspace = true }
 proptest = { workspace = true }
+tiff = { version = "0.11", default-features = false, features = ["deflate", "lzw"] }

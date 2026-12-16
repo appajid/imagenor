@@ -463,6 +463,9 @@ pub fn reset_fields(app: &ImagenorApp, fields: &mut Map<String, Value>) {
     let schema_keys: std::collections::HashSet<String> = parse_spec(&spec).into_iter().map(|p| p.key).collect();
     fields.retain(|k, _| k.starts_with("__") || !schema_keys.contains(k));
     for p in parse_spec(&spec) {
+        if command == "select.convertToShape" && p.key != "tolerance" {
+            continue;
+        }
         if let Some(v) = default_value(app, &command, &p) {
             fields.insert(p.key, v);
         }
@@ -485,6 +488,9 @@ pub fn open(app: &mut ImagenorApp, command: &str) -> Option<u64> {
         fields.insert("__preview".into(), json!(true));
     }
     for p in parse_spec(spec.params) {
+        if command == "select.convertToShape" && p.key != "tolerance" {
+            continue;
+        }
         if let Some(v) = default_value(app, command, &p) {
             fields.insert(p.key, v);
         }
@@ -665,7 +671,7 @@ fn installed_filter(cmd: &str, key: &str) -> Option<fn(&InstalledProfile) -> boo
     use imagenor_cms::{ColorSpace, ProfileClass};
     match (cmd, key) {
         (c, "profile") if PROFILE_DIALOGS.contains(&c) => Some(|_| true),
-        ("edit.colorSettings", "workingRgb") => {
+        ("edit.colorSettings", "workingRgb" | "monitorProfile") => {
             Some(|i| i.color_space == ColorSpace::Rgb && matches!(i.class, ProfileClass::Display | ProfileClass::ColorSpace))
         }
         ("edit.colorSettings", "workingCmyk") => Some(|i| i.color_space == ColorSpace::Cmyk),
@@ -792,6 +798,9 @@ pub fn body(ui: &mut egui::Ui, f: &mut Map<String, Value>) {
         crate::select_mask_view::controls(ui, f);
     }
     for p in parse_spec(&spec) {
+        if cmd == "select.convertToShape" && p.key != "tolerance" {
+            continue;
+        }
         if zoom_center::owns(&cmd, f) && matches!(p.key.as_str(), "centerX" | "centerY") {
             if p.key == "centerX" {
                 zoom_center::row(ui, f);
@@ -876,8 +885,11 @@ pub fn body(ui: &mut egui::Ui, f: &mut Map<String, Value>) {
                     // Like Photoshop, the profile menus also list the profiles installed in the
                     // system (printer and paper profiles, press conditions), by description.
                     let lists_installed = installed_filter(&cmd, &p.key).is_some();
-                    let installed =
-                        if lists_installed { installed_choices(&cmd, &p.key, &imagenor_engine::installed_profiles::installed()) } else { Vec::new() };
+                    let installed = if lists_installed {
+                        installed_choices(&cmd, &p.key, &profile_catalog(ui.ctx(), f.get("__iccDialogId").and_then(Value::as_u64).unwrap_or(0)))
+                    } else {
+                        Vec::new()
+                    };
                     opts.extend(installed.iter().map(|(path, description)| (path.clone(), description.as_str())));
                     // Assign Profile: only what the document's colour mode can take (#4951).
                     if p.key == "profile"
@@ -1314,6 +1326,19 @@ impl FilterPreviewKey {
     }
 }
 
+fn profile_catalog(ctx: &egui::Context, dialog_id: u64) -> Vec<InstalledProfile> {
+    let generation = imagenor_engine::installed_profiles::changes();
+    let key = egui::Id::new(("ICC dialog catalog", dialog_id));
+    if let Some((seen, profiles)) = ctx.data(|d| d.get_temp::<(u64, Vec<InstalledProfile>)>(key))
+        && seen == generation
+    {
+        return profiles;
+    }
+    let profiles = imagenor_engine::installed_profiles::installed();
+    ctx.data_mut(|d| d.insert_temp(key, (generation, profiles.clone())));
+    profiles
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1357,6 +1382,7 @@ mod tests {
         let paths = |key: &str| installed_choices("edit.colorSettings", key, &installed).into_iter().map(|(path, _)| path).collect::<Vec<_>>();
         assert_eq!(paths("workingCmyk"), ["gracol.icc"]);
         assert_eq!(paths("workingRgb"), ["monitor.icc"]);
+        assert_eq!(paths("monitorProfile"), ["monitor.icc"]);
         assert_eq!(paths("workingGray"), ["gray.icc"]);
         assert!(paths("policyCmyk").is_empty() && paths("intent").is_empty());
         assert_eq!(installed_choices("edit.colorSettings", "workingCmyk", &installed)[0].1, "GRACOL.ICC", "listed by description");
@@ -2355,13 +2381,18 @@ mod tests {
         let shown = preview_document(&doc, Some(layer), "image.adjustments.curves", &params, k).unwrap();
         let full = preview_document(&doc, Some(layer), "image.adjustments.curves", &params, 1).unwrap();
         let imagenor_doc::LayerContent::Smart(full_sm) = &full.layer(layer).unwrap().content else { panic!("a smart object") };
-        let reference = imagenor_algo::resample::resize_surface(full_sm.cache.as_ref().unwrap(), 0.25, 0.25, imagenor_algo::resample::Resample::Bicubic);
+        let reference = imagenor_algo::resample::resize_surface_in_canvas(
+            full_sm.cache.as_ref().unwrap(),
+            0.25,
+            0.25,
+            imagenor_algo::resample::Resample::Bicubic,
+            imagenor_geom::Rect::from_xywh(16, 16, 16, 16),
+        );
         let imagenor_doc::LayerContent::Smart(sm) = &shown.layer(layer).unwrap().content else { panic!("a smart object") };
         assert_eq!(sm.smart_filters.len(), 1, "the preview adds the Curves smart filter");
         assert_eq!(shown.size, crate::proxy::proxy_document(&doc, k).size);
         // The 16 px square at (16, 16) is a 4 px square at (4, 4) on the proxy, not 16 px at (16, 16).
-        // Bicubic reduction blends the square's boundary with transparency; compare all alpha
-        // values with a reduced full-size result, and require opacity only in the interior.
+        // Compare against a canvas-aware reduction: the placed opaque source repeats its edge.
         for y in 0..shown.size.height as i32 {
             for x in 0..shown.size.width as i32 {
                 let expected = reference.pixel(x, y).last().copied().unwrap();

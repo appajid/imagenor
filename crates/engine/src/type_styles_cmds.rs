@@ -17,7 +17,7 @@ use imagenor_doc::{Document, LayerContent, LayerId, TextLayer, TextStyles};
 use serde_json::{Map, Value, json};
 
 use crate::commands::CommandSpec;
-use crate::type_cmds::{apply_char_props, apply_para_props, refresh_at};
+use crate::type_cmds::{apply_char_props, apply_para_props};
 use crate::{EngineError, Result, Session};
 
 const FAMILY: &str = imagenor_text::fonts::DEFAULT_FAMILY;
@@ -119,6 +119,7 @@ fn perturbed_para() -> ParagraphStyle {
     use imagenor_doc::text::{TextAlign, TextDirection};
     ParagraphStyle {
         align: TextAlign::JustifyAll,
+        composer: imagenor_doc::text::Composer::WorldReady,
         first_line_indent_pt: -1.0,
         start_indent_pt: -1.0,
         end_indent_pt: -1.0,
@@ -169,6 +170,7 @@ fn parse_attrs(cmd: &str, v: &Value) -> Result<(StyleAttrs, StyleAttrs)> {
     }
     if !friendly.is_empty() {
         let f = Value::Object(friendly.clone());
+        crate::type_cmds::check_composer(&f).map_err(|m| bad(cmd, m))?;
         let fc = touched(perturbed_char(), |st| {
             apply_char_props(st, &f);
         });
@@ -293,6 +295,7 @@ fn apply_styles(doc: &mut Document, new: &TextStyles, target: &[Target], op: Op)
     let old = doc.text_styles.clone();
     doc.text_styles = new.clone();
     let (dpi, format) = (doc.resolution_dpi, doc.pixel_format());
+    let glyph_profile = doc.icc_profile.clone();
     let ids: Vec<LayerId> = doc.walk().into_iter().filter(|(_, _, l)| matches!(l.content, LayerContent::Text(_))).map(|(_, _, l)| l.id).collect();
     let mut changed = 0;
     for id in ids {
@@ -303,7 +306,7 @@ fn apply_styles(doc: &mut Document, new: &TextStyles, target: &[Target], op: Op)
             None => restyle(t, &old, new, Some((0, 0)), Op::default()),
         };
         if did {
-            refresh_at(dpi, format, t);
+            crate::type_cmds::refresh_at_with_icc(dpi, format, glyph_profile.as_deref().map(Vec::as_slice), t);
             changed += 1;
         }
     }
@@ -518,6 +521,7 @@ fn delete(s: &mut Session, p: &Value, paragraph: bool) -> Result<Value> {
             doc.text_styles.character.retain(|d| d.id != id);
         }
         let (dpi, format) = (doc.resolution_dpi, doc.pixel_format());
+        let glyph_profile = doc.icc_profile.clone();
         let ids: Vec<LayerId> = doc.walk().into_iter().map(|(_, _, l)| l.id).collect();
         for lid in ids {
             let Some(LayerContent::Text(t)) = doc.layer_mut(lid).map(|l| &mut l.content) else { continue };
@@ -538,7 +542,7 @@ fn delete(s: &mut Session, p: &Value, paragraph: bool) -> Result<Value> {
                 }
             }
             if hit {
-                refresh_at(dpi, format, t);
+                crate::type_cmds::refresh_at_with_icc(dpi, format, glyph_profile.as_deref().map(Vec::as_slice), t);
                 n += 1;
             }
         }

@@ -14,3 +14,7 @@ bash packaging/macos/package.sh --arch aarch64
 Without an Apple Developer identity, macOS packages are ad-hoc signed and not notarized. Record that in the release notes. Windows/Linux/Intel/web artifacts require their own builds and validation; do not rename a macOS artifact for another platform.
 
 Create a draft GitHub pre-release, attach only validated files plus SHA256SUMS.txt, verify uploaded checksums and the exact source tag, then publish it. Every upload/publish needs an owner request; the initial repository and first release were explicitly requested. Preserve all source and third-party licence notices. In-app update checks remain disabled until an appropriate release policy/endpoint is separately configured. Official Pantone libraries remain unbundled.
+
+## 0.1.0-alpha.2
+
+Requested by the owner on 2026-12-17. Release notes: [0.1.0-alpha.2](releases/0.1.0-alpha.2.md). Publish the tested accumulated local source work as an explicit alpha prerelease, with source, Apple silicon macOS packages, checksums and provenance. Do not claim builds for other platforms.

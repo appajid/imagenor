@@ -9,16 +9,35 @@ use imagenor_doc::{Document, Layer, LayerContent, TextLayer};
 pub(crate) const MAX_RENDER_PIXELS: u64 = 64 * 1024 * 1024;
 
 /// Renders `t` from its model unless its ink would exceed [`MAX_RENDER_PIXELS`].
-fn render_bounded(eng: &mut imagenor_text::TextEngine, t: &mut TextLayer, dpi: f32, format: imagenor_color::PixelFormat) {
+fn render_bounded(
+    eng: &mut imagenor_text::TextEngine,
+    t: &mut TextLayer,
+    dpi: f32,
+    format: imagenor_color::PixelFormat,
+    allowance: &mut Option<(u64, u64)>,
+) -> Result<(), crate::IoError> {
     let layout = eng.layout(t, dpi);
     let warp = imagenor_text::render::layout_deform(&layout, t);
     let ink = imagenor_text::render::ink_rect_warped(&layout, &t.transform, warp.as_ref());
     if u64::from(ink.width()).saturating_mul(u64::from(ink.height())) > MAX_RENDER_PIXELS {
         t.cache = Some(imagenor_raster::Surface::new(imagenor_color::PixelFormat { alpha: true, ..format }));
-        return;
+        return Ok(());
+    }
+    if let Some((remaining, limit)) = allowance {
+        let (w, h) = (u64::from(ink.width()), u64::from(ink.height()));
+        let fmt = imagenor_color::PixelFormat { alpha: true, ..format };
+        let nx = if w == 0 { 0 } else { ((i64::from(ink.x1) - 1).div_euclid(256) - i64::from(ink.x0).div_euclid(256) + 1) as u64 };
+        let ny = if h == 0 { 0 } else { ((i64::from(ink.y1) - 1).div_euclid(256) - i64::from(ink.y0).div_euclid(256) + 1) as u64 };
+        let tiles = nx.saturating_mul(ny).saturating_mul(256 * 256).saturating_mul(fmt.bytes_per_pixel() as u64);
+        let required = tiles.saturating_add(w.saturating_mul(h).saturating_mul(16));
+        if required > *remaining {
+            return Err(crate::IoError::PixelBudget { required: limit.saturating_sub(*remaining).saturating_add(required), limit: *limit });
+        }
+        *remaining = remaining.saturating_sub(tiles);
     }
     let r = imagenor_text::render::rasterize_warped(&layout, &t.transform, format, t.antialias, warp.as_ref());
     t.cache = Some(r.surface);
+    Ok(())
 }
 
 /// Prepares the type layers of a document that was just imported:
@@ -29,13 +48,27 @@ fn render_bounded(eng: &mut imagenor_text::TextEngine, t: &mut TextLayer, dpi: f
 ///   let Photoshop re-render on open) is rendered from its model, instead of staying empty
 ///   until it is edited.
 pub(crate) fn prepare(doc: &mut Document, txt2: Option<&imagenor_text::engine_data::Value>) {
+    // With no caller budget the inner routine retains the existing renderer limits and cannot
+    // produce a PixelBudget error.
+    let _ = prepare_with_budget(doc, txt2, 0);
+}
+
+pub(crate) fn prepare_with_budget(doc: &mut Document, txt2: Option<&imagenor_text::engine_data::Value>, limit: u64) -> Result<(), crate::IoError> {
+    let mut allowance = if limit == 0 {
+        None
+    } else {
+        let held = crate::pixel_budget::document_bytes(doc);
+        crate::pixel_budget::check(held, limit)?;
+        Some((limit.saturating_sub(held), limit))
+    };
     fn visit(
         layers: &mut [Layer],
         eng: &mut imagenor_text::TextEngine,
         dpi: f32,
         format: imagenor_color::PixelFormat,
         txt2: Option<&imagenor_text::engine_data::Value>,
-    ) {
+        allowance: &mut Option<(u64, u64)>,
+    ) -> Result<(), crate::IoError> {
         for l in layers {
             match &mut l.content {
                 LayerContent::Text(t) => {
@@ -64,16 +97,17 @@ pub(crate) fn prepare(doc: &mut Document, txt2: Option<&imagenor_text::engine_da
                     }
                     imagenor_text::psd::refine_legacy_point_origin(t, dpi, eng, txt2);
                     if t.cache.is_none() {
-                        render_bounded(eng, t, dpi, format);
+                        render_bounded(eng, t, dpi, format, allowance)?;
                     }
                 }
-                LayerContent::Group(g) => visit(&mut g.children, eng, dpi, format, txt2),
+                LayerContent::Group(g) => visit(&mut g.children, eng, dpi, format, txt2, allowance)?,
                 _ => {}
             }
         }
+        Ok(())
     }
     let dpi = doc.resolution_dpi;
     let format = doc.pixel_format();
     let mut eng = imagenor_text::shared().lock().unwrap_or_else(|e| e.into_inner());
-    visit(&mut doc.layers, &mut eng, dpi, format, txt2);
+    visit(&mut doc.layers, &mut eng, dpi, format, txt2, &mut allowance)
 }

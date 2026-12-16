@@ -9,10 +9,6 @@ use crate::state::Tool;
 use crate::theme::Tokens;
 use crate::vector_ui::{enabled_stroke_width, paint_gesture};
 
-fn solid(color: [f32; 4]) -> imagenor_doc::Fill {
-    imagenor_doc::Fill::Solid(imagenor_doc::Color::rgba(color[0], color[1], color[2], color[3]))
-}
-
 /// The shape layer the options bar edits.
 struct SelectedShape {
     doc: imagenor_doc::DocId,
@@ -32,6 +28,13 @@ fn selected_shape(session: &imagenor_engine::Session) -> Option<SelectedShape> {
 }
 
 pub(crate) fn options_bar(app: &mut ImagenorApp, ui: &mut egui::Ui, tool: Tool) {
+    let native_fill = imagenor_doc::Fill::Solid(crate::vector_ui::tool_solid_color(app, false));
+    let native_stroke = imagenor_doc::Fill::Solid(crate::vector_ui::tool_solid_color(app, true));
+    let space = crate::color_picker_ui::cmyk_space(app);
+    imagenor_color::convert::with_cmyk_space(space.as_ref(), || options_bar_inner(app, ui, tool, native_fill, native_stroke));
+}
+
+fn options_bar_inner(app: &mut ImagenorApp, ui: &mut egui::Ui, tool: Tool, native_fill: imagenor_doc::Fill, native_stroke: imagenor_doc::Fill) {
     let t = Tokens::get(ui.ctx());
     let lbl = |ui: &mut egui::Ui, s: &str| {
         ui.label(egui::RichText::new(s).color(t.text_dim).size(12.0));
@@ -42,7 +45,11 @@ pub(crate) fn options_bar(app: &mut ImagenorApp, ui: &mut egui::Ui, tool: Tool) 
     let (fg, bg) = (app.session.tools.foreground, app.session.tools.background);
     let (mut has_fill, fill, stroke) = match &target {
         Some(s) => (s.fill.is_some(), s.fill.clone(), s.stroke.clone()),
-        None => (o.shape_fill, o.shape_fill.then(|| solid(fg)), (o.stroke_width > 0.0).then(|| o.shape_stroke.stroke(o.stroke_width, solid(bg)))),
+        None => (
+            o.shape_fill,
+            o.shape_fill.then(|| native_fill.clone()),
+            (o.stroke_width > 0.0).then(|| o.shape_stroke.stroke(o.stroke_width, native_stroke.clone())),
+        ),
     };
     let mut width = stroke.as_ref().map_or(0.0, |s| s.width);
     let stroke_enabled = stroke.as_ref().is_some_and(|s| s.width > 0.0);
@@ -54,7 +61,9 @@ pub(crate) fn options_bar(app: &mut ImagenorApp, ui: &mut egui::Ui, tool: Tool) 
     lbl(ui, tl!("Fill:"));
     if crate::widgets::checkbox(ui, &mut has_fill, "").changed() {
         o.shape_fill = has_fill;
-        edit = Some(json!({"fill": if has_fill { json!(fg) } else { Value::Null }}));
+        edit = Some(
+            json!({"fill": if has_fill { match &native_fill { imagenor_doc::Fill::Solid(c) => crate::vector_ui::solid_paint_param(*c), _ => json!(fg) } } else { Value::Null }}),
+        );
     }
     let fill_color = swatch(ui, fill.as_ref(), fg, tl!("Fill color"));
     lbl(ui, tl!("Stroke:"));
@@ -65,7 +74,10 @@ pub(crate) fn options_bar(app: &mut ImagenorApp, ui: &mut egui::Ui, tool: Tool) 
         if stroke.is_some() || width > 0.0 {
             let mut p = json!({"width": width});
             if stroke.is_none() {
-                p["color"] = json!(bg);
+                p["color"] = match &native_stroke {
+                    imagenor_doc::Fill::Solid(c) => crate::vector_ui::solid_paint_param(*c),
+                    _ => json!(bg),
+                };
             }
             edit = Some(json!({"stroke": p, "coalesce": key("stroke-w")}));
         }
@@ -79,7 +91,10 @@ pub(crate) fn options_bar(app: &mut ImagenorApp, ui: &mut egui::Ui, tool: Tool) 
             p["width"] = json!(3.0);
         }
         if stroke.is_none() {
-            p["color"] = json!(bg);
+            p["color"] = match &native_stroke {
+                imagenor_doc::Fill::Solid(c) => crate::vector_ui::solid_paint_param(*c),
+                _ => json!(bg),
+            };
         }
         edit = Some(json!({"stroke": p, "coalesce": change.coalesce}));
         o.shape_stroke = change.options;

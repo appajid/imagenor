@@ -13,7 +13,7 @@ fn peak_mib() -> Option<f64> {
     Some(kb / 1024.0)
 }
 
-fn main() {
+fn main() -> Result<(), String> {
     let mut args = std::env::args().skip(1);
     let n: usize = args.next().and_then(|a| a.parse().ok()).unwrap_or(4).max(1);
     let mp: f64 = args.next().and_then(|a| a.parse().ok()).unwrap_or(24.0);
@@ -34,9 +34,10 @@ fn main() {
     let levels = panorama::blend_levels(cw, ch).min(7);
     let before = peak_mib();
     let t0 = Instant::now();
-    let (px, cov) = panorama::multiband(cw, ch, &rois, &wts, levels);
+    let (px, cov) = panorama::multiband(cw, ch, &rois, &wts, levels).map_err(|e| format!("multiband: {e}"))?;
     let ms = t0.elapsed().as_secs_f64() * 1000.0;
     let peak = peak_mib().zip(before).map_or("n/a".to_string(), |(a, b)| format!("{:.0} MiB", a - b));
     println!("{n} × {sw}×{sh} ({mp} MP) RGB, canvas {cw}×{ch}, {levels} levels: {ms:.0} ms, peak +{peak} during the blend");
     std::hint::black_box((px, cov));
+    Ok(())
 }

@@ -82,7 +82,7 @@ fn stroke_param(app: &ImagenorApp) -> Value {
     }
     let mut p = o.shape_stroke.params();
     p["width"] = json!(o.stroke_width);
-    p["color"] = json!(app.session.tools.background);
+    p["color"] = solid_paint_param(tool_solid_color(app, true));
     p
 }
 
@@ -154,7 +154,7 @@ pub fn finish_shape(app: &mut ImagenorApp, tool: Tool, start: [f64; 2], end: [f6
 }
 
 fn fill_param(app: &ImagenorApp) -> Value {
-    if app.ui.tool_options.shape_fill { json!(app.session.tools.foreground) } else { Value::Null }
+    if app.ui.tool_options.shape_fill { solid_paint_param(tool_solid_color(app, false)) } else { Value::Null }
 }
 
 /// Create a shape layer from `shape.create` geometry with the options bar's fill and stroke: the
@@ -179,8 +179,8 @@ fn shape_preview(app: &ImagenorApp, tool: Tool, start: [f64; 2], end: [f64; 2], 
     };
     Some(imagenor_doc::ShapeLayer {
         path,
-        fill: o.shape_fill.then(|| solid_paint(app.session.tools.foreground)),
-        stroke: (o.stroke_width > 0.0).then(|| o.shape_stroke.stroke(o.stroke_width, solid_paint(app.session.tools.background))),
+        fill: o.shape_fill.then(|| imagenor_doc::Fill::Solid(tool_solid_color(app, false))),
+        stroke: (o.stroke_width > 0.0).then(|| o.shape_stroke.stroke(o.stroke_width, imagenor_doc::Fill::Solid(tool_solid_color(app, true)))),
         ..Default::default()
     })
 }
@@ -199,7 +199,8 @@ pub fn draw_shape_preview(app: &ImagenorApp, painter: &egui::Painter, xf: &ViewX
     }
     // This lightweight screen overlay retains the existing display-colour behaviour; document
     // rendering still goes through its format/profile path when the shape is committed.
-    crate::shape_stroke_ui::paint_shape_preview(painter, &shape);
+    let space = crate::color_picker_ui::cmyk_space(app);
+    imagenor_color::convert::with_cmyk_space(space.as_ref(), || crate::shape_stroke_ui::paint_shape_preview(painter, &shape));
     let accent = Tokens::get(painter.ctx()).accent;
     for (pts, _) in path_lines(&path, &|q| xf.to_screen(q[0] as f32, q[1] as f32)) {
         // The accent path over a dark halo: visible on any pixels (#172).
@@ -553,7 +554,7 @@ fn commit_path(app: &mut ImagenorApp, pen: &PenPath, closed: bool) {
         } else {
             let mut stroke = app.ui.tool_options.shape_stroke.params();
             stroke["width"] = json!(app.ui.tool_options.stroke_width.max(1.0));
-            stroke["color"] = json!(app.session.tools.foreground);
+            stroke["color"] = solid_paint_param(tool_solid_color(app, false));
             stroke
         };
         app.run("shape.create", json!({"kind": "path", "path": path, "fill": fill, "stroke": stroke}))
@@ -975,9 +976,25 @@ fn point_in_subpath(sp: &imagenor_doc::vector::Subpath, pt: [f64; 2]) -> bool {
 /// hits the shape path or anchor within `tol`, or any non-transparent pixel of the shape's raster surface,
 /// or point inside the shape's filled geometry.
 pub fn pick_shape_at(doc: &Document, at: [f64; 2], tol: f64) -> Option<imagenor_doc::LayerId> {
+    pick_shape_among(doc, at, tol, |_| true)
+}
+
+pub(crate) fn path_selection_pick(app: &ImagenorApp, at: [f64; 2], tol: f64) -> Option<imagenor_doc::LayerId> {
+    let st = app.session.active()?;
+    let selected = st.selected_layers();
+    pick_shape_among(&st.doc, at, tol, |id| app.ui.tool_options.path_select_all_layers || selected.contains(&id))
+}
+
+pub(crate) fn select_picked_layer(app: &mut ImagenorApp, id: imagenor_doc::LayerId) {
+    let keep = !app.ui.tool_options.path_select_all_layers
+        && app.session.active().is_some_and(|st| st.selected_layers().len() > 1 && st.selected_layers().contains(&id));
+    let _ = app.run("layer.select", if keep { json!({"layer": id.0, "mode": "add"}) } else { json!({"layer": id.0}) });
+}
+
+fn pick_shape_among(doc: &Document, at: [f64; 2], tol: f64, keep: impl Fn(imagenor_doc::LayerId) -> bool) -> Option<imagenor_doc::LayerId> {
     let (x, y) = (at[0].floor() as i32, at[1].floor() as i32);
     for (path, _, l) in doc.walk().iter().rev() {
-        if !l.visible || !(1..=path.len()).all(|n| doc.layer_at(&path[..n]).is_some_and(|a| a.visible)) {
+        if !l.visible || !keep(l.id) || !(1..=path.len()).all(|n| doc.layer_at(&path[..n]).is_some_and(|a| a.visible)) {
             continue;
         }
         let board = path.first().and_then(|i| doc.layers.get(*i)).and_then(|t| t.artboard());
@@ -1028,20 +1045,28 @@ pub fn pick_shape_at(doc: &Document, at: [f64; 2], tol: f64) -> Option<imagenor_
 }
 
 pub fn path_selection_finish(app: &mut ImagenorApp, start: [f64; 2], end: [f64; 2]) {
+    path_selection_finish_with_shift(app, start, end, false);
+}
+
+pub(crate) fn path_selection_finish_with_shift(app: &mut ImagenorApp, start: [f64; 2], end: [f64; 2], shift: bool) {
     let (dx, dy) = (end[0] - start[0], end[1] - start[1]);
     let tol = 6.0 / f64::from(app.point_zoom().max(0.01));
     if dx.abs() + dy.abs() < 0.5 {
-        let Some(st) = app.session.active() else { return };
-        if let Some(id) = pick_shape_at(&st.doc, start, tol) {
-            let _ = app.run("layer.select", json!({"layer": id.0}));
+        if let Some(id) = path_selection_pick(app, start, tol) {
+            select_picked_layer(app, id);
+        } else if app.ui.tool_options.path_select_all_layers && !shift {
+            let on_path =
+                target_path(app).is_some_and(|(_, path)| imagenor_vector::edit::hit(&path, imagenor_geom::Point::new(start[0], start[1]), tol, &[]).is_some());
+            if !on_path {
+                let _ = app.run("select.deselectLayers", json!({}));
+            }
         }
         return;
     }
-    if target_path(app).is_none() {
-        let Some(st) = app.session.active() else { return };
-        if let Some(id) = pick_shape_at(&st.doc, start, tol) {
-            let _ = app.run("layer.select", json!({"layer": id.0}));
-        }
+    if target_path(app).is_none()
+        && let Some(id) = path_selection_pick(app, start, tol)
+    {
+        select_picked_layer(app, id);
     }
     let Some((target, path)) = target_path(app) else { return };
     let _ = match target {
@@ -1310,6 +1335,11 @@ pub fn options_bar(app: &mut ImagenorApp, ui: &mut egui::Ui, tool: Tool) -> bool
     };
     let o = &mut app.ui.tool_options;
     let target = selected_shape(&app.session);
+    if tool == Tool::PathSelection {
+        lbl(ui, tl!("Select:"));
+        crate::widgets::dropdown(ui, "path-select-layers", &mut o.path_select_all_layers, &[(false, tl!("Active Layers")), (true, tl!("All Layers"))], 110.0);
+        crate::widgets::vline(ui, 22.0);
+    }
     if tool == Tool::PathSelection && target.is_none() {
         lbl(ui, if app.ui.vector_mask_target { "Drag to move the targeted vector mask" } else { tl!("Drag to move the active shape's path or the Work Path") });
         return true;
@@ -1396,6 +1426,21 @@ pub fn options_bar(app: &mut ImagenorApp, ui: &mut egui::Ui, tool: Tool) -> bool
     true
 }
 
+pub(crate) fn tool_solid_color(app: &ImagenorApp, stroke: bool) -> imagenor_color::Color {
+    use imagenor_color::{Color, ColorMode};
+    let [r, g, b, alpha] = if stroke { app.session.tools.background } else { app.session.tools.foreground };
+    if app.session.active().is_some_and(|s| s.doc.mode == ColorMode::Cmyk)
+        && let Some(c) = app.session.tools.picked_role_cmyk(usize::from(stroke))
+    {
+        return Color { mode: ColorMode::Cmyk, c, alpha };
+    }
+    Color::rgba(r, g, b, alpha)
+}
+
+pub(crate) fn solid_paint_param(color: imagenor_color::Color) -> Value {
+    if color.mode == imagenor_color::ColorMode::Cmyk { json!(color) } else { json!([color.c[0], color.c[1], color.c[2], color.alpha]) }
+}
+
 /// Whether the active layer supplies the selected-shape options.
 fn selected_shape(session: &imagenor_engine::Session) -> Option<imagenor_doc::LayerId> {
     let st = session.active()?;
@@ -1406,6 +1451,7 @@ fn selected_shape(session: &imagenor_engine::Session) -> Option<imagenor_doc::La
 // ---------------------------------------------------------------------------------------------
 // Properties (shape layers)
 
+#[cfg(test)]
 fn solid_paint(c: [f32; 4]) -> imagenor_doc::Fill {
     imagenor_doc::Fill::Solid(imagenor_doc::Color::rgba(c[0], c[1], c[2], c[3]))
 }
@@ -1441,6 +1487,11 @@ pub(crate) fn paint_gesture(ui: &egui::Ui, key: egui::Id) -> u64 {
 
 /// Properties panel for a shape layer: Appearance (fill, stroke) and live shape geometry.
 pub fn shape_properties(app: &mut ImagenorApp, ui: &mut egui::Ui, id: imagenor_doc::LayerId) {
+    let space = crate::color_picker_ui::cmyk_space(app);
+    imagenor_color::convert::with_cmyk_space(space.as_ref(), || shape_properties_inner(app, ui, id));
+}
+
+fn shape_properties_inner(app: &mut ImagenorApp, ui: &mut egui::Ui, id: imagenor_doc::LayerId) {
     if app.session.active().is_some_and(|st| {
         let locks = st.doc.effective_locks(id);
         locks.all || locks.pixels
@@ -3343,3 +3394,7 @@ mod pen_draw_tests;
 #[cfg(test)]
 #[path = "vector_paint_tests.rs"]
 mod paint_tests;
+
+#[cfg(test)]
+#[path = "path_select_layers_priority_tests.rs"]
+mod path_select_layers_priority_tests;

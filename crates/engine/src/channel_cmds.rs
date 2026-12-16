@@ -24,6 +24,8 @@ use crate::commands::CommandSpec;
 use crate::{DocState, EngineError, Result, Session};
 
 #[cfg(test)]
+mod legacy_channel_tests;
+#[cfg(test)]
 mod tests;
 
 // ---------------------------------------------------------------------------------------------
@@ -964,6 +966,9 @@ fn save_selection(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn load_selection(s: &mut Session, p: &Value) -> Result<Value> {
+    load_channel(s, p, false)
+}
+fn load_channel(s: &mut Session, p: &Value, report_weak: bool) -> Result<Value> {
     let cmd = "select.loadSelection";
     let mode = match operation(p, "operation") {
         "new" | "replace" => SelectionMode::Replace,
@@ -999,9 +1004,10 @@ fn load_selection(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let selected = s.edit(label, |doc, _| {
         doc.selection = sel::combine(doc.selection.as_ref(), &plane, doc.bounds(), mode);
-        Ok(doc.selection.is_some())
+        let weak = report_weak && doc.selection.as_ref().is_none_or(|mask| no_pixels_above_half(mask, doc.bounds()));
+        Ok((doc.selection.is_some(), weak))
     })?;
-    Ok(json!({ "selected": selected }))
+    Ok(if report_weak { json!({"selected":selected.0,"noPixelsAbove50Percent":selected.1}) } else { json!({"selected":selected.0}) })
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1385,18 +1391,58 @@ fn target_cmd(s: &mut Session, p: &Value) -> Result<Value> {
 const SLOT_KEY: &str = if cfg!(target_os = "macos") { "⌘" } else { "Ctrl+" };
 
 /// ⌘2 composite, ⌘3… colour channels then alpha channels (Photoshop CC defaults).
+fn slot_target(doc: &Document, slot: usize) -> Option<ChannelTarget> {
+    if slot == 2 {
+        return Some(ChannelTarget::Composite);
+    }
+    let index = slot.checked_sub(3)?;
+    let colors = color_count(doc);
+    let shown = if colors > 1 { colors } else { 0 };
+    if index < shown { Some(ChannelTarget::Color(index)) } else { index.checked_sub(shown).filter(|i| *i < doc.channels.len()).map(ChannelTarget::Alpha) }
+}
 fn target_slot(s: &mut Session, slot: usize) -> Result<Value> {
     let doc = &s.active().ok_or(EngineError::NoDocument)?.doc;
-    let colors = color_count(doc);
-    let shown_colors = if colors > 1 { colors } else { 0 };
-    let t = match slot {
-        2 => ChannelTarget::Composite,
-        n if n - 3 < shown_colors => ChannelTarget::Color(n - 3),
-        n if n - 3 - shown_colors < doc.channels.len() => ChannelTarget::Alpha(n - 3 - shown_colors),
-        _ => return Err(EngineError::Other(format!("no channel for {SLOT_KEY}{slot}"))),
-    };
+    let t = slot_target(doc, slot).ok_or_else(|| EngineError::Other(format!("no channel for {SLOT_KEY}{slot}")))?;
     target(s, t);
     Ok(list(s))
+}
+fn load_slot(s: &mut Session, slot: usize) -> Result<Value> {
+    let doc = &s.active().ok_or(EngineError::NoDocument)?.doc;
+    let channel = match slot_target(doc, slot) {
+        Some(ChannelTarget::Composite) => json!("composite"),
+        Some(ChannelTarget::Color(k)) => json!({"color":k}),
+        Some(ChannelTarget::Alpha(i)) => json!(i),
+        _ => return Err(EngineError::Other(format!("no channel {slot}"))),
+    };
+    load_channel(s, &json!({"channel":channel}), true)
+}
+/// Only stored tile intersections are read, including a virtual mask's default coverage.
+fn no_pixels_above_half(mask: &Surface, area: Rect) -> bool {
+    if area.is_empty() {
+        return true;
+    }
+    let tile_area = |coord: &TileCoord| {
+        let side = i64::from(imagenor_geom::TILE_SIZE);
+        let x = i64::from(coord.tx) * side;
+        let y = i64::from(coord.ty) * side;
+        let (x0, y0) = (x.max(i64::from(area.x0)), y.max(i64::from(area.y0)));
+        let (x1, y1) = ((x + side).min(i64::from(area.x1)), (y + side).min(i64::from(area.y1)));
+        (x0 < x1 && y0 < y1).then(|| Rect::new(x0 as i32, y0 as i32, x1 as i32, y1 as i32))
+    };
+    if mask.default_pixel().first().is_some_and(|v| *v > 0.5) {
+        let side = i64::from(imagenor_geom::TILE_SIZE);
+        let cols = (i64::from(area.x1) - 1).div_euclid(side) - i64::from(area.x0).div_euclid(side) + 1;
+        let rows = (i64::from(area.y1) - 1).div_euclid(side) - i64::from(area.y0).div_euclid(side) + 1;
+        let represented = mask.tiles().filter(|(coord, _)| tile_area(coord).is_some()).count() as u64;
+        if represented < (cols as u64).saturating_mul(rows as u64) {
+            return false;
+        }
+    }
+    let channels = mask.channels().max(1);
+    !mask
+        .tiles()
+        .filter_map(|(coord, _)| tile_area(coord))
+        .any(|rect| mask.read_region(rect).chunks_exact(channels).any(|p| p.first().is_some_and(|v| *v > 0.5)))
 }
 
 fn set_visible(s: &mut Session, p: &Value) -> Result<Value> {
@@ -1592,13 +1638,27 @@ fn split(s: &mut Session, p: &Value) -> Result<Value> {
     let idx = s.active_index().ok_or(EngineError::NoDocument)?;
     let doc = s.documents()[idx].doc.clone();
     let area = doc.bounds();
-    let (px, n) = native_pixels(&doc, None)?;
     let mode = edit_mode(&doc);
+    // Preserve actual process inks instead of separating an RGB preview (#9246).
+    // Unsupported stacks retain the existing composite fallback.
+    let inks = if mode == ColorMode::Cmyk { imagenor_compose::cmyk::render_cmyk(&doc, area) } else { None };
+    let (px, n) = match inks {
+        Some(buffer) => {
+            let n = doc.pixel_format().channels();
+            let expected = buffer.px.len().checked_mul(n).ok_or_else(|| bad("channel.split", "ink buffer is too large"))?;
+            let px: Vec<f32> = buffer.px.iter().flat_map(|pixel| pixel.iter().copied().take(n)).collect();
+            if px.len() != expected {
+                return Err(bad("channel.split", "ink pixel has too few channels"));
+            }
+            (px, n)
+        }
+        None => native_pixels(&doc, None)?,
+    };
     let names = color_names(mode);
     let short = |name: &str| name.chars().next().map(|c| c.to_ascii_uppercase().to_string()).unwrap_or_default();
     let mut docs: Vec<Document> = Vec::new();
     for (c, name) in names.iter().enumerate() {
-        let plane: Vec<f32> = px.chunks_exact(n).map(|p| p[c]).collect();
+        let plane: Vec<f32> = px.chunks_exact(n).map(|p| if mode == ColorMode::Cmyk { 1.0 - p[c] } else { p[c] }).collect();
         docs.push(gray_document(&format!("{}_{}", doc.name, short(name)), &doc, &plane));
     }
     for ch in &doc.channels {
@@ -1665,7 +1725,9 @@ fn merge(s: &mut Session, p: &Value) -> Result<Value> {
     let mut data = Vec::with_capacity(npx * fmt.channels());
     for i in 0..npx {
         for pl in &planes[..cc] {
-            data.push(pl[i].clamp(0.0, 1.0));
+            let tone = pl[i].clamp(0.0, 1.0);
+            // Split's grayscale documents are white paper / dark ink.
+            data.push(if mode == ColorMode::Cmyk { 1.0 - tone } else { tone });
         }
         data.push(1.0);
     }
@@ -1970,9 +2032,10 @@ pub fn specs() -> Vec<CommandSpec> {
             &serde_json::json!({"channel": "mask"})
         )),
         // ⌘⌥2 loads the image's luminosity as a selection (⌘-click on the composite channel).
-        spec!("select.loadLuminosity", "Load Luminosity", [], Some("Cmd+Alt+2"), "{}", has_doc, |s, _| load_selection(
+        spec!("select.loadLuminosity", "Load Luminosity", [], Some("Cmd+Alt+2"), "{}", has_doc, |s, _| load_channel(
             s,
-            &serde_json::json!({"channel": "composite"})
+            &serde_json::json!({"channel": "composite"}),
+            true
         )),
         spec!("channel.target.slot3", "Target Channel 3", [], Some("Cmd+3"), "{}", slot_ok::<3>, |s, _| target_slot(s, 3)),
         spec!("channel.target.slot4", "Target Channel 4", [], Some("Cmd+4"), "{}", slot_ok::<4>, |s, _| target_slot(s, 4)),
@@ -1981,6 +2044,17 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!("channel.target.slot7", "Target Channel 7", [], Some("Cmd+7"), "{}", slot_ok::<7>, |s, _| target_slot(s, 7)),
         spec!("channel.target.slot8", "Target Channel 8", [], Some("Cmd+8"), "{}", slot_ok::<8>, |s, _| target_slot(s, 8)),
         spec!("channel.target.slot9", "Target Channel 9", [], Some("Cmd+9"), "{}", slot_ok::<9>, |s, _| target_slot(s, 9)),
+        spec!("channel.target.slot10", "Target Channel 10", [], None, "{}", slot_ok::<10>, |s, _| target_slot(s, 10)),
+        spec!("channel.target.slot11", "Target Channel 11", [], None, "{}", slot_ok::<11>, |s, _| target_slot(s, 11)),
+        spec!("channel.load.slot3", "Load Channel 3 as Selection", [], None, "{}", slot_ok::<3>, |s, _| load_slot(s, 3)),
+        spec!("channel.load.slot4", "Load Channel 4 as Selection", [], None, "{}", slot_ok::<4>, |s, _| load_slot(s, 4)),
+        spec!("channel.load.slot5", "Load Channel 5 as Selection", [], None, "{}", slot_ok::<5>, |s, _| load_slot(s, 5)),
+        spec!("channel.load.slot6", "Load Channel 6 as Selection", [], None, "{}", slot_ok::<6>, |s, _| load_slot(s, 6)),
+        spec!("channel.load.slot7", "Load Channel 7 as Selection", [], None, "{}", slot_ok::<7>, |s, _| load_slot(s, 7)),
+        spec!("channel.load.slot8", "Load Channel 8 as Selection", [], None, "{}", slot_ok::<8>, |s, _| load_slot(s, 8)),
+        spec!("channel.load.slot9", "Load Channel 9 as Selection", [], None, "{}", slot_ok::<9>, |s, _| load_slot(s, 9)),
+        spec!("channel.load.slot10", "Load Channel 10 as Selection", [], None, "{}", slot_ok::<10>, |s, _| load_slot(s, 10)),
+        spec!("channel.load.slot11", "Load Channel 11 as Selection", [], None, "{}", slot_ok::<11>, |s, _| load_slot(s, 11)),
     ]
 }
 
@@ -1992,10 +2066,17 @@ fn has_layer_mask(s: &Session) -> std::result::Result<(), String> {
 }
 
 fn slot_ok<const N: usize>(s: &Session) -> std::result::Result<(), String> {
-    let d = s.active().ok_or("no document open")?;
-    let colors = color_count(&d.doc);
-    let shown = if colors > 1 { colors } else { 0 };
-    if N - 3 < shown + d.doc.channels.len() { Ok(()) } else { Err(format!("no channel for {SLOT_KEY}{N}")) }
+    let st = s.active().ok_or("no document open")?;
+    if slot_target(&st.doc, N).is_some() {
+        return Ok(());
+    }
+    let legacy = s.prefs().use_legacy_channel_shortcuts;
+    let key = match crate::prefs::legacy_channel_layout(st.doc.mode) {
+        Some(layout) if legacy && st.doc.mode == ColorMode::Rgb => crate::prefs::legacy_channel_key(layout, N),
+        Some(_) if legacy && st.doc.depth == imagenor_color::SampleType::U8 => None,
+        _ => (N <= 9).then(|| N.to_string()),
+    };
+    Err(key.map_or_else(|| "no channel for that key".into(), |key| format!("no channel for {SLOT_KEY}{key}")))
 }
 
 fn has_apply_target(s: &Session) -> std::result::Result<(), String> {

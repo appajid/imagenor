@@ -4,7 +4,6 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use crate::clut::{Clut, MAX_CHANNELS};
 use crate::curve::Curve;
 use crate::math;
 use crate::pipeline::{Pipeline, Stage};
@@ -36,24 +35,26 @@ impl Default for TransformOptions {
     }
 }
 
-/// Grid sizes of the device-link tables built for integer (and fast float) evaluation.
+/// Legacy sampling dimensions retained for clients constructing their own preview LUTs.
 pub const GRID_3D: usize = 33;
 pub const GRID_4D: usize = 17;
 const TABLE_1D: usize = GpuMatrixShaper::INPUT_INTERVALS;
 /// Resolution of output shaper tables (indexed by `x^(1/4)`).
 const OUT_TABLE: usize = GpuMatrixShaper::OUTPUT_ENTRIES;
 
-/// ICC v4 perceptual reference medium black (ICC.1:2010 §6.3.4.4), XYZ.
-const PERCEPTUAL_BLACK: [f64; 3] = [0.00336, 0.0034731, 0.00287];
-
 /// Accelerated representation of a transform.
 #[derive(Debug)]
 enum Core {
     /// Input curves (sampled per input channel over `[0, 1]`, 4096+1 entries; 256 exact
     /// entries for 8-bit input) followed by an optional matrix.
-    Shaper { curves8: Vec<[f32; 256]>, curves: Vec<Vec<f32>>, matrix: Option<(usize, usize, Vec<f32>, Vec<f32>)> },
-    /// Device link table over the input space.
-    Grid(Clut),
+    Shaper {
+        curves8: Vec<[f32; 256]>,
+        curves: Vec<Vec<f32>>,
+        matrix: Option<(usize, usize, Vec<f32>, Vec<f32>)>,
+    },
+    /// Original profile stages, avoiding a second lossy device-link resampling.
+    Lut(Pipeline),
+    RgbLut(Box<crate::rgb_lut::RgbLut>),
     /// No acceleration possible: use the exact pipeline.
     Exact,
 }
@@ -89,8 +90,8 @@ pub struct Transform {
     pipeline: Pipeline,
     core: Core,
     post: Option<Post>,
-    /// Pre-located grid coordinates per 8-bit code: (offset contribution, fraction) per input.
-    grid8: Vec<[(u32, f32); 256]>,
+    /// Exact device-white override for integer and fast-display paths.
+    white_fix: Option<(Vec<f32>, Vec<f32>)>,
 }
 
 impl Transform {
@@ -147,7 +148,6 @@ impl Transform {
             }
         }
         let head_pipe = Pipeline::new(inputs, head.clone());
-        let mid = head_pipe.outputs;
         let core = match head.as_slice() {
             [] => Core::Shaper { curves8: Vec::new(), curves: Vec::new(), matrix: None },
             [Stage::Curves(cs)] if cs.len() == inputs => shaper(cs, None),
@@ -156,59 +156,27 @@ impl Transform {
             // Purely analytic heads (Lab/XYZ maths, matrices, curves) are evaluated exactly:
             // a grid would amplify interpolation error through steep output curves.
             _ if !head.iter().any(|s| matches!(s, Stage::Clut(_))) => Core::Exact,
-            _ => match inputs {
-                1 => Core::Grid(Clut::sample(vec![TABLE_1D], mid, |i, o| head_pipe.eval(i, o))),
-                3 => Core::Grid(Clut::sample(vec![GRID_3D; 3], mid, |i, o| head_pipe.eval(i, o))),
-                4 => Core::Grid(Clut::sample(vec![GRID_4D; 4], mid, |i, o| head_pipe.eval(i, o))),
-                2 => Core::Grid(Clut::sample(vec![GRID_3D; 2], mid, |i, o| head_pipe.eval(i, o))),
-                _ => Core::Exact,
-            },
+            // Preserve each profile's own CLUT and interpolation. Resampling a composed
+            // transform onto a 33³/17⁴ device grid loses shadow and black-generation detail.
+            _ => crate::rgb_lut::RgbLut::compile(&head_pipe).map_or_else(|| Core::Lut(head_pipe), |p| Core::RgbLut(Box::new(p))),
         };
-        let grid8 = match &core {
-            Core::Grid(c) if c.inputs >= 2 => (0..c.inputs)
-                .map(|d| {
-                    let n = c.grid[d];
-                    let stride = c.data.len() / c.outputs / c.grid[..=d].iter().product::<usize>() * c.outputs;
-                    std::array::from_fn(|v| {
-                        let p = v as f32 / 255.0 * (n - 1) as f32;
-                        let i = (p as usize).min(n - 2);
-                        ((i * stride) as u32, p - i as f32)
-                    })
-                })
-                .collect(),
-            _ => Vec::new(),
-        };
-        Transform { inputs, outputs, opts, pipeline, core, post, grid8 }
+        Transform { inputs, outputs, opts, pipeline, core, post, white_fix: None }
     }
 
-    /// White preservation: the device-link node at the source's device white gets exactly the
-    /// destination's device white, so paper/white survive table quantization (e.g. the PCS
-    /// white is not a node of a legacy-encoded Lab grid).
+    /// Preserve exact device white in integer/fast-display conversions. Unlike a modified
+    /// grid corner this does not perturb neighboring colors. Exact floats retain profile data.
     fn fix_white(&mut self, src: ColorSpace, dst: ColorSpace) {
         let (Some(sw), Some(mut dw)) = (device_white(src), device_white(dst)) else { return };
         if self.post.is_some() {
-            // Output curves map 1 → 1 for additive spaces; the grid holds pre-curve values.
+            // Output curves map 1 → 1 for additive spaces; the fast path holds pre-curve values.
             if !matches!(dst, ColorSpace::Rgb | ColorSpace::Gray) {
                 return;
             }
             dw.iter_mut().for_each(|v| *v = 1.0);
         }
-        let Core::Grid(c) = &mut self.core else { return };
-        if c.inputs != sw.len() || c.outputs != dw.len() {
-            return;
+        if matches!(self.core, Core::Lut(_) | Core::RgbLut(_)) {
+            self.white_fix = Some((sw, dw));
         }
-        let mut off = 0usize;
-        let mut stride = c.outputs;
-        for d in (0..c.inputs).rev() {
-            let n = c.grid[d];
-            let pos = sw[d] * (n - 1) as f32;
-            if (pos - pos.round()).abs() > 1e-6 {
-                return;
-            }
-            off += pos.round() as usize * stride;
-            stride *= n;
-        }
-        c.data[off..off + c.outputs].copy_from_slice(&dw);
     }
 
     pub fn inputs(&self) -> usize {
@@ -256,18 +224,27 @@ impl Transform {
         self.pipeline.eval(input, out);
     }
 
-    /// Lookup-table evaluation of one colour (what integer buffers use).
+    /// Accelerated evaluation: sampled 1D shapers, or the original profile LUT stages.
     #[inline]
     pub fn eval_fast(&self, input: &[f32], out: &mut [f32]) {
         let mut mid = [0.0f32; 16];
         match &self.core {
             Core::Exact => return self.pipeline.eval(input, out),
-            Core::Grid(c) => {
-                let mut inp = [0.0f32; 16];
-                for (d, s) in inp.iter_mut().zip(&input[..self.inputs]) {
-                    *d = s.clamp(0.0, 1.0);
+            Core::RgbLut(head) => {
+                if !self.white(input, out) {
+                    head.eval(input, &mut mid);
+                } else {
+                    return;
                 }
-                c.eval(&inp[..self.inputs], &mut mid[..c.outputs]);
+            }
+            Core::Lut(head) => {
+                if let Some((white, result)) = &self.white_fix
+                    && input.get(..self.inputs) == Some(white.as_slice())
+                {
+                    out[..self.outputs].copy_from_slice(result);
+                    return;
+                }
+                head.eval(input, &mut mid);
             }
             Core::Shaper { curves, matrix, .. } => {
                 let mut v = [0.0f32; 16];
@@ -280,6 +257,17 @@ impl Transform {
         self.finish(&mid, out);
     }
 
+    #[inline]
+    fn white(&self, input: &[f32], out: &mut [f32]) -> bool {
+        if let Some((white, result)) = &self.white_fix
+            && input.get(..self.inputs) == Some(white.as_slice())
+        {
+            out[..self.outputs].copy_from_slice(result);
+            true
+        } else {
+            false
+        }
+    }
     #[inline]
     fn finish(&self, mid: &[f32], out: &mut [f32]) {
         match &self.post {
@@ -302,6 +290,20 @@ impl Transform {
 
     fn run_f32(&self, s: &[f32], ss: usize, d: &mut [f32], ds: usize, extra: usize) {
         let precise = self.opts.precise_float || matches!(self.core, Core::Exact);
+        if precise
+            && self.post.is_none()
+            && let Core::RgbLut(core) = &self.core
+        {
+            let pixels = (s.len() / ss).min(d.len().checked_div(ds).unwrap_or(0));
+            let mode = core.float_mode(s, ss, pixels);
+            if core.precise_supported(mode) {
+                for (sp, dp) in s.chunks_exact(ss).zip(d.chunks_exact_mut(ds)) {
+                    core.eval_precise(sp, dp, mode);
+                    dp[self.outputs..self.outputs + extra].copy_from_slice(&sp[self.inputs..self.inputs + extra]);
+                }
+                return;
+            }
+        }
         for (sp, dp) in s.chunks_exact(ss).zip(d.chunks_exact_mut(ds)) {
             if precise {
                 self.pipeline.eval(sp, dp);
@@ -320,6 +322,19 @@ impl Transform {
         let precise = self.opts.precise_float || matches!(self.core, Core::Exact);
         let body = |chunk: &mut [f32]| {
             let mut out = [0.0f32; 16];
+            if precise
+                && self.post.is_none()
+                && let Core::RgbLut(core) = &self.core
+            {
+                let mode = core.float_mode(chunk, stride, chunk.len() / stride);
+                if core.precise_supported(mode) {
+                    for p in chunk.chunks_exact_mut(stride) {
+                        core.eval_precise(p, &mut out, mode);
+                        p[..self.outputs].copy_from_slice(&out[..self.outputs]);
+                    }
+                    return;
+                }
+            }
             for p in chunk.chunks_exact_mut(stride) {
                 if precise {
                     self.pipeline.eval(p, &mut out);
@@ -344,46 +359,21 @@ impl Transform {
         let mut mid = [0.0f32; 16];
         let mut out = [0.0f32; 16];
         match &self.core {
-            Core::Grid(c) if c.inputs == 3 => {
-                let (g0, g1, g2) = (&self.grid8[0], &self.grid8[1], &self.grid8[2]);
-                let s1 = c.outputs * c.grid[2];
-                let s0 = s1 * c.grid[1];
+            Core::RgbLut(core) => {
                 for (sp, dp) in s.chunks_exact(ss).zip(d.chunks_exact_mut(ds)) {
-                    let (a, b, cc) = (g0[sp[0] as usize], g1[sp[1] as usize], g2[sp[2] as usize]);
-                    c.tetra_pub((a.0 + b.0 + cc.0) as usize, [s0, s1, c.outputs], [a.1, b.1, cc.1], &mut mid);
-                    self.finish(&mid, &mut out);
-                    for k in 0..self.outputs {
-                        dp[k] = q(out[k]);
+                    if !(sp[..3] == [255; 3] && self.white(&[1.0; 3], &mut out)) {
+                        core.eval8(sp, &mut mid);
+                        self.finish(&mid, &mut out);
                     }
-                    for e in 0..extra {
-                        dp[self.outputs + e] = sp[self.inputs + e];
-                    }
-                }
-            }
-            Core::Grid(c) if c.inputs == 4 => {
-                let g = &self.grid8;
-                let s3 = c.outputs;
-                let s2 = s3 * c.grid[3];
-                let s1 = s2 * c.grid[2];
-                let s0 = s1 * c.grid[1];
-                let mut hi = [0.0f32; 16];
-                for (sp, dp) in s.chunks_exact(ss).zip(d.chunks_exact_mut(ds)) {
-                    let (a, b, cc, k4) = (g[0][sp[0] as usize], g[1][sp[1] as usize], g[2][sp[2] as usize], g[3][sp[3] as usize]);
-                    let base = (a.0 + b.0 + cc.0 + k4.0) as usize;
-                    c.tetra_pub(base, [s1, s2, s3], [b.1, cc.1, k4.1], &mut mid);
-                    if a.1 > 0.0 {
-                        c.tetra_pub(base + s0, [s1, s2, s3], [b.1, cc.1, k4.1], &mut hi);
-                        for k in 0..c.outputs {
-                            mid[k] += (hi[k] - mid[k]) * a.1;
+                    if self.outputs == 4 {
+                        let encoded = std::array::from_fn::<_, 4, _>(|c| q(out[c]));
+                        dp[..4].copy_from_slice(&encoded);
+                    } else {
+                        for k in 0..self.outputs {
+                            dp[k] = q(out[k]);
                         }
                     }
-                    self.finish(&mid, &mut out);
-                    for k in 0..self.outputs {
-                        dp[k] = q(out[k]);
-                    }
-                    for e in 0..extra {
-                        dp[self.outputs + e] = sp[self.inputs + e];
-                    }
+                    dp[self.outputs..self.outputs + extra].copy_from_slice(&sp[self.inputs..self.inputs + extra]);
                 }
             }
             Core::Shaper { curves8, matrix, .. } => {
@@ -430,11 +420,25 @@ impl Transform {
     fn run_u16(&self, s: &[u16], ss: usize, d: &mut [u16], ds: usize, extra: usize) {
         let mut inp = [0.0f32; 16];
         let mut out = [0.0f32; 16];
+        let compiled = if let Core::RgbLut(core) = &self.core { Some((core, core.tables16(s.len() / ss))) } else { None };
         for (sp, dp) in s.chunks_exact(ss).zip(d.chunks_exact_mut(ds)) {
-            for k in 0..self.inputs {
-                inp[k] = sp[k] as f32 / 65535.0;
+            if let Some((core, tables)) = compiled {
+                if !(sp[..3] == [65535; 3] && self.white(&[1.0; 3], &mut out)) {
+                    let mut mid = [0.0; 16];
+                    if let Some(tables) = tables {
+                        core.eval16(sp, tables, &mut mid);
+                    } else {
+                        let input = [sp[0] as f32 / 65535.0, sp[1] as f32 / 65535.0, sp[2] as f32 / 65535.0];
+                        core.eval(&input, &mut mid);
+                    }
+                    self.finish(&mid, &mut out);
+                }
+            } else {
+                for k in 0..self.inputs {
+                    inp[k] = sp[k] as f32 / 65535.0;
+                }
+                self.eval_fast(&inp, &mut out);
             }
-            self.eval_fast(&inp, &mut out);
             for k in 0..self.outputs {
                 dp[k] = (out[k].clamp(0.0, 1.0) * 65535.0 + 0.5) as u16;
             }
@@ -625,7 +629,7 @@ fn connection(src: &Profile, dst: &Profile, intent: Intent, bpc: bool) -> Result
         }
         return Ok(Some((s, [0.0; 3])));
     }
-    if !bpc {
+    if !bpc && !(dst.version.0 >= 4 && matches!(intent, Intent::Perceptual | Intent::Saturation)) {
         return Ok(None);
     }
     let bs = black_point(src, intent, true)?;
@@ -649,54 +653,11 @@ fn connection(src: &Profile, dst: &Profile, intent: Intent, bpc: bool) -> Result
 
 /// Luminance (Y, D50-relative) of the profile's black point for `intent`.
 ///
-/// Follows the structure of Adobe's published BPC algorithm: matrix/TRC profiles use device
-/// zero; v4 LUT profiles in perceptual/saturation use the perceptual reference black; other LUT
-/// profiles use the darkest colour the device reaches (Lab 0 round-tripped through BToA/AToB,
-/// or device black for additive spaces). The destination-side curve fitting of the paper is
-/// not implemented; the round-trip black is used directly.
-pub fn black_point(p: &Profile, intent: Intent, _input: bool) -> Result<f64, CmsError> {
-    if matches!(p.color_space, ColorSpace::Lab | ColorSpace::Xyz) {
-        return Ok(0.0);
-    }
-    let lut_based = p.a2b.iter().any(Option::is_some);
-    if lut_based && p.version.0 >= 4 && matches!(intent, Intent::Perceptual | Intent::Saturation) {
-        return Ok(PERCEPTUAL_BLACK[1]);
-    }
-    let pcs_y = |st: Vec<Stage>, pcs: Pcs, dev: &[f32]| -> f64 {
-        let pipe = Pipeline::new(p.channels(), st);
-        let mut o = [0.0f32; 16];
-        pipe.eval(dev, &mut o);
-        let y = match pcs {
-            Pcs::Xyz => o[1] as f64,
-            Pcs::Lab => math::lab_to_xyz([o[0] as f64, 0.0, 0.0], math::D50)[1],
-        };
-        y.clamp(0.0, 0.5)
-    };
-    let (to_pcs, pcs) = p.device_to_pcs(intent)?;
-    let additive = matches!(p.color_space, ColorSpace::Rgb | ColorSpace::Gray);
-    if additive || !lut_based {
-        let zero = vec![0.0f32; p.channels()];
-        return Ok(pcs_y(to_pcs, pcs, &zero));
-    }
-    // Subtractive LUT profile: darkest reachable colour.
-    let colorimetric = if intent == Intent::Saturation { Intent::Saturation } else { Intent::RelativeColorimetric };
-    match p.pcs_to_device(colorimetric) {
-        Ok((from_pcs, fpcs)) => {
-            let mut st = Vec::new();
-            if fpcs == Pcs::Xyz {
-                st.push(Stage::LabToXyz);
-            }
-            st.extend(from_pcs);
-            let pipe = Pipeline::new(3, st);
-            let mut dev = [0.0f32; 16];
-            pipe.eval(&[0.0, 0.0, 0.0], &mut dev);
-            Ok(pcs_y(to_pcs, pcs, &dev[..p.channels()]))
-        }
-        Err(_) => {
-            let ones = vec![1.0f32; p.channels()];
-            Ok(pcs_y(to_pcs, pcs, &ones))
-        }
-    }
+/// Uses source colorants or perceptual CMYK black, and destination shadow-ramp fitting.
+/// ICC v4 LUT perceptual/saturation intents use the reference-medium black. The `input`
+/// flag selects source or destination estimation; it is not interchangeable for LUT profiles.
+pub fn black_point(p: &Profile, intent: Intent, input: bool) -> Result<f64, CmsError> {
+    crate::black_point::detect(p, intent, input)
 }
 
 // ------------------------------------------------------------ cache
@@ -733,35 +694,23 @@ pub fn cached(src: &Profile, dst: &Profile, opts: TransformOptions) -> Result<Ar
     Ok(t)
 }
 
-impl Clut {
-    /// Tetrahedral interpolation in one cube (crate-internal fast paths).
-    #[inline]
-    pub(crate) fn tetra_pub(&self, base: usize, s: [usize; 3], r: [f32; 3], out: &mut [f32; 16]) {
-        let d = &self.data;
-        let [rx, ry, rz] = r;
-        let [sx, sy, sz] = s;
-        let (p1, p2, p3, w1, w2, w3) = if rx >= ry {
-            if ry >= rz {
-                (sx, sx + sy, sx + sy + sz, rx, ry, rz)
-            } else if rx >= rz {
-                (sx, sx + sz, sx + sy + sz, rx, rz, ry)
-            } else {
-                (sz, sx + sz, sx + sy + sz, rz, rx, ry)
-            }
-        } else if rx >= rz {
-            (sy, sx + sy, sx + sy + sz, ry, rx, rz)
-        } else if ry >= rz {
-            (sy, sy + sz, sx + sy + sz, ry, rz, rx)
-        } else {
-            (sz, sy + sz, sx + sy + sz, rz, ry, rx)
+#[cfg(test)]
+mod precise_float_buffer_tests {
+    use super::*;
+    #[test]
+    fn cropped_byte_jobs_do_not_initialize_bulk_tone_tables() {
+        let t = Transform::new(crate::Builtin::DisplayP3.profile(), crate::Builtin::CoatedCmyk.profile(), Intent::RelativeColorimetric, true).unwrap();
+        let Core::RgbLut(core) = &t.core else {
+            panic!("fixture must exercise compiled RGB");
         };
-        let o = self.outputs.min(MAX_CHANNELS);
-        for k in 0..o {
-            let v0 = d[base + k];
-            let v1 = d[base + p1 + k];
-            let v2 = d[base + p2 + k];
-            let v3 = d[base + p3 + k];
-            out[k] = v0 + (v1 - v0) * w1 + (v2 - v1) * w2 + (v3 - v2) * w3;
-        }
+        let value = 12345.0_f32 / 65535.0;
+        let input: Vec<u8> = (0..4096 * 3).flat_map(|_| value.to_ne_bytes()).collect();
+        assert!(core.tables16(1).is_none());
+        let mut empty = [];
+        t.convert_bytes_many(SampleKind::F32, vec![(&input, &mut empty)], 3, 4, false);
+        assert!(core.tables16(1).is_none());
+        let mut one = [0_u8; 16];
+        t.convert_bytes_many(SampleKind::F32, vec![(&input, &mut one)], 3, 4, false);
+        assert!(core.tables16(1).is_none());
     }
 }

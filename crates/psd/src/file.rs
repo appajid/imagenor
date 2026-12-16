@@ -9,6 +9,8 @@ use crate::layer::{LayerInfo, LayerRecord};
 use crate::resources::{self, ImageResource, ResourceData, ids};
 use crate::tagged::{TaggedBlock, read_blocks_with, uses_long_length, write_blocks};
 
+const TRANSPARENCY_NAME: &str = "Transparency";
+
 /// Where the layer info was stored in the file.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -39,6 +41,11 @@ pub struct GlobalLayerMask {
 }
 
 impl GlobalLayerMask {
+    /// Default RGB red, 50% global-mask overlay for a layered TIFF without its own mask.
+    pub fn photoshop_default() -> Self {
+        Self { data: vec![0, 0, 0xff, 0xff, 0, 0, 0, 0, 0, 0, 0, 50, 128, 0] }
+    }
+
     fn be16(&self, at: usize) -> Option<u16> {
         self.data.get(at..at + 2).map(|b| u16::from_be_bytes([b[0], b[1]]))
     }
@@ -352,12 +359,12 @@ impl PsdFile {
     }
 
     /// `true` if the merged image carries a transparency channel: its first extra channel, when
-    /// the layer count was stored negative or a "Saving Merged Transparency" global block (`Mtrn`,
-    /// `Mt16`, `Mt32`) is present. Photoshop marks 32-bit documents with `Mt32` and a positive
-    /// layer count (psd-tools transparentbg.psd). Photoshop also names the merged transparency
-    /// "Transparency" and lists it first among the alpha channel names, and some of its 16-bit
-    /// PSBs carry no other mark (#4654): when the layers sit in a global `Lr16`/`Lr32` block, that
-    /// name with one name per extra channel marks it too.
+    /// the layer count was stored negative or a "Saving Merged Transparency" global block (see
+    /// [`TaggedBlock::is_merged_transparency_marker`]) is present. Photoshop marks 32-bit documents
+    /// with `Mt32` and a positive layer count (psd-tools transparentbg.psd). Photoshop also names
+    /// the merged transparency "Transparency" and lists it first among the alpha channel names,
+    /// and some of its 16-bit PSBs carry no other mark (#4654): when the layers sit in a global
+    /// `Lr16`/`Lr32` block, that name with one name per extra channel marks it too.
     pub fn merged_has_alpha(&self) -> bool {
         let Some(color) = self.header.color_mode.color_channels() else {
             return false;
@@ -365,22 +372,38 @@ impl PsdFile {
         if self.header.channels <= color {
             return false;
         }
-        let marked = self.global_blocks.iter().any(|b| matches!(&b.key, b"Mtrn" | b"Mt16" | b"Mt32"));
+        let marked = self.global_blocks.iter().any(TaggedBlock::is_merged_transparency_marker);
         match &self.layer_info {
             Some(li) => {
                 let in_block = matches!(self.layer_info_placement, LayerInfoPlacement::GlobalBlock { .. });
                 li.merged_alpha || marked || (in_block && self.names_merged_transparency(self.header.channels - color))
             }
-            None => true,
+            None => {
+                let names = self.alpha_channel_names();
+                marked || names.len() != usize::from(self.header.channels - color) || names.first().is_some_and(|n| n == TRANSPARENCY_NAME)
+            }
         }
     }
 
     /// `true` when the alpha channel names (resource 1045, else 1006) hold exactly `extra` names
     /// and the first is "Transparency", Photoshop's name for the merged transparency.
     fn names_merged_transparency(&self, extra: u16) -> bool {
-        const NAME: &str = "Transparency";
+        let names = self.alpha_channel_names();
+        names.len() == usize::from(extra) && names.first().is_some_and(|n| n == TRANSPARENCY_NAME)
+    }
+
+    /// Unicode channel names (1045), otherwise Pascal/MacRoman names (1006).
+    /// A partial final name is ignored. Only names relevant to the header and one
+    /// excess sentinel are retained, bounding allocations for malformed resources.
+    pub fn alpha_channel_names(&self) -> Vec<String> {
+        Self::alpha_channel_names_from_resources(&self.resources, self.header.channels)
+    }
+
+    /// Channel names from PSD/TIFF resources, bounded by the declared sample count.
+    pub fn alpha_channel_names_from_resources(resources: &[ImageResource], channels: u16) -> Vec<String> {
         let mut names = Vec::new();
-        if let Some(r) = self.resource(1045) {
+        let limit = usize::from(channels).min(56).saturating_add(1);
+        if let Some(r) = resources.iter().find(|r| r.id == 1045) {
             let mut at = 0usize;
             while let Some(len) = r.data.get(at..at.saturating_add(4)).and_then(|b| b.try_into().ok()).map(u32::from_be_bytes) {
                 at = at.saturating_add(4);
@@ -388,17 +411,25 @@ impl PsdFile {
                 let Some(units) = end.and_then(|end| r.data.get(at..end)) else { break };
                 let units: Vec<u16> = units.as_chunks::<2>().0.iter().map(|c| u16::from_be_bytes(*c)).collect();
                 names.push(String::from_utf16_lossy(&units).trim_end_matches('\0').to_string());
+                if names.len() >= limit {
+                    break;
+                }
                 at = at.saturating_add(units.len() * 2);
             }
-        } else if let Some(r) = self.resource(1006) {
+        } else if let Some(r) = resources.iter().find(|r| r.id == 1006) {
             let mut at = 0usize;
             while let Some(&len) = r.data.get(at) {
-                let Some(name) = r.data.get(at + 1..at + 1 + usize::from(len)) else { break };
-                names.push(String::from_utf8_lossy(name).into_owned());
-                at += 1 + usize::from(len);
+                let Some(start) = at.checked_add(1) else { break };
+                let Some(end) = start.checked_add(usize::from(len)) else { break };
+                let Some(name) = r.data.get(start..end) else { break };
+                names.push(encoding_rs::MACINTOSH.decode_without_bom_handling(name).0.into_owned());
+                if names.len() >= limit {
+                    break;
+                }
+                at = end;
             }
         }
-        names.len() == usize::from(extra) && names.first().is_some_and(|n| n == NAME)
+        names
     }
 
     /// Checks structural invariants that the writer relies on.
@@ -581,6 +612,114 @@ mod write_tests {
                 assert_eq!(parsed.layers()[0].name(), file.layers()[0].name());
                 assert!(matches!(parsed.layer_info_placement, LayerInfoPlacement::GlobalBlock { key: k, .. } if k == key));
             }
+        }
+    }
+
+    /// A positive layer count plus a merged-transparency marker still makes the first extra
+    /// channel the transparency, for the specification's keys and for the `MTrn` Photoshop
+    /// writes in a layered TIFF.
+    #[test]
+    fn merged_transparency_markers_mark_the_first_extra_channel() {
+        let mut file = testgen::small(Version::Psd, Compression::Raw);
+        if let Some(li) = &mut file.layer_info {
+            li.merged_alpha = false;
+        }
+        assert!(!file.merged_has_alpha());
+        for key in [*b"Mtrn", *b"MTrn", *b"Mt16", *b"Mt32"] {
+            let mut marked = file.clone();
+            marked.global_blocks.push(TaggedBlock::new(key, Vec::new()));
+            assert!(marked.merged_has_alpha(), "{}", String::from_utf8_lossy(&key));
+        }
+        // Other keys, and the marker's letters in another case, do not.
+        for key in [*b"MTRN", *b"mtrn", *b"Lr16"] {
+            let mut other = file.clone();
+            other.global_blocks.push(TaggedBlock::new(key, Vec::new()));
+            assert!(!other.merged_has_alpha(), "{}", String::from_utf8_lossy(&key));
+        }
+    }
+}
+
+#[cfg(test)]
+mod flat_extra_channel_backport_tests {
+    use super::*;
+    use crate::{Compression, testgen};
+    /// Without layer records, the extra channels hold a merged transparency unless the alpha
+    /// channel names (1045, else 1006) name each of them and none first as "Transparency".
+    #[test]
+    fn a_flat_file_names_its_extra_channels() {
+        let mut file = testgen::small(Version::Psd, Compression::Raw);
+        file.layer_info = None;
+        file.header.channels = 5;
+        file.resources.retain(|r| r.id != 1045 && r.id != 1006);
+        assert!(file.merged_has_alpha(), "nothing named: a plain RGBA file");
+        let pascal = |names: &[&str]| names.iter().flat_map(|n| std::iter::once(n.len() as u8).chain(n.bytes())).collect::<Vec<u8>>();
+        let unicode = |names: &[&str]| {
+            names
+                .iter()
+                .flat_map(|n| (n.encode_utf16().count() as u32).to_be_bytes().into_iter().chain(n.encode_utf16().flat_map(u16::to_be_bytes)))
+                .collect::<Vec<u8>>()
+        };
+        for (names, transparency) in
+            [(&["Spot", "Alpha 1"][..], false), (&["Transparency", "Alpha 1"][..], true), (&["Alpha 1"][..], true), (&["A", "B", "C"][..], true)]
+        {
+            let mut p = file.clone();
+            p.resources.push(ImageResource::new(1006, pascal(names)));
+            assert_eq!(p.merged_has_alpha(), transparency, "1006 {names:?}");
+            assert_eq!(p.alpha_channel_names(), names, "1006");
+            let mut u = file.clone();
+            u.resources.push(ImageResource::new(1045, unicode(names)));
+            assert_eq!(u.merged_has_alpha(), transparency, "1045 {names:?}");
+            assert_eq!(u.alpha_channel_names(), names, "1045");
+        }
+        // A merged-transparency marker wins over a complete list of names.
+        let mut marked = file.clone();
+        marked.resources.push(ImageResource::new(1006, pascal(&["Spot", "Alpha 1"])));
+        marked.global_blocks.push(TaggedBlock::new(*b"Mt32", Vec::new()));
+        assert!(marked.merged_has_alpha());
+        // Truncated names stop at the damage.
+        let mut cut = file.clone();
+        cut.resources.push(ImageResource::new(1006, vec![9, b'a']));
+        assert!(cut.alpha_channel_names().is_empty());
+        assert!(cut.merged_has_alpha());
+    }
+
+    #[test]
+    fn pascal_channel_names_use_mac_roman_and_unicode_takes_precedence() {
+        let mut file = testgen::small(Version::Psd, Compression::Raw);
+        file.resources.retain(|r| !matches!(r.id, 1006 | 1045));
+        file.resources.push(ImageResource::new(1006, b"\x04caf\x8e\x03x".to_vec()));
+        assert_eq!(file.alpha_channel_names(), ["café"]);
+        file.resources.push(ImageResource::new(1045, vec![0, 0, 0, 1, 0, b'Z']));
+        assert_eq!(file.alpha_channel_names(), ["Z"]);
+    }
+}
+
+#[cfg(test)]
+mod channel_name_bounds_tests {
+    use super::*;
+    use crate::{Compression, testgen};
+    #[test]
+    fn mac_roman_names_do_not_sniff_boms_and_unicode_keeps_indian_names() {
+        let mut f = testgen::small(Version::Psd, Compression::Raw);
+        f.resources.retain(|r| !matches!(r.id, 1006 | 1045));
+        f.resources.push(ImageResource::new(1006, vec![3, 0xef, 0xbb, 0xbf]));
+        assert_eq!(f.alpha_channel_names(), ["Ôªø"]);
+        let name = "स्याही";
+        let mut data = (name.encode_utf16().count() as u32).to_be_bytes().to_vec();
+        data.extend(name.encode_utf16().flat_map(u16::to_be_bytes));
+        f.resources.push(ImageResource::new(1045, data));
+        assert_eq!(f.alpha_channel_names(), [name]);
+    }
+    #[test]
+    fn excessive_empty_names_are_bounded_without_looking_complete() {
+        let mut f = testgen::small(Version::Psd, Compression::Raw);
+        f.layer_info = None;
+        f.resources.retain(|r| !matches!(r.id, 1006 | 1045));
+        for id in [1006, 1045] {
+            f.resources.retain(|r| !matches!(r.id, 1006 | 1045));
+            f.resources.push(ImageResource::new(id, vec![0; 100_000]));
+            assert!(f.alpha_channel_names().len() <= 57);
+            assert!(f.merged_has_alpha(), "an oversized list must not masquerade as complete extra-channel metadata");
         }
     }
 }

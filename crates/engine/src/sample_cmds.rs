@@ -76,6 +76,32 @@ pub fn sample_rect(x: f64, y: f64, size: u32, canvas: Rect) -> Option<Rect> {
     Some(square.intersect(&canvas))
 }
 
+/// The widest box, in document pixels, a zoomed-out average reads (#11751): at 1 % zoom a
+/// 101 by 101 Average would otherwise composite a 10 200-pixel square on every pointer move.
+pub const MAX_ZOOM_BOX: u32 = 4096;
+
+/// [`sample_rect`] for the Eyedropper at view `zoom` (screen pixels per document pixel, 1.0 is
+/// 100 %), as in Photoshop (#11751). Above 100 % it is the centred `size` × `size` square. At 100 %
+/// and below an N by N Average covers (N+1) × (N+1) *screen* pixels: at 100 % the document pixels
+/// x−N/2 to x+N/2+1 (N/2 rounded down), at 50 % 3 by 3 covers 8 × 8 document pixels. Point
+/// Sample is one pixel at every zoom; no zoom is today's centred square.
+pub fn sample_rect_at(x: f64, y: f64, size: u32, zoom: Option<f64>, canvas: Rect) -> Option<Rect> {
+    let centred = sample_rect(x, y, size, canvas)?;
+    let Some(zoom) = zoom.filter(|z| z.is_finite() && *z > 0.0 && *z <= 1.0) else { return Some(centred) };
+    if size == 1 {
+        return Some(centred);
+    }
+    let (px, py) = (x.floor() as i32, y.floor() as i32);
+    // (N+1) screen pixels in document pixels, at least N+1.
+    let side = (f64::from(size + 1) / zoom).round().clamp(f64::from(size + 1), f64::from(MAX_ZOOM_BOX)) as i32;
+    // The pixel sits just left of the box's middle: x−N/2 … x+N/2+1 at 100 %.
+    let before = (side + 1) / 2 - 1;
+    let x0 = px.saturating_sub(before);
+    let y0 = py.saturating_sub(before);
+    let square = Rect::new(x0, y0, x0.saturating_add(side), y0.saturating_add(side));
+    Some(square.intersect(&canvas))
+}
+
 /// Round `v` to what a channel of `depth` can store (32 bit keeps the float).
 fn quantize(v: f32, depth: SampleType) -> f32 {
     let mut b = [0u8; 4];
@@ -166,13 +192,45 @@ fn sampled_document(doc: &Document, active: Option<LayerId>, which: SampleLayers
 /// the canvas. Transparent black off the canvas, over transparency, or when `which` needs an
 /// active layer and there is none.
 pub fn sample_color(doc: &Document, active: Option<LayerId>, x: f64, y: f64, size: u32, which: SampleLayers) -> [f32; 4] {
-    let Some(rect) = sample_rect(x, y, size, doc.bounds()) else { return [0.0; 4] };
+    sample_color_at(doc, active, x, y, size, None, which)
+}
+
+/// [`sample_color`] over the box the Eyedropper reads at view `zoom` ([`sample_rect_at`]); `None`
+/// is the centred square, as the Color Sampler always uses (#11751).
+pub fn sample_color_at(doc: &Document, active: Option<LayerId>, x: f64, y: f64, size: u32, zoom: Option<f64>, which: SampleLayers) -> [f32; 4] {
+    let Some(rect) = sample_rect_at(x, y, size, zoom, doc.bounds()) else { return [0.0; 4] };
     let Some(src) = sampled_document(doc, active, which) else { return [0.0; 4] };
-    let buf = imagenor_compose::render(&src, rect);
     if size == 1 {
-        return buf.px.first().copied().unwrap_or_default();
+        return imagenor_compose::render(&src, rect).px.first().copied().unwrap_or_default();
     }
-    average(&buf.px, averaging_model(doc), doc.depth)
+    // At low zoom the capped sample is up to 4096 square. Average bounded row bands instead
+    // of materializing a full RGBA float buffer on every pointer move.
+    let format = PixelFormat::new(averaging_model(doc), doc.depth, false);
+    let channels = format.channels().min(8);
+    let mut sum = [0.0_f64; 8];
+    let mut coverage = 0.0_f64;
+    let mut native = [0.0; 8];
+    for y in (rect.y0..rect.y1).step_by(32) {
+        let band = Rect::new(rect.x0, y, rect.x1, y.saturating_add(32).min(rect.y1));
+        for pixel in imagenor_compose::render(&src, band).px {
+            let alpha = if pixel[3].is_finite() { pixel[3].clamp(0.0, 1.0) } else { 0.0 };
+            if alpha <= 0.0 || pixel[..3].iter().any(|value| !value.is_finite()) {
+                continue;
+            }
+            let count = imagenor_raster::from_rgba_into(&format, pixel, &mut native).min(channels);
+            for (sum, value) in sum.iter_mut().zip(&native[..count]) {
+                *sum += f64::from(*value) * f64::from(alpha);
+            }
+            coverage += f64::from(alpha);
+        }
+    }
+    if coverage <= 0.0 {
+        return [0.0; 4];
+    }
+    let mean: [f32; 8] = std::array::from_fn(|channel| quantize((sum[channel] / coverage) as f32, doc.depth));
+    let [red, green, blue, _] = imagenor_raster::to_rgba(&format, &mean[..channels]);
+    let pixels = f64::from(rect.width()) * f64::from(rect.height());
+    [red, green, blue, quantize((coverage / pixels) as f32, doc.depth)]
 }
 
 /// The colour model the averages are taken in: the document's, except CMYK. CMYK documents are
@@ -185,6 +243,49 @@ fn averaging_model(doc: &Document) -> ColorMode {
         m => m,
     }
 }
+
+/// The sampled document's native CMYK inks, before display conversion (#11640).
+/// Uses the same layers and zoom-dependent box as the Eyedropper. Coverage weights the
+/// mean, and integer documents round it to their channel precision.
+///
+/// Unsupported stacks keep the existing RGB pick. In particular, do not enter the ink
+/// compositor's whole-document split route on every pointer move (see #11681).
+pub fn sample_cmyk_at(doc: &Document, active: Option<LayerId>, x: f64, y: f64, size: u32, zoom: Option<f64>, which: SampleLayers) -> Option<[f32; 4]> {
+    if doc.mode != ColorMode::Cmyk {
+        return None;
+    }
+    let rect = sample_rect_at(x, y, size, zoom, doc.bounds())?;
+    let src = sampled_document(doc, active, which)?;
+    if !imagenor_compose::cmyk::supports(&src) {
+        return None;
+    }
+    let mut sum = [0.0f64; 4];
+    let mut coverage = 0.0f64;
+    // A zoomed-out sample can span thousands of rows. Retain only a bounded band.
+    imagenor_compose::cmyk::render_cmyk_bands(&src, rect, 32, |band| {
+        for [c, m, y, k, a] in band.px {
+            if !a.is_finite() || a <= 0.0 {
+                continue;
+            }
+            let inks = [c, m, y, k];
+            if inks.iter().any(|v| !v.is_finite()) {
+                return Err(());
+            }
+            let weight = f64::from(a.clamp(0.0, 1.0));
+            for (s, ink) in sum.iter_mut().zip(inks) {
+                *s += f64::from(ink.clamp(0.0, 1.0)) * weight;
+            }
+            coverage += weight;
+        }
+        Ok(())
+    })?
+    .ok()?;
+    (coverage > 0.0).then(|| sum.map(|s| quantize((s / coverage) as f32, doc.depth)))
+}
+
+#[cfg(test)]
+#[path = "sample_cmds/cmyk_pick_tests.rs"]
+mod cmyk_pick_tests;
 
 fn bad(cmd: &str, msg: impl Into<String>) -> EngineError {
     EngineError::BadParams { cmd: cmd.into(), msg: msg.into() }
@@ -225,15 +326,19 @@ pub fn specs() -> Vec<CommandSpec> {
         label: "Sample Color",
         menu: &[],
         shortcut: None,
-        params: r##"{"x":f64,"y":f64,"size":"point"|1|3|5|11|31|51|101=1,"sampleLayer":"current"|"currentAndBelow"|"all"|"allNoAdjustments"|"currentAndBelowNoAdjustments"="all"} → [r,g,b,a] (the Eyedropper's Sample Size and Sample: the composite pixel, or the average of the size×size square centred on it, clipped to the canvas; transparent off the canvas)"##,
+        params: r##"{"x":f64,"y":f64,"size":"point"|1|3|5|11|31|51|101=1,"zoom":f64? (positive view scale; absent keeps the centered document-pixel box),"sampleLayer":"current"|"currentAndBelow"|"all"|"allNoAdjustments"|"currentAndBelowNoAdjustments"="all"} → [r,g,b,a] (the Eyedropper's Sample Size and Sample: the composite pixel, or the average of the size×size square centred on it, clipped to the canvas; transparent off the canvas)"##,
         enabled: |s| s.active().map(|_| ()).ok_or_else(|| "no document open".into()),
         run: |s: &mut Session, p: &Value| {
             const CMD: &str = "document.sampleColor";
             let (x, y) = (coord(CMD, p, "x")?, coord(CMD, p, "y")?);
             let size = size_param(CMD, p)?;
             let which = layers_param(CMD, p)?;
+            let zoom = match p.get("zoom") {
+                None | Some(Value::Null) => None,
+                Some(v) => Some(v.as_f64().filter(|v| v.is_finite() && *v > 0.0).ok_or_else(|| bad(CMD, "zoom must be a finite positive number"))?),
+            };
             let d = s.active().ok_or(EngineError::NoDocument)?;
-            Ok(json!(sample_color(&d.doc, d.active_layer, x, y, size, which)))
+            Ok(json!(sample_color_at(&d.doc, d.active_layer, x, y, size, zoom, which)))
         },
         journal: false,
     }]

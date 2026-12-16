@@ -7,6 +7,9 @@ use crate::ImagenorApp;
 use crate::state::{Dialog, DialogKind};
 use crate::widgets::{ButtonRole, DialogButton, dialog_buttons};
 
+#[path = "rename_layers_ui.rs"]
+pub(crate) mod rename_layers_ui;
+
 /// A dialog body sets this field to the key of the text field whose Browse… button was clicked;
 /// [`show`] takes it out again and opens the matching file or folder dialog.
 pub(crate) const BROWSE_FIELD: &str = "__browse";
@@ -437,6 +440,8 @@ pub fn show(app: &mut ImagenorApp, ctx: &egui::Context) {
                 DialogKind::Command if crate::channel_options_ui::owns(&fields) => crate::channel_options_ui::body(ui, &mut fields),
                 DialogKind::Command if crate::channel_options_ui::owns_new_spot(&fields) => crate::channel_options_ui::new_spot_body(ui, &mut fields),
                 DialogKind::Command if crate::shape_dialog::owns(&fields) => crate::shape_dialog::body(app, ui, &mut fields),
+                DialogKind::Command if crate::convert_layers_filters_prompt::owns(&fields) => crate::convert_layers_filters_prompt::body(ui, &mut fields),
+                DialogKind::Command if crate::grayscale_mode_prompt::owns(&fields) => crate::grayscale_mode_prompt::body(ui, &mut fields),
                 DialogKind::Command if crate::delete_layer_prompt::owns(&fields) => crate::delete_layer_prompt::body(ui, &mut fields),
                 DialogKind::Command if crate::disk_change_prompt::owns(&fields) => crate::disk_change_prompt::body(ui, &fields),
                 DialogKind::Command if crate::replace_prompt::owns(&fields) => crate::replace_prompt::body(ui, &fields),
@@ -444,6 +449,7 @@ pub fn show(app: &mut ImagenorApp, ctx: &egui::Context) {
                 DialogKind::Command if crate::new_layer_ui::owns(&fields) => crate::new_layer_ui::body(ui, &mut fields),
                 DialogKind::Command if crate::mask_trash_prompt::owns(&fields) => crate::mask_trash_prompt::body(ui, &fields),
                 DialogKind::Command if crate::rasterize_prompt::owns(&fields) => crate::rasterize_prompt::body(ui, &fields),
+                DialogKind::Command if rename_layers_ui::owns(&fields) => rename_layers_ui::body(ui, &mut fields),
                 DialogKind::Command if crate::duplicate_layer_ui::owns(&fields) => crate::duplicate_layer_ui::body(app, ui, &mut fields),
                 DialogKind::Command if crate::stack_dialog::owns(&fields) => crate::stack_dialog::body(app, ui, &mut fields, d.id),
                 DialogKind::Command if crate::tool_reset::owns(&fields) => crate::tool_reset::body(ui),
@@ -451,7 +457,8 @@ pub fn show(app: &mut ImagenorApp, ctx: &egui::Context) {
                 DialogKind::Command if crate::variables_ui::owns(&fields) => crate::variables_ui::body(app, ui, &mut fields),
                 DialogKind::Command if crate::file_ui::owns(&fields) => crate::file_ui::body(app, ui, &mut fields, d.id),
                 DialogKind::Command if crate::color_picker_ui::owns(&fields) => {
-                    outcome = crate::color_picker_ui::body(ui, &mut fields);
+                    let space = crate::color_picker_ui::cmyk_space(app);
+                    outcome = imagenor_color::convert::with_cmyk_space(space.as_ref(), || crate::color_picker_ui::body(ui, &mut fields));
                     crate::color_picker_ui::take_add_swatch(app, &mut fields);
                     if let Some(web) = fields.get("__webOnly").and_then(Value::as_bool) {
                         app.ui.color_panel.web_only = web;
@@ -466,6 +473,7 @@ pub fn show(app: &mut ImagenorApp, ctx: &egui::Context) {
                 DialogKind::Command if crate::adjust_dialog::owns(&fields) => crate::adjust_dialog::body(app, ui, &mut fields),
                 DialogKind::Command if crate::blur_pins::owns(&fields) => crate::blur_pins::body(ui, &mut fields),
                 DialogKind::Command if fields.contains_key("__filter") => {
+                    fields.insert("__iccDialogId".into(), json!(d.id));
                     // Color Settings: the monitor profile in use can change while it is open.
                     if fields.get("__command").and_then(Value::as_str) == Some("edit.colorSettings") {
                         fields.insert("__note".into(), Value::String(crate::monitor_status::note(app)));
@@ -512,6 +520,9 @@ pub fn show(app: &mut ImagenorApp, ctx: &egui::Context) {
                     outcome = Some(true);
                 }
             } else {
+                if matches!(d.kind, DialogKind::Command) && crate::profile_import_ui::owns(&fields) {
+                    crate::profile_import_ui::buttons(app, ui, d.id);
+                }
                 // The Color Table dialog loads and saves `.act` files, as in Photoshop.
                 if matches!(d.kind, DialogKind::Command) && crate::color_table_ui::owns(&fields) {
                     crate::color_table_ui::buttons(app, ui, d.id, &mut fields);
@@ -537,6 +548,10 @@ pub fn show(app: &mut ImagenorApp, ctx: &egui::Context) {
                             tl!("Create")
                         } else if crate::open_prompt::owns_damage(&d.fields) {
                             tl!("Continue")
+                        } else if crate::convert_layers_filters_prompt::owns(&fields) {
+                            "Yes"
+                        } else if crate::grayscale_mode_prompt::owns(&fields) {
+                            crate::grayscale_mode_prompt::ok_label(&fields)
                         } else if crate::delete_layer_prompt::owns(&d.fields) {
                             tl!("Delete")
                         } else if crate::disk_change_prompt::owns(&d.fields) || crate::replace_prompt::owns(&d.fields) {
@@ -572,6 +587,18 @@ pub fn show(app: &mut ImagenorApp, ctx: &egui::Context) {
                                 fields.insert("choice".into(), json!("delete"));
                             } else if hit == Some(ButtonRole::Default) {
                                 fields.insert("choice".into(), json!("apply"));
+                            }
+                            hit
+                        } else if crate::convert_layers_filters_prompt::owns(&fields) {
+                            let hit = dialog_buttons(ui, &[ok, cancel, DialogButton::new(ButtonRole::Alternate, "No", 84.0)]);
+                            if hit == Some(ButtonRole::Alternate) {
+                                fields.insert("retainFilters".into(), json!(false));
+                            }
+                            hit
+                        } else if crate::grayscale_mode_prompt::owns(&fields) && crate::grayscale_mode_prompt::is_flatten(&fields) {
+                            let hit = dialog_buttons(ui, &[ok, cancel, DialogButton::new(ButtonRole::Alternate, "Don't Flatten", 120.0)]);
+                            if hit == Some(ButtonRole::Alternate) {
+                                fields.insert("flatten".into(), json!(false));
                             }
                             hit
                         } else if crate::rasterize_prompt::is_filter(&fields) {
@@ -745,11 +772,14 @@ const ROUTES: &[fn(&Fields) -> bool] = &[
     crate::channel_options_ui::owns_new_spot,
     crate::shape_dialog::owns,
     crate::delete_layer_prompt::owns,
+    crate::convert_layers_filters_prompt::owns,
+    crate::grayscale_mode_prompt::owns,
     crate::disk_change_prompt::owns,
     crate::actions::owns_insert_stop,
     crate::new_layer_ui::owns,
     crate::mask_trash_prompt::owns,
     crate::rasterize_prompt::owns,
+    rename_layers_ui::owns,
     crate::duplicate_layer_ui::owns,
     crate::stack_dialog::owns,
     crate::tool_reset::owns,
@@ -813,6 +843,20 @@ pub fn confirm(app: &mut ImagenorApp, id: u64) -> Result<Value, String> {
         }
         crate::guide_layout_ui::validate(app, &d.fields)?;
     }
+    if let Some(dialog) = app.ui.dialogs.iter().find(|d| d.id == id).filter(|d| rename_layers_ui::owns(&d.fields)) {
+        rename_layers_ui::validate(app, &dialog.fields)?;
+    }
+    if let Some(dialog) = app.ui.dialogs.iter().find(|d| d.id == id).filter(|d| crate::convert_layers_filters_prompt::owns(&d.fields)).cloned() {
+        let result = crate::convert_layers_filters_prompt::confirm(app, &dialog.fields)?;
+        let _ = app.ui.close_dialog(id);
+        return Ok(result);
+    }
+    if let Some(dialog) = app.ui.dialogs.iter().find(|d| d.id == id).filter(|d| crate::grayscale_mode_prompt::owns(&d.fields)).cloned() {
+        crate::grayscale_mode_prompt::validate(app, &dialog.fields)?;
+        let result = crate::grayscale_mode_prompt::confirm(app, &dialog.fields)?;
+        let _ = app.ui.close_dialog(id);
+        return Ok(result);
+    }
     let d = app.ui.close_dialog(id).ok_or_else(|| format!("no dialog {id}"))?;
     match d.kind {
         DialogKind::NewDocument => {
@@ -843,6 +887,7 @@ pub fn confirm(app: &mut ImagenorApp, id: u64) -> Result<Value, String> {
         DialogKind::Command if crate::new_layer_ui::owns(&d.fields) => crate::new_layer_ui::confirm(app, &d.fields),
         DialogKind::Command if crate::mask_trash_prompt::owns(&d.fields) => crate::mask_trash_prompt::confirm(app, &d.fields),
         DialogKind::Command if crate::rasterize_prompt::owns(&d.fields) => crate::rasterize_prompt::confirm(app, &d.fields),
+        DialogKind::Command if rename_layers_ui::owns(&d.fields) => rename_layers_ui::confirm(app, &d.fields),
         DialogKind::Command if crate::duplicate_layer_ui::owns(&d.fields) => crate::duplicate_layer_ui::confirm(app, &d.fields),
         DialogKind::Command if crate::stack_dialog::owns(&d.fields) => crate::stack_dialog::confirm(app, &d.fields),
         DialogKind::Command if crate::tool_reset::owns(&d.fields) => crate::tool_reset::confirm(app),

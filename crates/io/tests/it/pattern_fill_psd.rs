@@ -28,7 +28,12 @@ fn doc(mode: ColorMode, depth: SampleType) -> Document {
 /// as Edit › Fill would paint it: an RGB pattern is grey in a Grayscale document).
 fn max_diff(d: &Document, back: &Document) -> f32 {
     let fmt = d.pixel_format();
-    let want = imagenor_compose::flatten(d).px.iter().map(|p| imagenor_raster::to_rgba(&fmt, &imagenor_raster::from_rgba(&fmt, *p))).collect::<Vec<_>>();
+    // Start with the original RGB pattern. Flattening a CMYK document already
+    // paints the RGB pattern through its CMYK profile; converting that display
+    // result a second time incorrectly assumes a gamut mapping is idempotent.
+    let mut rgb = d.clone();
+    rgb.mode = ColorMode::Rgb;
+    let want = imagenor_compose::flatten(&rgb).px.iter().map(|p| imagenor_raster::to_rgba(&fmt, &imagenor_raster::from_rgba(&fmt, *p))).collect::<Vec<_>>();
     let got = imagenor_compose::flatten(back);
     want.iter().zip(&got.px).flat_map(|(p, q)| p.iter().zip(q).map(|(u, v)| (u - v).abs())).fold(0.0, f32::max)
 }

@@ -138,6 +138,16 @@ fn choices(id: &str) -> Option<&'static [(&'static str, &'static str)]> {
 /// (direct specs/Last Filter). Filters outside the core and extended families are unaffected.
 pub(crate) fn validate_params(id: &str, params: &Value) -> Result<()> {
     let bad = |msg| EngineError::BadParams { cmd: id.into(), msg };
+    if id == "image.adjustments.hueSaturation"
+        && let Some(value) = params.get("hue")
+    {
+        let colorize = params.get("colorize").and_then(Value::as_bool) == Some(true);
+        let (min, max) = crate::adjust_params::hue_saturation_bounds(colorize);
+        if !value.as_f64().is_some_and(|v| (f64::from(min)..=f64::from(max)).contains(&v)) {
+            return Err(bad(format!("`hue` must be a number in {min}..{max}")));
+        }
+    }
+
     if let Some(choices) = choices(id) {
         for &(key, allowed) in choices {
             if let Some(value) = params.get(key)
@@ -539,5 +549,31 @@ mod tests {
         assert_eq!(params["foreground"], json!(s.tools.foreground));
         assert_eq!(params["background"], json!(s.tools.background));
         s.execute("filter.render.fibers", params).unwrap();
+    }
+    #[test]
+    fn hue_saturation_accepts_colorize_hues_and_keeps_shift_bounds() {
+        let id = "image.adjustments.hueSaturation";
+        let mut s = session(8);
+        let doc = s.active().unwrap().doc.clone();
+        for (colorize, accepted, rejected) in [(false, [-180.0, 180.0], [-180.01, 189.0]), (true, [0.0, 360.0], [-0.01, 360.01])] {
+            for hue in accepted {
+                s.precheck(id, &json!({"hue":hue,"colorize":colorize})).unwrap();
+            }
+            for hue in rejected {
+                let error = s.execute(id, json!({"hue":hue,"colorize":colorize})).unwrap_err();
+                assert!(matches!(error, EngineError::BadParams { .. }) && error.to_string().contains("`hue`"), "{error}");
+                assert!(Arc::ptr_eq(&s.active().unwrap().doc, &doc));
+            }
+        }
+        rejected(&mut s, id, "hue", json!(189.0));
+        let sample = |s: &Session| {
+            let state = s.active().unwrap();
+            state.doc.layer(state.active_layer.unwrap()).unwrap().surface().unwrap().read_region(Rect::new(4, 4, 5, 5))
+        };
+        let before = sample(&s);
+        s.execute(id, json!({"hue":189.0,"saturation":64.0,"lightness":28.0,"colorize":true})).unwrap();
+        let after = sample(&s);
+        assert_ne!(after, before);
+        assert!(after[2] > after[1] && after[1] > after[0], "189 degrees yields a blue-leaning cyan: {after:?}");
     }
 }

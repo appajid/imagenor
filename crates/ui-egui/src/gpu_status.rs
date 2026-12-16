@@ -301,7 +301,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn system_info_copy_and_api_stay_english_in_czech_ui() {
+    fn system_info_copy_and_api_stay_english_after_unsupported_language_request() {
         let mut app = ImagenorApp::new(imagenor_engine::Session::new(), crate::Services::default());
         app.perf.gpu_info.adapter = "Test GPU".into();
         app.perf.gpu_info.preference = "auto".into();
@@ -310,7 +310,7 @@ mod tests {
             assert_eq!(system_info(&app), english, "clipboard diagnostics include English monitor profiles too");
             let result = crate::menus::invoke(&mut app, &egui::Context::default(), "help.systemInfo", json!({})).unwrap();
             assert_eq!(result["info"]["lines"], json!(english));
-            assert_eq!(crate::i18n::current().code(), "cs", "diagnostics restore the drawing language");
+            assert_eq!(crate::i18n::current().code(), "en", "unsupported UI languages retain Imagenor English");
             let screen = system_info_ui(&app);
             let cs = crate::i18n::current();
             let adapter = crate::i18n::fmt(crate::i18n::tr(cs, "Graphics adapter: {adapter}"), &[("adapter", "Test GPU")]);

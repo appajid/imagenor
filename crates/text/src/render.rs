@@ -7,9 +7,13 @@ use imagenor_raster::Surface;
 use skrifa::instance::{LocationRef, NormalizedCoord, Size};
 use skrifa::outline::DrawSettings;
 use skrifa::{GlyphId, MetadataProvider};
+use std::sync::Arc;
 
+use crate::color_glyphs::{Ink, Limits, NoPaint, OutlineBounds, Painter, Shape};
+use crate::glyph_color_context::Context as ColorContext;
 use crate::layout::{GlyphOrient, PlacedGlyph, TextLayout};
 use crate::raster::{Bounds, Coverage, LineSink, Pen, Xform, rect_to};
+use crate::svg_glyphs::{self, SvgGlyph};
 use crate::warp::{Placement, Warp};
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -60,7 +64,7 @@ fn nothing(format: PixelFormat) -> Rendered {
 
 /// Maps raw area-coverage to the opacity Photoshop's anti-alias modes imply. Exponents above 1 thin
 /// the fringe (sharper); below 1 widen it (stronger smoothing).
-fn shape_antialias_coverage(cv: f32, mode: AntiAlias) -> f32 {
+pub(crate) fn shape_antialias_coverage(cv: f32, mode: AntiAlias) -> f32 {
     if !cv.is_finite() {
         return 0.0;
     }
@@ -144,14 +148,17 @@ fn glyph_is_placed(layout: &TextLayout, g: &PlacedGlyph, warp: Option<&Warp>) ->
     let Ok(font) = skrifa::FontRef::from_index(face.font.data.as_ref(), face.font.index) else {
         return false;
     };
-    if font.outline_glyphs().get(GlyphId::new(g.id)).is_none() {
+    let coords: Vec<NormalizedCoord> = face.coords.iter().map(|&c| NormalizedCoord::from_bits(c)).collect();
+    // A colour glyph paints its layers or its SVG document, so it counts even when its base glyph
+    // has no outline.
+    let id = GlyphId::new(g.id);
+    if font.outline_glyphs().get(id).is_none() && color_glyph(&font, id, &coords).is_none() && !svg_glyphs::has(&font, id) {
         return false;
     }
-    if let Some(w) = warp {
-        let coords: Vec<NormalizedCoord> = face.coords.iter().map(|&c| NormalizedCoord::from_bits(c)).collect();
-        if matches!(w.place_glyph(glyph_center(layout, g, &font, face.size_px, &coords)), Placement::Hidden) {
-            return false;
-        }
+    if let Some(w) = warp
+        && matches!(w.place_glyph(glyph_center(layout, g, &font, face.size_px, &coords)), Placement::Hidden)
+    {
+        return false;
     }
     true
 }
@@ -170,7 +177,9 @@ fn visible_color_passes(layout: &TextLayout, warp: Option<&Warp>) -> Vec<(Color,
         }
     };
     for g in &layout.glyphs {
-        let Some(st) = layout.styles.get(g.style as usize) else { continue };
+        let Some(st) = layout.styles.get(g.style as usize) else {
+            continue;
+        };
         if !(st.color.alpha.is_finite() && st.color.alpha > 0.0) {
             continue;
         }
@@ -179,7 +188,9 @@ fn visible_color_passes(layout: &TextLayout, warp: Option<&Warp>) -> Vec<(Color,
         }
     }
     for d in &layout.decorations {
-        let Some(st) = layout.styles.get(d.style as usize) else { continue };
+        let Some(st) = layout.styles.get(d.style as usize) else {
+            continue;
+        };
         record(st.color, false);
     }
     colors
@@ -195,10 +206,37 @@ fn draw_pass(layout: &TextLayout, transform: &Xform, sink: &mut impl LineSink, o
         let Ok(font) = skrifa::FontRef::from_index(face.font.data.as_ref(), face.font.index) else {
             continue;
         };
+        let coords: Vec<NormalizedCoord> = face.coords.iter().map(|&c| NormalizedCoord::from_bits(c)).collect();
+        // Colour glyphs paint in their own colours ([`paint_color_glyphs`]); only their extent
+        // counts here.
+        // Smoothed or crisp, a glyph's edges stay in its bounds.
+        if let Some(svg) = svg_glyph(&font, GlyphId::new(g.id), &coords, &st.color, false)
+            && let Some((glyph, None)) = place(layout, g, &font, face.size_px, &coords, warp)
+        {
+            if only_color.is_none()
+                && let Some([x0, y0, x1, y1]) = svg.bounds()
+            {
+                rect_to(sink, &transform.mul(&svg_units(&font, face.size_px, &coords, glyph)), x0, y0, x1, y1);
+            }
+            continue;
+        }
+        if let Some(color) = color_glyph(&font, GlyphId::new(g.id), &coords) {
+            if only_color.is_none()
+                && let Some((glyph, bend)) = place(layout, g, &font, face.size_px, &coords, warp)
+            {
+                let unit = font_units(&font, face.size_px, &coords, glyph);
+                let outline = |shape: Shape, m: &Xform, s: &mut Bounds| shape_into(&font, &coords, shape, unit.mul(m), transform, bend, s);
+                let mut b = Bounds::default();
+                let _ = color.paint(LocationRef::new(&coords), &mut OutlineBounds::new(&mut b, outline));
+                if let Some([x0, y0, x1, y1]) = b.rect {
+                    rect_to(sink, &Xform::IDENTITY, x0, y0, x1, y1);
+                }
+            }
+            continue;
+        }
         let Some(outline) = font.outline_glyphs().get(GlyphId::new(g.id)) else {
             continue;
         };
-        let coords: Vec<NormalizedCoord> = face.coords.iter().map(|&c| NormalizedCoord::from_bits(c)).collect();
         let mut glyph = glyph_xform(layout, g, face.skew_deg);
         // Type on a path moves each glyph rigidly: turned to the curve at its centre.
         let mut bend = warp;
@@ -264,9 +302,262 @@ fn draw_pass(layout: &TextLayout, transform: &Xform, sink: &mut impl LineSink, o
 }
 
 /// Font units (scaled to px, y up) → text space for a placed glyph: scales, faux italic,
+/// Where a placed glyph goes: its outline map (px-scaled font units, y up → text space) and the
+/// warp still to bend it with. `None` when type on a path hides it.
+fn place<'w>(
+    layout: &TextLayout,
+    g: &PlacedGlyph,
+    font: &skrifa::FontRef,
+    size_px: f32,
+    coords: &[NormalizedCoord],
+    warp: Option<&'w Warp>,
+) -> Option<(Xform, Option<&'w Warp>)> {
+    let face_skew = layout.faces.get(g.face as usize).map_or(0.0, |f| f.skew_deg);
+    let glyph = glyph_xform(layout, g, face_skew);
+    // Type on a path moves each glyph rigidly: turned to the curve at its centre.
+    match warp.map(|w| w.place_glyph(glyph_center(layout, g, font, size_px, coords))) {
+        None | Some(Placement::Bend) => Some((glyph, warp)),
+        Some(Placement::Hidden) => None,
+        Some(Placement::Frame(m)) => Some((Xform(m).mul(&glyph), None)),
+    }
+}
+
+/// `glyph` (see [`place`]) for unscaled font units, as colour glyphs paint in.
+fn font_units(font: &skrifa::FontRef, size_px: f32, coords: &[NormalizedCoord], glyph: Xform) -> Xform {
+    let upem = font.metrics(Size::unscaled(), LocationRef::new(coords)).units_per_em;
+    let k = if upem > 0 { f64::from(size_px) / f64::from(upem) } else { 0.0 };
+    glyph.mul(&Xform([k, 0.0, 0.0, k, 0.0, 0.0]))
+}
+
+/// `glyph` (see [`place`]) for SVG glyph units: font units with y pointing down.
+fn svg_units(font: &skrifa::FontRef, size_px: f32, coords: &[NormalizedCoord], glyph: Xform) -> Xform {
+    font_units(font, size_px, coords, glyph).mul(&Xform([1.0, 0.0, 0.0, -1.0, 0.0, 0.0]))
+}
+
+/// Draws `outline` through `local` (font space → text space), bent by `bend`, then mapped by
+/// `transform` into `sink`.
+fn draw_outline(
+    outline: &skrifa::outline::OutlineGlyph,
+    settings: DrawSettings,
+    local: Xform,
+    transform: &Xform,
+    bend: Option<&Warp>,
+    sink: &mut impl LineSink,
+) {
+    match bend {
+        Some(w) => {
+            let mut ws = WarpSink { inner: sink, warp: w, post: *transform };
+            let mut pen = Pen::new(&mut ws, local);
+            if outline.draw(settings, &mut pen).is_ok() {
+                skrifa::outline::OutlinePen::close(&mut pen);
+            }
+        }
+        None => {
+            let mut pen = Pen::new(sink, transform.mul(&local));
+            if outline.draw(settings, &mut pen).is_ok() {
+                skrifa::outline::OutlinePen::close(&mut pen);
+            }
+        }
+    }
+}
+
+/// The colour glyph `id` paints as, when the font has one and skrifa can walk its paint graph.
+/// A graph it cannot walk (too deep, a cycle, a broken offset) leaves the glyph to its plain
+/// outline in the text colour instead of dropping it.
+fn color_glyph<'a>(font: &skrifa::FontRef<'a>, id: GlyphId, coords: &[NormalizedCoord]) -> Option<skrifa::color::ColorGlyph<'a>> {
+    let color = font.color_glyphs().get(id)?;
+    color.paint(LocationRef::new(coords), &mut NoPaint).is_ok().then_some(color)
+}
+
+/// The SVG glyph `id` paints as, when the font's SVG table has one that parses, its
+/// `context-fill` in the text colour, its edges `crisp` or smoothed. Bent (warped) text leaves the glyph to its COLR or plain
+/// outline, which bend with the type; type on a path and every other transform draw it.
+fn svg_glyph(font: &skrifa::FontRef, id: GlyphId, coords: &[NormalizedCoord], color: &Color, crisp: bool) -> Option<Arc<SvgGlyph>> {
+    svg_glyph_rgb(font, id, coords, color.to_rgb(), crisp)
+}
+fn svg_glyph_rgb(font: &skrifa::FontRef, id: GlyphId, coords: &[NormalizedCoord], rgb: [f32; 3], crisp: bool) -> Option<Arc<SvgGlyph>> {
+    if !svg_glyphs::has(font, id) {
+        return None;
+    }
+    let upem = font.metrics(Size::unscaled(), LocationRef::new(coords)).units_per_em;
+    svg_glyphs::load(font, id, upem, rgb, crisp)
+}
+
+/// A colour glyph's clip [`Shape`], unscaled font units through `local` (font units → text
+/// space), into `sink`: a glyph's outline, or a clip box, bent by `bend` like the outlines so it
+/// still crops what it was meant to.
+fn shape_into(
+    font: &skrifa::FontRef,
+    coords: &[NormalizedCoord],
+    shape: Shape,
+    local: Xform,
+    transform: &Xform,
+    bend: Option<&Warp>,
+    sink: &mut impl LineSink,
+) {
+    match shape {
+        Shape::Glyph(id) => {
+            if let Some(outline) = font.outline_glyphs().get(id) {
+                draw_outline(&outline, DrawSettings::unhinted(Size::unscaled(), LocationRef::new(coords)), local, transform, bend, sink);
+            }
+        }
+        Shape::Box(b) => {
+            let (x0, y0, x1, y1) = (f64::from(b.x_min), f64::from(b.y_min), f64::from(b.x_max), f64::from(b.y_max));
+            match bend {
+                Some(w) => rect_to(&mut WarpSink { inner: sink, warp: w, post: *transform }, &local, x0, y0, x1, y1),
+                None => rect_to(sink, &transform.mul(&local), x0, y0, x1, y1),
+            }
+        }
+    }
+}
+
+/// The premultiplied text accumulator colour glyphs composite into: `w` pixels wide, `format`'s
+/// colour channels then alpha, with the rows anything was drawn in.
+struct Canvas<'a> {
+    acc: &'a mut [f32],
+    w: usize,
+    format: &'a PixelFormat,
+    context: &'a ColorContext,
+}
+
+impl Canvas<'_> {
+    /// Composites `px`, a `ww`-wide window of premultiplied sRGB at `(x0, y0)`, over the text
+    /// in the document's colour model, times the text colour's opacity. `quantum` is the step of
+    /// the window's channels (0 for float windows).
+    fn put(&mut self, (x0, y0, ww): (usize, usize, usize), px: impl IntoIterator<Item = [f32; 4]>, color: &Color, quantum: f32) {
+        let format = self.format;
+        let n = format.mode.color_channels();
+        let stride = n + 1;
+        let opacity = color.alpha.clamp(0.0, 1.0);
+        // Float documents keep extended (HDR, signed) colours, as the plain passes do.
+        let keep_range = |v: f32| if format.sample == SampleType::F32 && v.is_finite() { v } else { v.clamp(0.0, 1.0) };
+        let (native_color, [r, gr, bl]) = self.context.foreground(color);
+        // Pixels in the text colour alone keep its own components, as plain glyphs do (a CMYK
+        // black stays K only instead of coming back from sRGB as a four-colour black).
+        let native = Some(native_color);
+        for (i, s) in px.into_iter().enumerate() {
+            let a = s[3] * opacity;
+            let o = ((y0 + i / ww) * self.w + x0 + i % ww) * stride;
+            let (true, Some(px)) = (a > 0.0, self.acc.get_mut(o..o + stride)) else { continue };
+            let straight = [s[0] / s[3], s[1] / s[3], s[2] / s[3]];
+            let rgb = straight.map(keep_range);
+            // A quantised window holds the text colour rounded to its step, then premultiplied
+            // and rounded again: half a step each, the second divided by the alpha.
+            let tolerance = 1e-5 + quantum / s[3];
+            let comps = match &native {
+                None => rgb.to_vec(),
+                Some(c) if straight.iter().zip([r, gr, bl]).all(|(v, f)| (v - f).abs() < tolerance) => c.iter().copied().map(keep_range).collect(),
+                Some(_) => self.context.native(rgb),
+            };
+            let keep = 1.0 - a;
+            for (p, c) in px.iter_mut().zip(&comps).take(n) {
+                *p = c * a + *p * keep;
+            }
+            px[n] = a + px[n] * keep;
+        }
+    }
+}
+
+/// The pixel window `[x0, y0, x1, y1]` (a pixel of margin around a glyph's bounds) clamped to a
+/// `w × h` raster, `None` when nothing of it is inside.
+fn window([x0, y0, x1, y1]: [f64; 4], w: usize, h: usize) -> Option<(usize, usize, usize, usize)> {
+    let clamp = |v: f64, hi: usize| v.clamp(0.0, hi as f64) as usize;
+    let (wx0, wy0, wx1, wy1) = (clamp(x0.floor() - 1.0, w), clamp(y0.floor() - 1.0, h), clamp(x1.ceil() + 1.0, w), clamp(y1.ceil() + 1.0, h));
+    (wx1 > wx0 && wy1 > wy0).then_some((wx0, wy0, wx1, wy1))
+}
+
+/// Paints the colour glyphs of `layout` in their own colours over the premultiplied accumulator
+/// (`w × h`, `format`'s colour channels then alpha): their palette's or SVG document's sRGB
+/// converted to the document's colour model, times the text colour's opacity. `None` when a
+/// glyph's buffers could not be reserved or `limits` ran out (see [`Limits`]).
+#[allow(clippy::too_many_arguments)]
+fn paint_color_glyphs(
+    layout: &TextLayout,
+    xf: &Xform,
+    warp: Option<&Warp>,
+    format: &PixelFormat,
+    antialias: AntiAlias,
+    acc: &mut [f32],
+    (w, h): (usize, usize),
+    mut limits: Limits,
+    context: &ColorContext,
+) -> Option<()> {
+    let mut canvas = Canvas { acc, w, format, context };
+    for g in &layout.glyphs {
+        let (Some(st), Some(face)) = (layout.styles.get(g.style as usize), layout.faces.get(g.face as usize)) else { continue };
+        // A glyph the text colour's opacity hides paints nothing; walking it would only spend the
+        // budget the visible text needs (as the plain passes skip it, `visible_color_passes`).
+        let opacity = st.color.alpha.clamp(0.0, 1.0);
+        if opacity.is_nan() || opacity <= 0.0 {
+            continue;
+        }
+        let Ok(font) = skrifa::FontRef::from_index(face.font.data.as_ref(), face.font.index) else { continue };
+        let coords: Vec<NormalizedCoord> = face.coords.iter().map(|&c| NormalizedCoord::from_bits(c)).collect();
+        let id = GlyphId::new(g.id);
+        // Without anti-aliasing the renderer draws hard edges; the artwork's own opacity stays.
+        let svg = svg_glyph_rgb(&font, id, &coords, context.foreground(&st.color).1, antialias == AntiAlias::None);
+        let color = color_glyph(&font, id, &coords);
+        if svg.is_none() && color.is_none() {
+            continue;
+        }
+        let Some((glyph, bend)) = place(layout, g, &font, face.size_px, &coords, warp) else { continue };
+        if let (Some(svg), None) = (&svg, bend) {
+            let m = xf.mul(&svg_units(&font, face.size_px, &coords, glyph));
+            let Some([x0, y0, x1, y1]) = svg.bounds() else { continue };
+            let corners = [m.apply(x0, y0), m.apply(x1, y0), m.apply(x1, y1), m.apply(x0, y1)];
+            let fold = |f: fn(f64, f64) -> f64, init: f64, y: bool| corners.iter().map(|p| if y { p.1 } else { p.0 }).fold(init, f);
+            let rect = [
+                fold(f64::min, f64::INFINITY, false),
+                fold(f64::min, f64::INFINITY, true),
+                fold(f64::max, f64::NEG_INFINITY, false),
+                fold(f64::max, f64::NEG_INFINITY, true),
+            ];
+            let Some((wx0, wy0, wx1, wy1)) = window(rect, w, h) else { continue };
+            let (ww, wh) = (wx1 - wx0, wy1 - wy0);
+            let to_window = Xform([1.0, 0.0, 0.0, 1.0, -(wx0 as f64), -(wy0 as f64)]).mul(&m);
+            // Drawing the window and compositing it into the text are two passes over it.
+            limits.work = limits.work.checked_sub((ww as u64).checked_mul(wh as u64)?.checked_mul(2)?)?;
+            // A document the renderer refuses (too costly filters, too many layers) draws nothing.
+            let Some(pixmap) = svg.render(&to_window, u32::try_from(ww).ok()?, u32::try_from(wh).ok()?, limits.bytes, limits.work) else { continue };
+            // The pixmap's alpha is the artwork's opacity times its edge coverage, which cannot be
+            // told apart, so the anti-aliasing curves that reshape outline coverage leave it as is.
+            let px = pixmap.pixels().iter().map(|p| [p.red(), p.green(), p.blue(), p.alpha()].map(|v| f32::from(v) / 255.0));
+            canvas.put((wx0, wy0, ww), px, &st.color, 1.0 / 255.0);
+            continue;
+        }
+        let Some(color) = color else { continue };
+        let unit = font_units(&font, face.size_px, &coords, glyph);
+        // The window the glyph can paint: its fills within their clips.
+        let mut b = Bounds::default();
+        let outline = |shape: Shape, m: &Xform, s: &mut Bounds| shape_into(&font, &coords, shape, unit.mul(m), xf, bend, s);
+        if color.paint(LocationRef::new(&coords), &mut OutlineBounds::new(&mut b, outline)).is_err() {
+            continue;
+        }
+        let Some(rect) = b.rect else { continue };
+        let Some((wx0, wy0, wx1, wy1)) = window(rect, w, h) else { continue };
+        let (ww, wh) = (wx1 - wx0, wy1 - wy0);
+        let to_window = Xform([1.0, 0.0, 0.0, 1.0, -(wx0 as f64), -(wy0 as f64)]).mul(xf);
+        let palettes = font.color_palettes();
+        let palette = palettes.get(0);
+        let [r, gr, bl] = context.foreground(&st.color).1;
+        let outline = |shape: Shape, m: &Xform, s: &mut Coverage| shape_into(&font, &coords, shape, unit.mul(m), &to_window, bend, s);
+        let ink = Ink { palette: palette.as_ref().map_or(&[][..], |p| p.colors()), foreground: [r, gr, bl, 1.0] };
+        let mut painter = Painter::new(ww, wh, outline, to_window.mul(&unit), ink, antialias, limits);
+        if color.paint(LocationRef::new(&coords), &mut painter).is_err() {
+            continue;
+        }
+        // Compositing the window into the text is one more pass over it.
+        limits.work = painter.work_left().checked_sub((ww as u64).checked_mul(wh as u64)?)?;
+        canvas.put((wx0, wy0, ww), painter.finish()?, &st.color, 0.0);
+    }
+    Some(())
+}
+
 /// baseline shift, and the vertical-type orientation.
 fn glyph_xform(layout: &TextLayout, g: &PlacedGlyph, face_skew_deg: f32) -> Xform {
-    let Some(st) = layout.styles.get(g.style as usize) else { return Xform([1.0, 0.0, 0.0, -1.0, g.x as f64, g.y as f64]) };
+    let Some(st) = layout.styles.get(g.style as usize) else {
+        return Xform([1.0, 0.0, 0.0, -1.0, g.x as f64, g.y as f64]);
+    };
     let hs = if st.horizontal_scale > 0.0 { st.horizontal_scale } else { 1.0 } as f64;
     let vs = if st.vertical_scale > 0.0 { st.vertical_scale } else { 1.0 } as f64;
     let skew_deg = if st.faux_italic { FAUX_ITALIC_DEG } else { 0.0 } + face_skew_deg;
@@ -301,19 +592,6 @@ pub fn layout_deform(layout: &TextLayout, layer: &imagenor_doc::TextLayer) -> Op
 /// The warp to apply to `layout` (None when `warp` is absent, `warpNone` or flat).
 pub fn layout_warp(layout: &TextLayout, warp: Option<&imagenor_doc::text::TextWarp>) -> Option<Warp> {
     Warp::new(warp?, layout.bounds()?)
-}
-
-/// Colour components in `format`'s model (without alpha).
-fn color_in(format: &PixelFormat, c: &Color) -> Vec<f32> {
-    let n = format.mode.color_channels();
-    if c.mode == format.mode {
-        c.c[..n].to_vec()
-    } else {
-        let [r, g, b] = c.to_rgb();
-        let mut v = imagenor_raster::from_rgba(&PixelFormat { alpha: false, ..*format }, [r, g, b, 1.0]);
-        v.truncate(n);
-        v
-    }
 }
 
 /// Document-space bounds of the drawn text (integer pixel rectangle).
@@ -372,6 +650,30 @@ pub(crate) fn rasterize_passes(
     antialias: AntiAlias,
     warp: Option<&Warp>,
     per_colour: bool,
+) -> Rendered {
+    rasterize_with_context(layout, transform, format, antialias, warp, per_colour, &ColorContext::legacy(format))
+}
+/// Rasterize with the destination document's ICC profile, retaining native foreground inks.
+pub fn rasterize_managed(
+    layout: &TextLayout,
+    transform: &Affine,
+    format: PixelFormat,
+    antialias: AntiAlias,
+    warp: Option<&Warp>,
+    icc: Option<&[u8]>,
+) -> Rendered {
+    let colors = ColorContext::new(format, icc);
+    rasterize_with_context(layout, transform, format, antialias, warp, true, &colors)
+}
+#[allow(clippy::too_many_arguments)]
+fn rasterize_with_context(
+    layout: &TextLayout,
+    transform: &Affine,
+    format: PixelFormat,
+    antialias: AntiAlias,
+    warp: Option<&Warp>,
+    per_colour: bool,
+    context: &ColorContext,
 ) -> Rendered {
     let format = PixelFormat { alpha: true, ..format };
     let rect = ink_rect_warped(layout, transform, warp);
@@ -442,9 +744,16 @@ pub(crate) fn rasterize_passes(
                 }
             }
         }
-        let comps = color_in(&format, &c);
+        let comps = context.foreground(&c).0;
         let a = c.alpha.clamp(0.0, 1.0);
         composite(&mut acc, w, sub, &cov, stride, &comps, a, antialias);
+    }
+    // Colour glyphs get what the plain passes left of both budgets: the bytes beside the
+    // accumulator and the output surface ([`fits_raster_budget`]), and the pixel work.
+    let deep = (w as u64).saturating_mul(h as u64).saturating_mul(stride as u64).saturating_mul(size_of::<f32>() as u64 + format.sample.bytes() as u64);
+    let limits = Limits { bytes: MAX_RASTER_BYTES.saturating_sub(deep), work: MAX_PASS_PIXELS.saturating_sub(pass_pixels) };
+    if paint_color_glyphs(layout, &xf, warp, &format, antialias, &mut acc, (w, h), limits, context).is_none() {
+        return nothing(format);
     }
     // Unpremultiply.
     unpremultiply(&mut acc, n, stride, format.sample);
@@ -465,7 +774,9 @@ fn composite(acc: &mut [f32], width: usize, sub: Rect, cov: &[f32], stride: usiz
         return;
     }
     let row = |acc: &mut [f32], cov: &[f32]| {
-        let Some(acc) = acc.get_mut(x0..x1) else { return };
+        let Some(acc) = acc.get_mut(x0..x1) else {
+            return;
+        };
         for (cv, px) in cov.iter().zip(acc.chunks_exact_mut(stride)) {
             let cv = shape_antialias_coverage(*cv, antialias);
             let s = cv * a;

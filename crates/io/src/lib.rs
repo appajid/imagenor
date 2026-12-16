@@ -62,6 +62,7 @@ mod pcraft_cache;
 pub mod pdf;
 mod pdn;
 pub use pcraft_cache::PcraftExportCache;
+mod pixel_budget;
 pub mod pixels;
 mod psd_export;
 mod psd_import;
@@ -92,6 +93,9 @@ pub use psd_import::{psd_to_document, psd_to_document_with};
 /// Errors from import/export.
 #[derive(Debug, thiserror::Error)]
 pub enum IoError {
+    /// A caller's decoded-pixel budget was exceeded before raster materialisation.
+    #[error("decoding needs about {required} pixel bytes, which exceeds the {limit} byte memory budget")]
+    PixelBudget { required: u64, limit: u64 },
     /// Paint.NET document decode failure.
     #[error("PDN: {0}")]
     Pdn(String),
@@ -198,11 +202,13 @@ pub enum XmpEmbed {
     /// Embed the document's whole XMP packet and free-form text.
     #[default]
     All,
-    /// Embed no XMP or free-form text.
+    /// Omit document XMP and free-form text; PDF plate descriptions remain file metadata.
     None,
 }
 
 /// Export options.
+pub use pdf::{PdfOptions, PdfX1a};
+
 #[derive(Debug, Clone)]
 pub struct ExportOptions {
     /// Codec options for flat formats.
@@ -236,6 +242,9 @@ pub struct ExportOptions {
     /// PSD/PSB and layered TIFF: read and embed the files linked smart objects name (see
     /// [`PsdExportOptions::read_linked_files`]). On by default; automation turns it off.
     pub read_linked_files: bool,
+    /// PDF: save spot channels as named Separation plates (default true).
+    pub pdf_spot_plates: bool,
+    pub pdf: PdfOptions,
 }
 
 impl Default for ExportOptions {
@@ -251,6 +260,8 @@ impl Default for ExportOptions {
             document_path: None,
             pcraft_cache: None,
             read_linked_files: true,
+            pdf_spot_plates: true,
+            pdf: PdfOptions::default(),
         }
     }
 }
@@ -298,6 +309,65 @@ fn is_psd_input(name: &str, bytes: &[u8]) -> bool {
     is_psd(bytes) || (PSD_EXTS.iter().any(|e| has_extension(name, e)) && imagenor_codecs::detect(bytes).is_none())
 }
 
+/// How an import bounds its pixel memory before decoding pixels, for a caller that must fit
+/// several imports into one memory budget.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImportPreflight {
+    /// PSD/PSB: the import's own layer/mask/merged preflight, lowered by
+    /// [`ImportOptions::psd_max_pixel_bytes`].
+    Psd,
+    /// TIFF: a layered page uses [`ImportOptions::psd_max_pixel_bytes`]; a flat page is decoded
+    /// in bands, so the caller bounds its whole canvas from the page's header
+    /// ([`imagenor_codecs::tiff_info`]).
+    Tiff,
+    /// A flat raster decoded into one image, bounded by
+    /// [`ImportOptions::flat_max_pixel_bytes`].
+    Flat,
+    /// Affinity, OpenRaster, Krita, XCF, PDN, SVG, camera raw and `.ignr` files: this build has
+    /// no header-only estimate of their pixel memory before decoding.
+    Unbounded,
+}
+
+/// Which [`ImportPreflight`] applies to importing `name` and `bytes`.
+///
+/// The order matches [`import_stages`]; keep the two in step.
+pub fn import_preflight(name: &str, bytes: &[u8]) -> ImportPreflight {
+    if has_extension(name, imagenor_format::EXTENSION) || imagenor_format::is_pcraft(bytes) {
+        return ImportPreflight::Unbounded;
+    }
+    if is_psd(bytes) {
+        return ImportPreflight::Psd;
+    }
+    if affinity::is_affinity(bytes) || affinity::has_extension(name) {
+        return ImportPreflight::Unbounded;
+    }
+    if ora::is_ora(bytes) || has_extension(name, "ora") {
+        return ImportPreflight::Unbounded;
+    }
+    if kra::is_kra(bytes) || (kra::EXTENSIONS.iter().any(|e| has_extension(name, e)) && imagenor_codecs::detect(bytes).is_none()) {
+        return ImportPreflight::Unbounded;
+    }
+    if xcf::is_xcf(bytes) || (has_extension(name, "xcf") && imagenor_codecs::detect(bytes).is_none()) {
+        return ImportPreflight::Unbounded;
+    }
+    if xcf::is_gzipped_xcf(name, bytes) {
+        return ImportPreflight::Unbounded;
+    }
+    if has_extension(name, "pdn") || bytes.starts_with(b"PDN3") {
+        return ImportPreflight::Unbounded;
+    }
+    if raw::is_raw(bytes) {
+        return ImportPreflight::Unbounded;
+    }
+    if is_svg_input(name, bytes) {
+        return ImportPreflight::Unbounded;
+    }
+    if is_psd_input(name, bytes) {
+        return ImportPreflight::Psd;
+    }
+    if imagenor_codecs::detect(bytes) == Some(imagenor_codecs::Format::Tiff) { ImportPreflight::Tiff } else { ImportPreflight::Flat }
+}
+
 /// Imports a file. PSD/PSB, Affinity containers and camera raws are detected by magic; everything
 /// else is decoded with `imagenor-codecs`.
 pub fn import(name: &str, bytes: &[u8]) -> Result<ImportResult, IoError> {
@@ -333,11 +403,15 @@ pub struct ImportOptions {
     pub max_group_depth: usize,
     /// The demosaic method camera raws are developed with.
     pub demosaic: raw::Demosaic,
+    /// Lower the PSD/PSB or layered TIFF pixel-working-set allowance; zero keeps default limits.
+    pub psd_max_pixel_bytes: u64,
+    /// Lower a flat codec's decoded-image byte limit; zero keeps its default limit.
+    pub flat_max_pixel_bytes: u64,
 }
 
 impl Default for ImportOptions {
     fn default() -> Self {
-        ImportOptions { max_group_depth: imagenor_doc::MAX_GROUP_DEPTH, demosaic: raw::Demosaic::default() }
+        ImportOptions { max_group_depth: imagenor_doc::MAX_GROUP_DEPTH, demosaic: raw::Demosaic::default(), psd_max_pixel_bytes: 0, flat_max_pixel_bytes: 0 }
     }
 }
 
@@ -373,13 +447,27 @@ pub fn import_for_open_with(name: &str, bytes: &[u8], opts: &ImportOptions, ctl:
     Ok((result, damaged))
 }
 
-fn import_psd(name: &str, bytes: &[u8], ctl: &imagenor_raster::Interrupt, damaged: &mut bool) -> Result<ImportResult, IoError> {
+fn import_psd(name: &str, bytes: &[u8], ctl: &imagenor_raster::Interrupt, damaged: &mut bool, opts: &ImportOptions) -> Result<ImportResult, IoError> {
     // A merged image the import reads is decoded with the parse: a ZIP one is inflated once.
+    let over_budget = std::cell::Cell::new(None);
     let (file, merged) = PsdFile::from_bytes_and_merged_recovering(
         bytes,
-        |f| psd_import::check_group_depth(f).is_ok() && psd_import::merged_needed(f),
+        |f| {
+            if opts.psd_max_pixel_bytes > 0 {
+                let h = &f.header;
+                let required = pixel_budget::estimate(h.width, h.height, h.channels, h.depth, f.layers());
+                if required > opts.psd_max_pixel_bytes {
+                    over_budget.set(Some(required));
+                    return false;
+                }
+            }
+            psd_import::check_group_depth(f).is_ok() && psd_import::merged_needed(f)
+        },
         psd_import::can_recover_layers,
     )?;
+    if let Some(required) = over_budget.get() {
+        return Err(IoError::PixelBudget { required, limit: opts.psd_max_pixel_bytes });
+    }
     // Nesting past the document model's cap could never be saved; reject the file with the
     // actionable limit.
     psd_import::check_group_depth(&file)?;
@@ -389,7 +477,7 @@ fn import_psd(name: &str, bytes: &[u8], ctl: &imagenor_raster::Interrupt, damage
     *damaged = psd_damaged;
     document.name = name.to_string();
     let txt2 = file.global_blocks.iter().find(|b| &b.key == b"Txt2").and_then(|b| imagenor_text::psd::parse_txt2(&b.data));
-    text_import::prepare(&mut document, txt2.as_ref());
+    text_import::prepare_with_budget(&mut document, txt2.as_ref(), opts.psd_max_pixel_bytes)?;
     Ok(ImportResult { document, warnings, source_read_only: false, preview_only: false })
 }
 
@@ -404,7 +492,7 @@ fn import_stages(name: &str, bytes: &[u8], ctl: &imagenor_raster::Interrupt, opt
     // Magic first: an Affinity file renamed .psd is still Affinity (#5258 corpus
     // preview_never_saves_back_to_its_native_or_renamed_source).
     if is_psd(bytes) {
-        return import_psd(name, bytes, ctl, damaged);
+        return import_psd(name, bytes, ctl, damaged, opts);
     }
     if affinity::is_affinity(bytes) || affinity::has_extension(name) {
         return affinity::import(name, bytes);
@@ -437,9 +525,9 @@ fn import_stages(name: &str, bytes: &[u8], ctl: &imagenor_raster::Interrupt, opt
     // A `.psd`/`.psb`/`.psdt` with no raster signature keeps the PSD error instead of
     // `codec: unrecognized image format` (#5258). Magic already returned above.
     if is_psd_input(name, bytes) {
-        return import_psd(name, bytes, ctl, damaged);
+        return import_psd(name, bytes, ctl, damaged, opts);
     }
-    flat::import_flat(name, bytes)
+    flat::import_flat_with_options(name, bytes, opts)
 }
 
 /// Extension names can be wrong (for example, an image downloaded as WebP and renamed `.svg`).
@@ -531,7 +619,7 @@ fn export_stages(doc: &Document, name_or_ext: &str, opts: &ExportOptions, ctl: &
         return ora::export(doc);
     }
     if ext == "pdf" {
-        return pdf::export(doc);
+        return pdf::export_with_options(doc, opts);
     }
     if ext == imagenor_format::EXTENSION {
         let doc = named_for_file(doc, name_or_ext);
@@ -557,6 +645,9 @@ fn export_stages(doc: &Document, name_or_ext: &str, opts: &ExportOptions, ctl: &
             ..Default::default()
         };
         let (mut file, mut warnings) = with_span(ctl, 0.0, PSD_MODEL_DONE, |ctl| psd_export::document_to_psd_interruptible(doc, &o, ctl));
+        if !opts.encode.embed_icc {
+            file.resources.retain(|r| r.id != 1039);
+        }
         // A cancelled conversion stops early with an incomplete model: never write it.
         ctl.check().map_err(|_| IoError::Cancelled)?;
         if !doc.metadata.text.is_empty() {
@@ -766,3 +857,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "pixel_budget_tests.rs"]
+mod pixel_budget_tests;

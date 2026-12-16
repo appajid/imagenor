@@ -15,8 +15,7 @@ use serde_json::{Value, json};
 
 use crate::commands::{CommandSpec, explicit_layer, layer_param};
 use crate::type_cmds::{
-    check_text_unlocked, format_targets, has_format_target, is_auto_named, layer_name, refresh_at, replace_text, style_paragraphs, style_range,
-    with_text_targets,
+    check_text_unlocked, format_targets, has_format_target, is_auto_named, layer_name, replace_text, style_paragraphs, style_range, with_text_targets,
 };
 use crate::{EngineError, Result, Session};
 
@@ -77,13 +76,14 @@ pub(crate) fn with_text<R>(s: &mut Session, p: &Value, label: &str, f: impl FnOn
     check_text_unlocked(&s.active().ok_or(EngineError::NoDocument)?.doc, id)?;
     s.edit(label, |doc, _| {
         let (dpi, format) = (doc.resolution_dpi, doc.pixel_format());
+        let glyph_profile = doc.icc_profile.clone();
         let l = doc.layer_mut(id).ok_or(EngineError::NoLayer(id))?;
         let auto_named = is_auto_named(l);
         let LayerContent::Text(t) = &mut l.content else {
             return Err(EngineError::Other(format!("layer {} is {} {} layer, not a type layer", id.0, l.content.article(), l.content.kind_name())));
         };
         let r = f(t, dpi)?;
-        refresh_at(dpi, format, t);
+        crate::type_cmds::refresh_at_with_icc(dpi, format, glyph_profile.as_deref().map(Vec::as_slice), t);
         let name = auto_named.then(|| layer_name(&t.text));
         if let Some(n) = name {
             l.name = n;
@@ -533,10 +533,11 @@ fn update_all(s: &mut Session) -> Result<Value> {
     let mut n = 0;
     s.edit("Update All Text Layers", |doc, _| {
         let (dpi, format) = (doc.resolution_dpi, doc.pixel_format());
+        let glyph_profile = doc.icc_profile.clone();
         let ids: Vec<LayerId> = doc.walk().into_iter().filter(|(_, _, l)| matches!(l.content, LayerContent::Text(_))).map(|(_, _, l)| l.id).collect();
         for id in ids {
             if let Some(Layer { content: LayerContent::Text(t), .. }) = doc.layer_mut(id) {
-                refresh_at(dpi, format, t);
+                crate::type_cmds::refresh_at_with_icc(dpi, format, glyph_profile.as_deref().map(Vec::as_slice), t);
                 n += 1;
             }
         }
@@ -642,6 +643,7 @@ fn replace_fonts(s: &mut Session, map: &serde_json::Map<String, Value>, all: boo
     let mut n = 0;
     s.edit("Replace Missing Fonts", |doc, _| {
         let (dpi, format) = (doc.resolution_dpi, doc.pixel_format());
+        let glyph_profile = doc.icc_profile.clone();
         for id in &ids {
             if let Some(Layer { content: LayerContent::Text(t), .. }) = doc.layer_mut(*id) {
                 let mut changed = false;
@@ -662,7 +664,7 @@ fn replace_fonts(s: &mut Session, map: &serde_json::Map<String, Value>, all: boo
                     at += r.len;
                 }
                 if changed {
-                    refresh_at(dpi, format, t);
+                    crate::type_cmds::refresh_at_with_icc(dpi, format, glyph_profile.as_deref().map(Vec::as_slice), t);
                     n += 1;
                 }
             }

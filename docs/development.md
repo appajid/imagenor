@@ -64,6 +64,24 @@ cargo test --doc --workspace               # nextest does not run doctests
 
 [cargo-nextest](https://nexte.st) runs each test in its own process. `.config/nextest.toml` puts the GPU tests (`imagenor-gpu`, and ui-egui's integration and canvas/GPU tests) in a group of at most 4 at a time, because each process opens its own wgpu device and the in-process `gpu_lock()` no longer serializes them. On a 32-thread Windows machine the full workspace went from 297 s (`cargo test`) to about 120 s (#2204). Ignored tests run with `cargo nextest run --run-ignored only`. The longest sweeps (`imagenor-testkit`'s `Sweep`) run a quarter of their cases, a different quarter each UTC day; `IMAGENOR_FULL_SWEEP=1` runs all of them, and `IMAGENOR_SWEEP_PART=<n>` replays the part a failing run printed. CI runs it with `--profile ci` (fail-fast, a 10-minute hang timeout), plus `cargo test --doc` for the doctests (#6117); `IMAGENOR_FULL_SWEEP=1 cargo test --workspace` stays the final check before a PR.
 
+### PNG and ICC readback verification
+
+Run `bash scripts/check-png.sh` for the codec suite, PNG document round trips, web
+exports and Export As profile tests. These assertions decode the complete PNG,
+including Display P3 iCCP, and compare both exact profile bytes and pixel samples.
+The profile matrix covers RGB/Gray, alpha, 8/16-bit, four compression settings and
+Adam7; Display P3 also passes through `.ignr` and back to PNG.
+
+On the locally installed Rust 1.99.0 (`b940084d7`), Apple silicon, mixing an
+`opt-level=0` test harness with optimized dependencies and cross-crate ThinLTO
+reproducibly corrupts fdeflate decoding. The same independent synthetic zlib
+stream passes with a fully optimized release, an `opt-level=1` harness, or LTO
+disabled. This is a local toolchain/build interaction, not evidence of malformed
+PNG output or a defect in the unchanged decoder source. The script uses level 1
+for engine/UI harnesses and retains normal release settings for dependencies.
+Avoid the earlier ad hoc level-0 release overrides with ThinLTO. Ordinary test
+profiles do not enable cross-crate LTO; production release settings are unchanged.
+
 ### Shortcut capture without a GPU, and native snapshots
 
 The ordinary `shortcut_capture_tests` check modifier capture, conflicts, restored bindings and

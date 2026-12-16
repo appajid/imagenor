@@ -1220,6 +1220,9 @@ fn photo_filter(ui: &mut egui::Ui, v: &mut Value, cx: &EditorCx) -> Edit {
 // Channel Mixer
 
 fn channel_mixer(ui: &mut egui::Ui, v: &mut Value, cx: &EditorCx) -> Edit {
+    if space_of(v) == ToneSpace::Cmyk {
+        return channel_mixer_inks(ui, v, cx);
+    }
     let t = Tokens::get(ui.ctx());
     let mono = flag(v, "monochrome", false);
     let out_id = cx.mem.with("cm-out");
@@ -1266,6 +1269,47 @@ fn channel_mixer(ui: &mut egui::Ui, v: &mut Value, cx: &EditorCx) -> Edit {
         e.add(Edit::discrete(true));
     }
     e
+}
+
+/// Native CMYK outputs: four ink coefficients and a constant, without an RGB separation.
+fn channel_mixer_inks(ui: &mut egui::Ui, v: &mut Value, cx: &EditorCx) -> Edit {
+    let keys = adjust_params::MIXER_INKS;
+    let labels = [tl!("Cyan"), tl!("Magenta"), tl!("Yellow"), tl!("Black")];
+    let out_id = cx.mem.with("cm-ink-out");
+    let mut out: usize = ui.data(|d| d.get_temp(out_id)).unwrap_or(0).min(3);
+    let choices: Vec<_> = labels.iter().copied().enumerate().collect();
+    ui.horizontal(|ui| {
+        label(ui, tl!("Output Channel:"));
+        widgets::dropdown(ui, &format!("{out_id:?}"), &mut out, &choices, 110.0);
+    });
+    ui.data_mut(|d| d.insert_temp(out_id, out));
+    let identity: [f32; 5] = std::array::from_fn(|i| if i == out { 100.0 } else { 0.0 });
+    let mut row = nums(v, keys[out], identity);
+    let colors = [Color32::CYAN, Color32::MAGENTA, Color32::YELLOW, Color32::BLACK];
+    let mut edit = Edit::default();
+    for (i, text) in labels.iter().enumerate() {
+        edit.add(gradient_slider(ui, text, &mut row[i], -200.0..=200.0, "%", [Color32::WHITE, colors[i]], cx.dynamic_color_sliders));
+    }
+    ui.horizontal(|ui| {
+        label(ui, tl!("Total:"));
+        ui.label(format!("{:+.0}%", row[..4].iter().sum::<f32>()));
+    });
+    let constant = widgets::slider_row(ui, tl!("Constant"), &mut row[4], -200.0..=200.0, "%", None);
+    edit.add(Edit::of(&constant));
+    if edit.changed {
+        v[keys[out]] = json!(row.map(f32::round));
+    }
+    let mut mono = flag(v, "monochrome", false);
+    // Imported monochrome ink records can only be edited by turning Monochrome off.
+    ui.add_enabled_ui(mono, |ui| {
+        if widgets::checkbox(ui, &mut mono, tl!("Monochrome")).changed() {
+            v["monochrome"] = json!(mono);
+            edit.add(Edit::discrete(true));
+        }
+    })
+    .response
+    .on_hover_text("Monochrome editing is unavailable for CMYK Channel Mixer.");
+    edit
 }
 
 // ---------------------------------------------------------------------------------------------

@@ -25,6 +25,11 @@ use serde_json::{Map, Value, json};
 use crate::commands::CommandSpec;
 use crate::{EngineError, Result, Session};
 
+mod legacy_channels;
+pub use legacy_channels::{
+    LegacyChannelLayout, legacy_channel_key, legacy_channel_layout, legacy_channel_shortcuts, legacy_channel_slot, replaced_by_legacy_channel_keys,
+};
+
 /// A string-valued choice enum with its JSON names (used to validate `prefs.set` and to fill
 /// dropdowns in the Preferences dialog).
 macro_rules! choice {
@@ -514,6 +519,9 @@ impl Default for FileHandling {
 #[serde(default, rename_all = "camelCase")]
 pub struct Export {
     pub quick_export_format: QuickExportFormat,
+    /// PNG › Transparency: on, Quick Export keeps transparent pixels (RGBA); off, it writes an
+    /// opaque RGB PNG matted on white (#13784).
+    pub png_transparency: bool,
     pub quick_export_location: ExportLocation,
     pub jpeg_quality: u32,
     /// Keep the existing lossless Quick Export default until the user opts into lossy WebP.
@@ -527,6 +535,7 @@ impl Default for Export {
     fn default() -> Self {
         Self {
             quick_export_format: QuickExportFormat::Png,
+            png_transparency: true,
             quick_export_location: ExportLocation::Ask,
             jpeg_quality: 85,
             webp_lossless: true,
@@ -1031,6 +1040,8 @@ pub struct Preferences {
     /// Edit › Keyboard Shortcuts: command id → shortcut (`Cmd+Shift+N` notation); an empty
     /// string removes the default shortcut.
     pub shortcuts: BTreeMap<String, String>,
+    /// Use legacy channel targeting/loading keys immediately after confirmation.
+    pub use_legacy_channel_shortcuts: bool,
     /// Edit › Keyboard Shortcuts: a command's further keys besides its main one (#3665),
     /// command id → keys. A list replaces the command's default alternates
     /// ([`ALTERNATE_SHORTCUTS`]); an empty list removes them. Settings files from before this
@@ -1073,6 +1084,8 @@ pub struct Preferences {
     /// "brushes": {tool: brush}}`, where `owner` is the tool whose brush `last_brush` holds and
     /// the brushes are shaped by `brush_cmds::remembered_settings`. JSON owned by the shell.
     pub tool_brushes: Value,
+    /// Foreground/background swatches, native ink associations and bounded CMYK pick history.
+    pub tool_colors: Value,
     /// Last selected tool, restored at launch. A tool-name string owned and validated by the
     /// shell; null in older files. Kept separate from tool options so neither overwrites the other.
     pub selected_tool: Value,
@@ -1132,7 +1145,6 @@ pub const HIDDEN_UNTIL_IMPLEMENTED: &[&str] = &[
     "rawDefaults.bitDepth",
     "rawDefaults.sharpenFor",
     "rawDefaults.openAsSmartObject",
-    "rawDefaults.applyAutoTone",
     // Agent access is governed by the launch flags (`--control`, the automation roots), not
     // by these yet.
     "integrations.allowAgentControl",
@@ -1291,7 +1303,9 @@ fn set_path(root: &mut Value, path: &str, value: Value) -> std::result::Result<(
         return Ok(());
     }
     let keys: Vec<&str> = path.split('.').filter(|k| !k.is_empty()).collect();
-    let Some((last, parents)) = keys.split_last() else { return Err("empty path".into()) };
+    let Some((last, parents)) = keys.split_last() else {
+        return Err("empty path".into());
+    };
     let mut cur = root;
     for k in parents {
         cur = cur.get_mut(*k).ok_or_else(|| format!("unknown preference `{path}`"))?;
@@ -1624,7 +1638,9 @@ pub fn default_alternates(id: &str) -> impl Iterator<Item = &'static str> + '_ {
 /// quit): `edit.keyboardShortcuts` won't bind them, as Photoshop won't. `sc` is in our notation,
 /// where `Cmd` is Ctrl off the Mac.
 pub fn reserved_shortcut(sc: &str) -> bool {
-    let Some(n) = normalize_shortcut(sc) else { return false };
+    let Some(n) = normalize_shortcut(sc) else {
+        return false;
+    };
     let reserved: &[&str] = if cfg!(target_os = "macos") {
         &["Cmd+Tab", "Cmd+Shift+Tab", "Cmd+Alt+Escape", "Cmd+`"]
     } else if cfg!(target_os = "windows") {
@@ -1778,14 +1794,18 @@ fn lay_over(
     invalid: &mut Vec<InvalidPref>,
 ) {
     for (k, fv) in file {
-        let Some(obj) = object_at(root, at) else { return };
+        let Some(obj) = object_at(root, at) else {
+            return;
+        };
         let old = obj.insert(k.clone(), fv.clone());
         if fits(root) {
             continue;
         }
         // Back to the default. An object keeps its parts that read, and so does a new map entry
         // (a shortcut set, a workspace) when it reads from an empty object.
-        let Some(obj) = object_at(root, at) else { return };
+        let Some(obj) = object_at(root, at) else {
+            return;
+        };
         let mut descend = fv.is_object() && at.len() < LENIENT_DEPTH && matches!(old, None | Some(Value::Object(_)));
         match old {
             Some(o) => obj.insert(k.clone(), o),
@@ -1905,7 +1925,14 @@ impl Session {
         let prefs: Preferences = read_lenient(v, &[], &mut invalid);
         if let Some(c) = color {
             self.color.settings = read_lenient(c, &["colorSettings"], &mut invalid);
+            if !(self.color.settings.spot_dot_gain.is_finite()
+                && (0.0..=imagenor_compose::multichannel::MAX_SPOT_DOT_GAIN).contains(&self.color.settings.spot_dot_gain))
+            {
+                invalid.push(InvalidPref { keys: vec!["colorSettings".into(), "spotDotGain".into()], value: json!(self.color.settings.spot_dot_gain) });
+                self.color.settings.spot_dot_gain = imagenor_compose::multichannel::SPOT_DOT_GAIN;
+            }
             imagenor_compose::psblend::set_text_gamma(self.color.settings.blend_text_gamma);
+            imagenor_compose::multichannel::set_spot_dot_gain(self.color.settings.spot_dot_gain);
         }
         self.prefs.edit(|p| *p = prefs);
         if let Some(v) = presets {
@@ -2090,6 +2117,9 @@ fn prefs_set(s: &mut Session, p: &Value) -> Result<Value> {
     }
     // `colorSettings.blendTextGamma` lives in the compositor too, as `edit.colorSettings` sets it.
     imagenor_compose::psblend::set_text_gamma(s.color.settings.blend_text_gamma);
+    if color_changed {
+        imagenor_compose::multichannel::set_spot_dot_gain(s.color.settings.spot_dot_gain);
+    }
     s.apply_prefs();
     let view = s.prefs_view();
     let out: Map<String, Value> = changes.iter().map(|(k, _)| (k.clone(), get_path(&view, k).cloned().unwrap_or(Value::Null))).collect();
@@ -2120,6 +2150,9 @@ fn prefs_reset(s: &mut Session, p: &Value) -> Result<Value> {
     }
     s.prefs.edit(|_| ());
     imagenor_compose::psblend::set_text_gamma(s.color.settings.blend_text_gamma);
+    if path.is_none_or(|path| path == "colorSettings" || path.starts_with("colorSettings.")) {
+        imagenor_compose::multichannel::set_spot_dot_gain(s.color.settings.spot_dot_gain);
+    }
     s.apply_prefs();
     if path.is_some_and(|path| keyed(path).is_some()) {
         // The removed override is absent, so reading its old path would report an error.
@@ -2178,7 +2211,9 @@ fn keyboard_shortcuts(s: &mut Session, p: &Value) -> Result<Value> {
                     read = read_text_file(path, crate::kys::MAX_BYTES).map_err(|e| bad(cmd, format!("{path}: {e}")))?;
                     read.as_str()
                 }
-                _ => return Err(bad(cmd, "`importKys` is the text of a .kys file, or {\"path\": …}")),
+                _ => {
+                    return Err(bad(cmd, "`importKys` is the text of a .kys file, or {\"path\": …}"));
+                }
             };
             let set = crate::kys::parse(xml).map_err(|e| bad(cmd, e))?;
             let plan = crate::kys::plan(crate::kys::command_candidates(), &set);
@@ -2672,6 +2707,32 @@ fn section_of(id: &str) -> &str {
     id.rsplit('.').next().unwrap_or("general")
 }
 
+/// Reset only remembered warning suppression, retaining answers and unrelated dialog choices.
+pub const RESET_WARNING_DIALOGS: &str = "prefs.resetWarningDialogs";
+
+pub const WARNING_DIALOG_KEYS: &[&str] = &["layer.delete.confirmation", "image.mode.grayscale.discard", "layer.smartObjects.convertToLayers.smartFilters"];
+
+pub fn reset_warning_flags<'a>(dialogs: impl IntoIterator<Item = (&'a String, &'a mut Value)>) -> usize {
+    let mut count = 0;
+    for (key, dialog) in dialogs {
+        if !WARNING_DIALOG_KEYS.contains(&key.as_str()) {
+            continue;
+        }
+        if let Some(skip) = dialog.get_mut("skip")
+            && skip.as_bool() == Some(true)
+        {
+            *skip = json!(false);
+            count += 1;
+        }
+    }
+    count
+}
+
+fn reset_warning_dialogs(s: &mut Session, _: &Value) -> Result<Value> {
+    let count = s.edit_prefs(|prefs| reset_warning_flags(prefs.dialogs.iter_mut()));
+    Ok(json!({"reset":count}))
+}
+
 /// Preference command specs.
 pub fn specs() -> Vec<CommandSpec> {
     vec![
@@ -2694,6 +2755,15 @@ pub fn specs() -> Vec<CommandSpec> {
             false
         ),
         spec!("prefs.reset", "Reset Preferences", [], None, r##"{"path":"section|section.key"?=everything}"##, prefs_reset, false),
+        spec!(
+            "prefs.resetWarningDialogs",
+            "Reset All Warning Dialogs",
+            [],
+            None,
+            r#"{} (clear remembered warning skip flags; answers and other dialog choices stay)"#,
+            reset_warning_dialogs,
+            false
+        ),
         // Photoshop: ⌘K opens Preferences › General (⌘, is Layer › Hide Layers).
         section!("edit.preferences.general", "General…", Some("Cmd+K")),
         section!("edit.preferences.interface", "Interface…"),
@@ -2733,6 +2803,15 @@ pub fn specs() -> Vec<CommandSpec> {
         ),
         spec!("edit.toolbar", "Toolbar…", ["Edit"], None, r##"{"hidden":["<tool>",…]?,"order":["<tool>",…]?,"reset":bool=false}"##, toolbar, true),
     ]
+}
+
+#[path = "prefs/tool_color_merge.rs"]
+mod tool_color_merge;
+#[path = "prefs/tool_colors.rs"]
+mod tool_colors;
+/// Merge saved swatches with native inks atomically by role across concurrent windows.
+pub fn merge_tool_colors(base: &Value, ours: &Value, theirs: &Value) -> Value {
+    tool_color_merge::merge(base, ours, theirs)
 }
 
 #[cfg(test)]

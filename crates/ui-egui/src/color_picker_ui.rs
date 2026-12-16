@@ -144,8 +144,10 @@ pub fn open(app: &mut ImagenorApp, target: &str) -> u64 {
     let label = if target == "background" { "Color Picker (Background Color)" } else { "Color Picker (Foreground Color)" };
     let mut fields = fields_with_web(app, target, label, rgb);
     // A colour that was picked as CMYK shows the inks it was picked as, not what its sRGB stand-in converts to (#4196).
-    if let Some(cmyk) = app.session.tools.picked_cmyk(rgb) {
+    if let Some(cmyk) = app.session.tools.picked_role_cmyk(usize::from(target == "background")) {
         fields.insert("__cmyk".into(), json!(cmyk));
+        fields.insert("__cmykRgb".into(), json!(hex(rgb)));
+        fields.insert("__origCmyk".into(), json!(cmyk));
     }
     app.ui.open_dialog(DialogKind::Command, fields)
 }
@@ -263,7 +265,15 @@ pub fn open_requested(app: &mut ImagenorApp, id: u64) {
         _ => return,
     };
     let rgb = field_value(&d.fields, &field).and_then(parse_hex).unwrap_or([0.0; 3]);
-    open_for_field(app, &title, rgb, id, &field);
+    let native = (field == "color" && crate::fill_ui::owns(&d.fields)).then(|| crate::fill_ui::stored_cmyk(&d.fields)).flatten();
+    let child = open_for_field(app, &title, rgb, id, &field);
+    if let Some(inks) = native
+        && let Some(dialog) = app.ui.dialog_mut(child)
+    {
+        dialog.fields.insert("__cmyk".into(), json!(inks));
+        dialog.fields.insert("__cmykRgb".into(), json!(hex(rgb)));
+        dialog.fields.insert("__origCmyk".into(), json!(inks));
+    }
 }
 
 pub fn owns(f: &Map<String, Value>) -> bool {
@@ -276,7 +286,8 @@ pub fn reset(f: &mut Map<String, Value>) {
         return;
     }
     let orig = f.get("__orig").and_then(Value::as_str).and_then(parse_hex).unwrap_or([0.0; 3]);
-    set_rgb(f, orig, Keep::Nothing);
+    let original = f.get("__origCmyk").and_then(|v| serde_json::from_value::<[f32; 4]>(v.clone()).ok());
+    set_rgb(f, orig, original.map_or(Keep::Nothing, Keep::Cmyk));
 }
 
 /// The Color Picker, when it is the top dialog (another dialog opened over it takes the input).
@@ -288,9 +299,15 @@ pub fn top(app: &ImagenorApp) -> Option<u64> {
 /// point (x, y). Off the image or over transparency nothing changes.
 pub fn sample_at(app: &mut ImagenorApp, x: f64, y: f64) {
     let Some(id) = top(app) else { return };
-    let Some(rgb) = crate::canvas::composite_color(app, x, y) else { return };
-    if let Some(d) = app.ui.dialog_mut(id) {
-        set_rgb(&mut d.fields, rgb, Keep::Nothing);
+    let native = crate::canvas::native_color(app, x, y, app.ui.tool_options.eyedropper_size, "all");
+    let (rgb, keep) = if let Some((rgb, inks)) = native {
+        (rgb, Keep::Cmyk(inks))
+    } else {
+        let Some(rgb) = crate::canvas::composite_color(app, x, y) else { return };
+        (rgb, Keep::Nothing)
+    };
+    if let Some(dialog) = app.ui.dialog_mut(id) {
+        set_rgb(&mut dialog.fields, rgb, keep);
     }
 }
 
@@ -318,7 +335,58 @@ where
     [f32; N]: serde::de::DeserializeOwned,
 {
     let v: [f32; N] = f.get(key).and_then(|v| serde_json::from_value(v.clone()).ok())?;
+    if key == "__cmyk" && f.get("__cmykRgb").and_then(Value::as_str).is_some_and(|stored| stored == hex(rgb)) {
+        return Some(v);
+    }
     (hex(to_rgb(v)) == hex(rgb)).then_some(v)
+}
+
+/// Explicit native inks still associated with the picker's displayed RGB.
+pub(crate) fn stored_cmyk(fields: &Map<String, Value>) -> Option<[f32; 4]> {
+    let rgb = fields.get("color").and_then(Value::as_str).and_then(parse_hex)?;
+    let inks = kept(fields, "__cmyk", rgb, imagenor_color::convert::cmyk_to_rgb)?;
+    inks.iter().all(|v| v.is_finite() && (0.0..=1.0).contains(v)).then_some(inks)
+}
+
+/// Native ink edits can change a color even when its RGB preview stays the same.
+pub(crate) fn color_unchanged(fields: &Map<String, Value>) -> bool {
+    let original = fields.get("__origCmyk").and_then(|v| serde_json::from_value::<[f32; 4]>(v.clone()).ok());
+    fields.get("color") == fields.get("__orig") && stored_cmyk(fields) == original
+}
+
+pub(crate) fn seed_native(fields: &mut Map<String, Value>, inks: [f32; 4], rgb: [f32; 3]) {
+    fields.insert("__cmyk".into(), json!(inks));
+    fields.insert("__cmykRgb".into(), fields.get("color").cloned().unwrap_or_else(|| json!(hex(rgb))));
+    fields.insert("__origCmyk".into(), json!(inks));
+}
+
+pub(crate) fn native_picker_color(
+    fields: &Map<String, Value>,
+    original: imagenor_color::Color,
+    mode: imagenor_color::ColorMode,
+) -> Option<imagenor_color::Color> {
+    if mode == imagenor_color::ColorMode::Cmyk
+        && let Some(c) = stored_cmyk(fields)
+    {
+        return Some(imagenor_color::Color { mode, c, alpha: original.alpha });
+    }
+    let [r, g, b] = parse_hex(fields.get("color")?.as_str()?)?;
+    Some(imagenor_color::Color::rgba(r, g, b, original.alpha))
+}
+
+pub(crate) fn document_color_rgb(app: &ImagenorApp, color: imagenor_color::Color) -> [f32; 3] {
+    let scope = app.session.active().filter(|s| s.doc.mode == imagenor_color::ColorMode::Cmyk).and_then(|_| cmyk_space(app));
+    imagenor_color::convert::with_cmyk_space(scope.as_ref(), || color.to_rgb())
+}
+
+/// The current CMYK document profile, otherwise the selected working CMYK profile.
+pub(crate) fn cmyk_space(app: &ImagenorApp) -> Option<std::sync::Arc<imagenor_color::convert::CmykSpace>> {
+    let doc = app.session.active().filter(|state| state.doc.mode == imagenor_doc::ColorMode::Cmyk);
+    if let Some(profile) = doc.and_then(|state| state.doc.icc_profile.as_ref()) {
+        return imagenor_color::convert::CmykSpace::for_profile(Some(profile));
+    }
+    let profile = app.session.color.working(imagenor_doc::ColorMode::Cmyk).to_bytes();
+    imagenor_color::convert::CmykSpace::for_profile(Some(&profile))
 }
 
 /// Current colour, keeping the stored HSB, Lab or CMYK values while they still match `color`.
@@ -336,7 +404,7 @@ fn set_rgb(f: &mut Map<String, Value>, rgb: [f32; 3], keep: Keep) {
     let web = f.get("__webOnly").and_then(Value::as_bool).unwrap_or(false);
     let (rgb, keep) = if web { (web_safe(rgb), Keep::Nothing) } else { (rgb, keep) };
     f.insert("color".into(), json!(hex(rgb)));
-    for key in ["__hsv", "__lab", "__cmyk"] {
+    for key in ["__hsv", "__lab", "__cmyk", "__cmykRgb"] {
         f.remove(key);
     }
     match keep {
@@ -349,6 +417,7 @@ fn set_rgb(f: &mut Map<String, Value>, rgb: [f32; 3], keep: Keep) {
         }
         Keep::Cmyk(k) => {
             f.insert("__cmyk".into(), json!(k));
+            f.insert("__cmykRgb".into(), json!(hex(rgb)));
         }
     }
 }
@@ -781,6 +850,15 @@ pub fn confirm(app: &mut ImagenorApp, f: &Map<String, Value>) -> Result<Value, S
         };
         let d = app.ui.dialog_mut(dialog).ok_or("the dialog this colour was for is closed")?;
         set_field(&mut d.fields, field, json!(color))?;
+        if field == "color" && crate::fill_ui::owns(&d.fields) {
+            if let Some(inks) = stored_cmyk(f) {
+                d.fields.insert("colorCmyk".into(), json!(inks));
+                d.fields.insert("__colorCmykRgb".into(), json!(color));
+            } else {
+                d.fields.remove("colorCmyk");
+                d.fields.remove("__colorCmykRgb");
+            }
+        }
         return Ok(json!({ "color": color }));
     }
     if target == "cropShield" {

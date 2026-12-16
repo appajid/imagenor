@@ -510,15 +510,16 @@ pub fn thumbnail_size(doc: &Document, max_side: u32) -> (u32, u32) {
 
 /// [`thumbnail`] as straight-alpha floats (for callers that colour-convert it first).
 pub fn thumbnail_buffer(doc: &Document, max_side: u32) -> Buffer {
-    let b = doc.bounds();
-    let longest = b.width().max(b.height()).max(1);
     let (w, h) = thumbnail_size(doc, max_side);
-    let k = longest / max_side.max(1).saturating_mul(2);
-    if k >= 2 && doc.size.area() > PROXY_THUMBNAIL_PIXELS && proxy::proxy_faithful(doc) {
-        render_reduced(&proxy::proxy_document(doc, k), w, h)
-    } else {
-        render_reduced(doc, w, h)
-    }
+    let proxy = thumbnail_proxy(doc, max_side);
+    render_reduced(proxy.as_ref().unwrap_or(doc), w, h)
+}
+
+/// The same faithful proxy used by the composite and native-ink thumbnails.
+pub fn thumbnail_proxy(doc: &Document, max_side: u32) -> Option<Document> {
+    let b = doc.bounds();
+    let k = b.width().max(b.height()).max(1) / max_side.max(1).saturating_mul(2);
+    (k >= 2 && doc.size.area() > PROXY_THUMBNAIL_PIXELS && proxy::proxy_faithful(doc)).then(|| proxy::proxy_document(doc, k))
 }
 
 /// The document's composite area-averaged (premultiplied) down to `w`×`h` (clamped to the
@@ -2092,7 +2093,15 @@ fn composite_layer_effects(layer: &Layer, clipped: &[Layer], backdrop: &mut Buff
     advanced::composite_clipped(clipped, &mut content, cx);
     let vstroke = vstroke.as_ref().map(|(s, m)| effects::VectorStroke { stroke: s, mask: m.as_deref() });
     let maps = effect_maps(layer, rect, cx);
-    effects::composite_with_effects_prepared(layer, &content, backdrop, &maps, effects_frame(layer, cx.canvas), cx.patterns, vstroke);
+    effects::composite_with_effects_prepared(
+        layer,
+        &content,
+        backdrop,
+        &maps,
+        effects_frame(layer, cx.canvas),
+        cx.patterns,
+        (vstroke, adjustment_quantum(cx.depth)),
+    );
 }
 
 /// The coverage-mixing gamma of a layer: the text blending gamma
@@ -2455,7 +2464,15 @@ fn composite_atop_any(layer: &Layer, base: &mut Buffer, cx: &Ctx) {
         let vstroke = vstroke.as_ref().map(|(s, m)| effects::VectorStroke { stroke: s, mask: m.as_deref() });
         let mut opaque = Buffer { rect, px: base.px.iter().map(|p| [p[0], p[1], p[2], 1.0]).collect() };
         let maps = effect_maps(layer, rect, cx);
-        effects::composite_with_effects_prepared(layer, &content, &mut opaque, &maps, effects_frame(layer, cx.canvas), cx.patterns, vstroke);
+        effects::composite_with_effects_prepared(
+            layer,
+            &content,
+            &mut opaque,
+            &maps,
+            effects_frame(layer, cx.canvas),
+            cx.patterns,
+            (vstroke, adjustment_quantum(cx.depth)),
+        );
         if let Some(m) = &hide {
             let plain = Buffer { rect, px: base.px.iter().map(|p| [p[0], p[1], p[2], 1.0]).collect() };
             advanced::apply_hiding_mask(&mut opaque, &plain, m);

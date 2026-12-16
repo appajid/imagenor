@@ -526,7 +526,7 @@ pub struct Smoothing {
     pub enabled: bool,
     /// 0..1.
     pub amount: f32,
-    /// Lazy-mouse: paint only when the pointer pulls a string of `amount × 100 px` taut.
+    /// Lazy-mouse: paint only when the pointer pulls a string of `amount × 300 px` taut.
     pub pulled_string: bool,
     /// Keep catching up with the pointer while it pauses (uses point timestamps).
     pub catch_up: bool,

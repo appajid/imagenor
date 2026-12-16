@@ -6,13 +6,77 @@
 //! areas, 2 = spot channel). Resource 1007 has the same records without the version and the spot
 //! kind, each followed by a padding byte (14 bytes).
 
-use imagenor_color::{Color, ColorMode};
+use imagenor_color::{Color, ColorMode, SampleType};
 use imagenor_doc::{AlphaChannel, ColorIndicates};
 
 pub(crate) const DISPLAY_INFO: u16 = 1077;
 pub(crate) const DISPLAY_INFO_OLD: u16 = 1007;
 /// Quick Mask information: channel id (u16) and an "initially empty" flag (u8).
 pub(crate) const QUICK_MASK_INFO: u16 = 1022;
+
+pub(crate) const ALPHA_IDENTIFIERS: u16 = 1053;
+pub(crate) const ALTERNATE_SPOT_COLORS: u16 = 1067;
+
+/// PSD stores spot planes as zero ink=maximum sample; memory stores ink density.
+pub(crate) fn photoshop_spot_plane(plane: &mut [u8], sample: SampleType) {
+    crate::pixels::invert_plane(plane, sample);
+}
+
+pub(crate) fn alpha_identifiers(transparency: bool, count: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    if transparency {
+        out.extend_from_slice(&0u32.to_be_bytes());
+    }
+    for i in 0..count.min(56) {
+        out.extend_from_slice(&(3u32.saturating_add(i as u32)).to_be_bytes());
+    }
+    out
+}
+
+/// TIFF identifier lists can omit the image transparency. Skip it only when explicitly present.
+pub(crate) fn tiff_identifier_skip(resources: &[imagenor_psd::ImageResource], alpha: bool) -> usize {
+    usize::from(alpha && resources.iter().find(|r| r.id == ALPHA_IDENTIFIERS).and_then(|r| r.data.get(..4)).is_some_and(|id| id == [0, 0, 0, 0]))
+}
+
+fn display_records(data: &[u8], versioned: bool) -> std::slice::ChunksExact<'_, u8> {
+    let (body, size) = if versioned { (data.get(4..).unwrap_or_default(), 13) } else { (data, 14) };
+    body.chunks_exact(size)
+}
+
+pub(crate) fn spot_flags(data: &[u8], versioned: bool, skip: usize) -> Vec<bool> {
+    display_records(data, versioned).skip(skip).take(56).map(|r| r.get(12) == Some(&2)).collect()
+}
+
+pub(crate) fn display_info_marks_spot(data: &[u8]) -> bool {
+    let body = data.get(4..).unwrap_or_default();
+    [13, 14].into_iter().any(|n| body.chunks_exact(n).any(|r| r.get(12) == Some(&2)))
+}
+
+pub(crate) fn display_spaces(data: &[u8], versioned: bool, skip: usize) -> Vec<u16> {
+    display_records(data, versioned).skip(skip).take(56).map(|r| u16::from_be_bytes([r[0], r[1]])).collect()
+}
+
+/// Resource 1067 alternates, matched to channel identifiers. Keep Lab device-independent.
+pub(crate) fn alternate_spot_colors(data: &[u8]) -> Vec<(u32, Color)> {
+    if data.get(..2) != Some(&[0, 1]) {
+        return Vec::new();
+    }
+    let count = data.get(2..4).map_or(0, |c| usize::from(u16::from_be_bytes([c[0], c[1]])));
+    data.get(4..)
+        .unwrap_or_default()
+        .as_chunks::<14>()
+        .0
+        .iter()
+        .take(count)
+        .filter_map(|r| {
+            let u = |i| u16::from_be_bytes([r[i], r[i + 1]]);
+            let space = u(4);
+            let components = [u(6), u(8), u(10), u(12)];
+            let color = if space == SPACE_LAB { Some(decode_lab(components)) } else { decode_known_color(space, components) };
+            color.map(|c| (u32::from_be_bytes([r[0], r[1], r[2], r[3]]), c))
+        })
+        .collect()
+}
 
 const SPACE_RGB: u16 = 0;
 const SPACE_HSB: u16 = 1;
@@ -64,8 +128,7 @@ pub(crate) fn display_info(channels: &[&AlphaChannel], transparency: bool) -> Ve
 /// older 1007 with 14-byte records) to the imported channels in order, after skipping `skip`
 /// records (the merged transparency channel's).
 pub(crate) fn apply_display_info(data: &[u8], versioned: bool, skip: usize, channels: &mut [AlphaChannel]) {
-    let (body, size) = if versioned { (data.get(4..).unwrap_or(&[]), 13) } else { (data, 14) };
-    for (c, rec) in channels.iter_mut().zip(body.chunks_exact(size).skip(skip)) {
+    for (c, rec) in channels.iter_mut().zip(display_records(data, versioned).skip(skip)) {
         let u = |i: usize| u16::from_be_bytes([rec[i], rec[i + 1]]);
         let comps = [u(2), u(4), u(6), u(8)];
         let color = if rec[12] == 2 && u(0) == SPACE_LAB { decode_lab(comps) } else { decode_color(u(0), comps) };
@@ -240,5 +303,44 @@ mod tests {
         // Unknown spaces (book colours) are not guessed.
         assert_eq!(decode_known_color(3, [1, 2, 3, 4]), None);
         assert_eq!(decode_known_color(SPACE_RGB, [65535, 0, 0, 0]), Some(Color::rgb(1.0, 0.0, 0.0)));
+    }
+}
+
+#[cfg(test)]
+mod spot_plane_bounds_tests {
+    use super::*;
+    #[test]
+    fn complement_is_reversible_and_partial_samples_are_untouched() {
+        for (depth, bytes) in [
+            (SampleType::U8, vec![0, 64, 191, 255]),
+            (SampleType::U16, [0u16, 16384, 49151, 65535].into_iter().flat_map(u16::to_ne_bytes).collect()),
+            (SampleType::F32, [0.0f32, 0.25, 0.75, 1.0].into_iter().flat_map(f32::to_ne_bytes).collect()),
+        ] {
+            let mut converted = bytes.clone();
+            photoshop_spot_plane(&mut converted, depth);
+            photoshop_spot_plane(&mut converted, depth);
+            assert_eq!(converted, bytes);
+        }
+        let mut short = vec![255, 255, 0x7a];
+        photoshop_spot_plane(&mut short, SampleType::U16);
+        assert_eq!(short, [0, 0, 0x7a]);
+        assert_eq!(alpha_identifiers(true, 3), [0u32, 3, 4, 5].into_iter().flat_map(u32::to_be_bytes).collect::<Vec<_>>());
+        assert!(alpha_identifiers(false, usize::MAX).len() <= 56 * 4);
+    }
+    #[test]
+    fn alternate_lab_retains_out_of_rgb_gamut_coordinates_and_unknown_versions_are_ignored() {
+        let bytes = [0, 1, 0, 1, 0, 0, 0, 3, 0, 7, 0x17, 0x70, 0xce, 0x00, 0x31, 0x9c, 0, 0];
+        let colors = alternate_spot_colors(&bytes);
+        assert_eq!(colors.len(), 1);
+        let (id, color) = colors[0];
+        assert_eq!(id, 3);
+        assert_eq!(color.mode, ColorMode::Lab);
+        assert_eq!(color.c, [0.6, 0.0, 1.0, 0.0]);
+        let mut unknown = bytes;
+        unknown[1] = 2;
+        assert!(alternate_spot_colors(&unknown).is_empty());
+        for end in 0..bytes.len() {
+            assert!(alternate_spot_colors(&bytes[..end]).is_empty());
+        }
     }
 }

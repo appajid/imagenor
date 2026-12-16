@@ -71,6 +71,35 @@ fn benchmark_large_group_merge() {
 }
 
 #[test]
+fn curves_preserve_shared_tiles_and_respect_local_coverage() {
+    use imagenor_geom::TileCoord;
+    use std::sync::Arc;
+
+    let a = TileCoord::containing(0, 0);
+    let b = TileCoord::containing(TILE_SIZE, 0);
+    let canvas = Rect::new(-3, -2, 2 * TILE_SIZE + 7, TILE_SIZE + 5);
+    for (mode, depth) in [(ColorMode::Cmyk, SampleType::U8), (ColorMode::Cmyk, SampleType::U16), (ColorMode::Rgb, SampleType::F32)] {
+        let fmt = PixelFormat::new(mode, depth, true);
+        let adj = crate::adjust_params::from_params("curves", &json!({"points": [[0, 0], [128, 176], [255, 248]]}), None, mode).unwrap();
+        let mut source = Surface::new(fmt);
+        source.fill_rect(canvas, &from_rgba(&fmt, [0.24, 0.65, 0.51, 0.75]));
+        assert!(Arc::ptr_eq(source.tile(a).unwrap(), source.tile(b).unwrap()));
+        // A nonuniform shared tile must preserve its pattern as well as its solid background.
+        source.write_region(Rect::new(2, 3, 3, 4), &from_rgba(&fmt, [0.72, 0.3, 0.82, 0.25]));
+        source.put_tiles([(b, source.tile(a).unwrap().clone())]);
+        let mut mask = Surface::new(PixelFormat::GRAY8);
+        mask.fill_rect(Rect::new(1, 1, TILE_SIZE, TILE_SIZE - 1), &[0.4]);
+        for selection in [None, Some(&mask)] {
+            let expected = one_pass(&source, &adj, selection, mode);
+            let mut result = source.clone();
+            adjust_surface(&mut result, &adj, selection, mode).unwrap();
+            assert_eq!(result, expected);
+            assert_eq!(Arc::ptr_eq(result.tile(a).unwrap(), result.tile(b).unwrap()), selection.is_none());
+        }
+    }
+}
+
+#[test]
 fn tiled_adjustment_matches_one_pass_over_the_content() {
     let adjustments = [
         ("invert", json!({})),
@@ -404,6 +433,55 @@ fn hue_saturation_and_color_balance_keep_a_cmyk_layers_black() {
     }
 }
 
+/// Layer › New Adjustment Layer › Channel Mixer in a CMYK document makes a mixer with cyan,
+/// magenta, yellow and black outputs (#8047); its identity leaves the inks alone, the destructive
+/// command mixes the ink amounts as Photoshop does, and a mix changes only the ink it targets.
+#[test]
+fn channel_mixer_in_a_cmyk_document_mixes_the_inks() {
+    let mut s = crate::Session::new();
+    s.execute("file.new", json!({"width": 4, "height": 4, "mode": "cmyk", "background": "white"})).unwrap();
+    s.execute("layer.newAdjustmentLayer.channelMixer", json!({})).unwrap();
+    let doc = &s.active().unwrap().doc;
+    let adj = doc
+        .layers
+        .iter()
+        .find_map(|l| match &l.content {
+            imagenor_doc::LayerContent::Adjustment(a) => Some(a.clone()),
+            _ => None,
+        })
+        .unwrap();
+    assert!(
+        matches!(adj, Adjustment::ChannelMixer { cmyk: Some(rows), monochrome: false, .. } if rows == imagenor_doc::adjust::CMYK_MIXER_IDENTITY),
+        "{adj:?}"
+    );
+    let params = crate::adjust_params::to_params(&adj);
+    assert!(params.get("cyan").is_some() && params.get("red").is_none(), "{params}");
+
+    let cmyk = PixelFormat::new(ColorMode::Cmyk, SampleType::U16, true);
+    let ink = [0.2, 0.4, 0.6, 0.1, 1.0];
+    let same = adjusted_pixel(cmyk, &ink, &adj, None);
+    assert!(same.iter().zip(&ink).all(|(g, w)| (g - w).abs() < 1e-4), "identity: {same:?}");
+    // Magenta from itself plus a 20 % constant: 20 % more magenta ink, the rest untouched.
+    let more_magenta = crate::adjust_params::from_params("channelMixer", &json!({"magenta": [0, 100, 0, 0, 20]}), None, ColorMode::Cmyk).unwrap();
+    let got = adjusted_pixel(cmyk, &ink, &more_magenta, None);
+    let want = [0.2, 0.6, 0.6, 0.1, 1.0];
+    assert!(got.iter().zip(&want).all(|(g, w)| (g - w).abs() < 1e-4), "magenta: {got:?}");
+    // Black from cyan: the black ink becomes cyan's 20 %.
+    let black_from_cyan = crate::adjust_params::from_params("channelMixer", &json!({"black": [100, 0, 0, 0, 0]}), None, ColorMode::Cmyk).unwrap();
+    let got = adjusted_pixel(cmyk, &ink, &black_from_cyan, None);
+    let want = [0.2, 0.4, 0.6, 0.2, 1.0];
+    assert!(got.iter().zip(&want).all(|(g, w)| (g - w).abs() < 1e-4), "black: {got:?}");
+    // An imported monochrome mixer (the command refuses to make one): the mix goes to the black
+    // ink alone.
+    let mut rows = imagenor_doc::adjust::CMYK_MIXER_IDENTITY;
+    rows[0] = [0.0, 0.0, 0.0, 1.0, 0.0];
+    let Adjustment::ChannelMixer { matrix, .. } = &adj else { panic!("{adj:?}") };
+    let mono = Adjustment::ChannelMixer { matrix: *matrix, monochrome: true, cmyk: Some(rows) };
+    let got = adjusted_pixel(cmyk, &ink, &mono, None);
+    let want = [0.0, 0.0, 0.0, 0.1, 1.0];
+    assert!(got.iter().zip(&want).all(|(g, w)| (g - w).abs() < 1e-4), "monochrome: {got:?}");
+}
+
 /// Two small blocks two billion pixels apart: the content bounds are a grid of 6·10¹³ tiles
 /// that holds nothing, which no adjustment may materialize.
 fn distant_blocks(fmt: PixelFormat, default: f32) -> Surface {
@@ -451,4 +529,42 @@ fn a_selection_with_a_nonzero_default_over_distant_blocks_is_refused() {
     let mut m = Surface::with_default(PixelFormat::GRAY8, &[0.5]);
     let sel = distant_blocks(PixelFormat::GRAY8, 1.0);
     assert!(adjust_mask(&mut m, &Adjustment::Invert, Some(&sel)).is_err());
+}
+
+/// Compare the previous per-coordinate work with the shared-tile Curves path on 24 MP.
+#[test]
+#[ignore = "manual 24 MP Curves backport benchmark"]
+fn benchmark_shared_curves_24mp() {
+    use std::sync::Arc;
+    let area = Rect::new(0, 0, 6000, 4000);
+    for (mode, depth) in [(ColorMode::Cmyk, SampleType::U8), (ColorMode::Rgb, SampleType::U16), (ColorMode::Rgb, SampleType::F32)] {
+        let fmt = PixelFormat::new(mode, depth, true);
+        let adj = crate::adjust_params::from_params("curves", &json!({"points": [[0, 0], [128, 176], [255, 248]]}), None, mode).unwrap();
+        let mut input = Surface::new(fmt);
+        input.fill_rect(area, &from_rgba(&fmt, [0.24, 0.65, 0.51, 0.75]));
+        let mut old = input.clone();
+        let start = Instant::now();
+        let tiles = old.take_tiles(old.content_bounds());
+        use rayon::prelude::*;
+        let done: Vec<_> = tiles
+            .into_par_iter()
+            .flat_map_iter(|(tc, tile)| {
+                let mut one = Surface::new(fmt);
+                one.put_tiles([(tc, tile)]);
+                let r = tc.rect().intersect(&area);
+                let px = adjusted(&one, r, &adj, None, mode);
+                one.write_region(r, &px);
+                one.take_tiles(tc.rect())
+            })
+            .collect();
+        old.put_tiles(done);
+        let previous_ms = start.elapsed().as_secs_f64() * 1000.0;
+        let mut current = input.clone();
+        let start = Instant::now();
+        adjust_surface(&mut current, &adj, None, mode).unwrap();
+        let current_ms = start.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(current, old, "24 MP result must remain exact");
+        let unique = |s: &Surface| s.tiles().map(|(_, t)| Arc::as_ptr(t) as usize).collect::<std::collections::HashSet<_>>().len();
+        println!("24 MP {mode:?}/{depth:?}: previous {previous_ms:.2} ms, current {current_ms:.2} ms; unique tiles {} -> {}", unique(&old), unique(&current));
+    }
 }

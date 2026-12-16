@@ -178,11 +178,23 @@ pub enum TextDirection {
     Rtl,
 }
 
+/// Paragraph composition policy. Complex-script shaping is enabled in every mode.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Composer {
+    #[default]
+    SingleLine,
+    /// Balance a rectangular paragraph with intact shaped clusters and safe auto leading.
+    #[serde(alias = "worldReadyParagraph")]
+    WorldReady,
+}
+
 /// Paragraph style (Photoshop's Paragraph panel).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ParagraphStyle {
     pub align: TextAlign,
+    pub composer: Composer,
     pub first_line_indent_pt: f32,
     pub start_indent_pt: f32,
     pub end_indent_pt: f32,
@@ -201,6 +213,7 @@ impl Default for ParagraphStyle {
     fn default() -> Self {
         Self {
             align: TextAlign::Left,
+            composer: Composer::default(),
             first_line_indent_pt: 0.0,
             start_indent_pt: 0.0,
             end_indent_pt: 0.0,

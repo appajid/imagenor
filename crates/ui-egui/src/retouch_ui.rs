@@ -22,6 +22,18 @@ pub(crate) fn alt_flipped(tool: Tool, alt: bool) -> Tool {
     }
 }
 
+/// Native Clone Stamp modes, with Behind after Dissolve.
+pub(crate) fn clone_modes() -> Vec<&'static str> {
+    let mut modes = Vec::with_capacity(imagenor_color::BlendMode::LAYER_MODES.len() + 1);
+    for (i, mode) in imagenor_color::BlendMode::LAYER_MODES.iter().enumerate() {
+        modes.push(mode.label());
+        if i == 1 {
+            modes.push("Behind");
+        }
+    }
+    modes
+}
+
 /// Clone Stamp / Healing Brush params for the options bar and the clone source (without
 /// `points` and `target`): shared by the live preview and the commit. `None` when no source
 /// point is set yet.
@@ -30,6 +42,7 @@ pub(crate) fn clone_params(app: &ImagenorApp) -> Option<Value> {
     let mut p = json!({"aligned": o.clone_aligned, "sampleLayer": o.clone_sample});
     if app.ui.tool == Tool::CloneStamp {
         p["wrap"] = json!(app.ui.view.pattern_preview);
+        p["mode"] = json!(o.clone_mode);
         p["opacity"] = json!(app.session.tools.brush.opacity * 100.0);
         p["flow"] = json!(app.session.tools.brush.flow * 100.0);
     }
@@ -113,8 +126,12 @@ pub(crate) fn stroke_seed(points: &[[f64; 3]]) -> u64 {
 
 /// Finish a stroke with a retouching tool. Returns false if `tool` isn't one.
 pub fn finish_stroke(app: &mut ImagenorApp, tool: Tool, points: &[[f64; 3]], mods: egui::Modifiers) -> bool {
+    finish_stroke_with_line(app, tool, points, mods, false)
+}
+
+pub(crate) fn finish_stroke_with_line(app: &mut ImagenorApp, tool: Tool, points: &[[f64; 3]], mods: egui::Modifiers, line: bool) -> bool {
     let o = app.ui.tool_options.clone();
-    let pts = json!(points);
+    let pts = json!(app.stylus.stroke_points_identified(points));
     let (cmd, mut p): (&str, Value) = match tool {
         Tool::SpotHealing => ("paint.spotHealing", json!({"type": o.spot_type, "sampleAllLayers": o.sample_all.spot_healing})),
         Tool::Remove => {
@@ -158,6 +175,9 @@ pub fn finish_stroke(app: &mut ImagenorApp, tool: Tool, points: &[[f64; 3]], mod
         _ => return false,
     };
     p["points"] = pts;
+    if line {
+        p["smoothing"] = json!(false);
+    }
     // The layer mask, an alpha channel or the Quick Mask when targeted, as the Brush paints.
     p["target"] = crate::canvas::paint_target(app);
     let result = app.run(cmd, p);
@@ -202,8 +222,12 @@ fn remove_target(app: &ImagenorApp) -> Option<RemoveTarget> {
 /// Remove after each stroke off: a finished stroke waits with the others, tinted on the canvas,
 /// until ↩ or the options bar's ✓ applies them all as one removal (Esc or ⊘ drops them).
 pub fn remove_pending_add(app: &mut ImagenorApp, points: &[[f64; 3]]) {
-    let Some(target) = remove_target(app) else { return };
-    let Some(st) = app.session.active() else { return };
+    let Some(target) = remove_target(app) else {
+        return;
+    };
+    let Some(st) = app.session.active() else {
+        return;
+    };
     let size = [st.doc.size.width, st.doc.size.height];
     if app.remove_pending_target.as_ref() != Some(&target) {
         app.remove_pending.clear();
@@ -268,7 +292,9 @@ pub fn draw_remove_pending(app: &mut ImagenorApp, painter: &egui::Painter, xf: &
     if !remove_pending_live(app) {
         return;
     }
-    let Some(bounds) = app.session.active().map(|st| st.doc.bounds()) else { return };
+    let Some(bounds) = app.session.active().map(|st| st.doc.bounds()) else {
+        return;
+    };
     let doc_rect = xf.doc_rect(bounds);
     let col = Tokens::get(painter.ctx()).danger.gamma_multiply(0.45);
     if let Some(trail) = app.remove_trail.as_mut() {
@@ -282,7 +308,9 @@ pub fn patch_drags_selection(app: &ImagenorApp, at: [f64; 2], mods: egui::Modifi
     if mods.shift || mods.alt {
         return false;
     }
-    let Some(sel) = app.session.active().and_then(|st| st.doc.selection.as_ref()) else { return false };
+    let Some(sel) = app.session.active().and_then(|st| st.doc.selection.as_ref()) else {
+        return false;
+    };
     sel.sample_channel(at[0].floor() as i32, at[1].floor() as i32, 0) > 0.0
 }
 
@@ -291,7 +319,9 @@ pub fn patch_drags_selection(app: &ImagenorApp, at: [f64; 2], mods: egui::Modifi
 pub fn patch_offset(app: &mut ImagenorApp, start: [f64; 2], end: [f64; 2]) -> [i32; 2] {
     let (dx, dy) = ((end[0] - start[0]).round(), (end[1] - start[1]).round());
     let (dx, dy) = if dx.is_finite() && dy.is_finite() { (dx.clamp(-1e7, 1e7) as i32, dy.clamp(-1e7, 1e7) as i32) } else { (0, 0) };
-    let Some((canvas, sel)) = app.session.active().and_then(|st| Some((st.doc.bounds(), st.doc.selection.clone()?))) else { return [dx, dy] };
+    let Some((canvas, sel)) = app.session.active().and_then(|st| Some((st.doc.bounds(), st.doc.selection.clone()?))) else {
+        return [dx, dy];
+    };
     let key = u64::MAX - app.session.active().map_or(0, |st| st.doc.id.0);
     let b = app.cached_bounds(key, &sel).intersect(&canvas);
     if b.is_empty() {
@@ -454,7 +484,9 @@ pub fn source_marker_point(app: &ImagenorApp) -> Option<[f64; 2]> {
 
 /// Crosshair at [`source_marker_point`].
 pub fn draw_source_marker(app: &ImagenorApp, painter: &egui::Painter, xf: &ViewXform) {
-    let Some(s) = source_marker_point(app) else { return };
+    let Some(s) = source_marker_point(app) else {
+        return;
+    };
     let c = xf.to_screen(s[0] as f32, s[1] as f32);
     for (w, col) in [(3.0, Color32::from_black_alpha(160)), (1.0, Color32::WHITE)] {
         painter.line_segment([c - vec2(7.0, 0.0), c + vec2(7.0, 0.0)], Stroke::new(w, col));
@@ -474,6 +506,15 @@ fn pct(ui: &mut egui::Ui, label: &str, v: &mut f32) {
 
 /// Options bar for the retouching and smart-selection tools. Returns false for other tools.
 pub fn options_bar(app: &mut ImagenorApp, ui: &mut egui::Ui, tool: Tool) -> bool {
+    if tool == Tool::CloneStamp {
+        ui.label(tl!("Mode"));
+        egui::ComboBox::from_id_salt("clone-stamp-mode").selected_text(&app.ui.tool_options.clone_mode).show_ui(ui, |ui| {
+            for label in clone_modes() {
+                ui.selectable_value(&mut app.ui.tool_options.clone_mode, label.to_string(), label);
+            }
+        });
+    }
+
     if !tool.is_brushlike() && !matches!(tool, Tool::QuickSelection | Tool::ObjectSelection | Tool::Patch | Tool::ContentAwareMove | Tool::RedEye)
         || matches!(tool, Tool::Brush | Tool::Pencil | Tool::MixerBrush | Tool::Eraser)
     {
@@ -675,20 +716,36 @@ pub fn options_bar(app: &mut ImagenorApp, ui: &mut egui::Ui, tool: Tool) -> bool
 }
 
 fn pattern_stamp_options(app: &mut ImagenorApp, ui: &mut egui::Ui) {
-    let opts: Vec<(String, String)> = app.session.patterns.items.iter().map(|p| (p.id.clone(), p.display_name().to_string())).collect();
+    // PhotoCraft #24024 (wwewtech): show patterns by sight on the face and in each row.
+    // Reuse the bounded, cached thumbnails from the Patterns panel.
+    let opts: Vec<_> =
+        app.session.patterns.items.iter().map(|p| (p.id.clone(), p.display_name().to_string(), crate::preset_panels::pattern_texture(ui.ctx(), p))).collect();
     let mut pat = imagenor_engine::presets::patterns::current(&app.session).or(app.session.patterns.items.first()).map(|p| p.id.clone()).unwrap_or_default();
     let o = &mut app.ui.tool_options;
     crate::widgets::checkbox(ui, &mut o.pattern_stamp_aligned, tl!("Aligned"));
     crate::widgets::checkbox(ui, &mut o.pattern_stamp_impressionist, tl!("Impressionist"));
     crate::widgets::vline(ui, 22.0);
     opt(ui, tl!("Pattern"));
-    let opts_ref: Vec<(String, &str)> = opts.iter().map(|(id, n)| (id.clone(), n.as_str())).collect();
-    let picked = if opts_ref.is_empty() {
+    let mut picked = false;
+    if opts.is_empty() {
         ui.label(egui::RichText::new(tl!("No patterns")).color(Tokens::get(ui.ctx()).text_faint));
-        false
     } else {
-        crate::widgets::dropdown(ui, "pattern-stamp-pat", &mut pat, &opts_ref, 140.0)
-    };
+        let selected = opts.iter().find(|(id, _, _)| id == &pat);
+        egui::ComboBox::from_id_salt("pattern-stamp-pat").width(140.0).selected_text(selected.map_or("", |(_, name, _)| name.as_str())).show_ui(ui, |ui| {
+            for (id, name, tex) in &opts {
+                ui.horizontal(|ui| {
+                    ui.image((tex.id(), egui::vec2(18.0, 18.0)));
+                    if ui.selectable_value(&mut pat, id.clone(), name).clicked() {
+                        picked = true;
+                        ui.close();
+                    }
+                });
+            }
+        });
+        if let Some((_, _, tex)) = selected {
+            ui.image((tex.id(), egui::vec2(18.0, 18.0)));
+        }
+    }
     opt(ui, tl!("Scale"));
     crate::widgets::value_field(ui, &mut o.pattern_stamp_scale, 1.0..=1000.0, "%", 58.0);
     opt(ui, tl!("Angle:"));
@@ -1110,6 +1167,37 @@ mod tests {
     }
 
     #[test]
+    fn pattern_stamp_bar_paints_the_selected_pattern_thumbnail_without_edits() {
+        let mut app = app();
+        app.run("pattern.presets.new", json!({"name": "Thumbnail test"})).unwrap();
+        app.run("pattern.presets.select", json!({"pattern": "Thumbnail test"})).unwrap();
+        let before = app.session.journal.len();
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(1400.0, 70.0)).build_ui_state(
+            |ui, app: &mut ImagenorApp| {
+                if !ui.ctx().fonts(|f| f.families().contains(&egui::FontFamily::Name("medium".into()))) {
+                    return;
+                }
+                ui.horizontal(|ui| pattern_stamp_options(app, ui));
+            },
+            app,
+        );
+        ImagenorApp::setup_context(&h.ctx, crate::theme::ThemeKind::Studio);
+        h.run_steps(4);
+        let pat = imagenor_engine::presets::patterns::current(&h.state().session).unwrap();
+        let texture = crate::preset_panels::pattern_texture(&h.ctx, pat).id();
+        fn contains_image(shape: &egui::Shape, texture: egui::TextureId) -> bool {
+            match shape {
+                egui::Shape::Mesh(mesh) => mesh.texture_id == texture,
+                egui::Shape::Rect(rect) => rect.fill_texture_id() == texture,
+                egui::Shape::Vec(shapes) => shapes.iter().any(|s| contains_image(s, texture)),
+                _ => false,
+            }
+        }
+        assert!(h.output().shapes.iter().any(|s| contains_image(&s.shape, texture)), "the selected pattern is visible in the bar");
+        assert_eq!(h.state().session.journal.len(), before, "drawing the thumbnail changes no document or preset");
+    }
+
+    #[test]
     fn red_eye_options_bar_shows_pupil_size_and_darken() {
         use crate::theme::ThemeKind;
         use egui::vec2;
@@ -1378,3 +1466,7 @@ mod tests {
         assert!(app.ui.clone_source.is_none());
     }
 }
+
+#[cfg(test)]
+#[path = "clone_behind_priority_ui_tests.rs"]
+mod clone_behind_priority_ui_tests;

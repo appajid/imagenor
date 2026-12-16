@@ -174,7 +174,16 @@ fn apply_depth_mode(adj: &Adjustment, buf: &mut Buffer, transfer: Transfer, dept
             let hi = if depth == Some(SampleType::F32) { f32::INFINITY } else { 1.0 };
             map_rgb(buf, |c| vibrance_px(c, v, s, transfer, hi))
         }
-        Adjustment::ChannelMixer { matrix, monochrome } if depth == Some(SampleType::F32) => {
+        Adjustment::ChannelMixer { cmyk: Some(rows), monochrome, .. } => {
+            // A CMYK mixer outside a CMYK document: on the screen colour's separation.
+            use imagenor_color::convert::{cmyk_to_rgb, rgb_to_cmyk};
+            map_rgb(buf, |c| {
+                let mut ink = rgb_to_cmyk(c);
+                mix_inks(rows, *monochrome, &mut ink);
+                cmyk_to_rgb(ink)
+            })
+        }
+        Adjustment::ChannelMixer { matrix, monochrome, .. } if depth == Some(SampleType::F32) => {
             // 32-bit: each source percentage is cut to 1/1024 (toward zero), the constant counts
             // 255/512 of its value, and nothing clips (photoshop corpus rgb32 channel-mixer.psd:
             // pure red, green, blue, black and white all exact).
@@ -185,7 +194,7 @@ fn apply_depth_mode(adj: &Adjustment, buf: &mut Buffer, transfer: Transfer, dept
                 if *monochrome { [mix(&m[0]); 3] } else { [mix(&m[0]), mix(&m[1]), mix(&m[2])] }
             })
         }
-        Adjustment::ChannelMixer { matrix, monochrome } => map_rgb(buf, |c| {
+        Adjustment::ChannelMixer { matrix, monochrome, .. } => map_rgb(buf, |c| {
             let mix = |row: &[f32; 4]| (row[0] * c[0] + row[1] * c[1] + row[2] * c[2] + row[3]).clamp(0.0, 1.0);
             if *monochrome { [mix(&matrix[0]); 3] } else { [mix(&matrix[0]), mix(&matrix[1]), mix(&matrix[2])] }
         }),
@@ -366,12 +375,40 @@ pub fn lab_channel_adjustment(adj: &Adjustment) -> bool {
 /// Whether a CMYK document evaluates `adj` on its inks rather than on the screen colour: Invert
 /// and Posterize (each ink, black included, so paper inverts to 400% ink), Threshold (paper or
 /// 100% black ink alone) and Brightness/Contrast (each ink's stored value, 1 - ink, through the
-/// tone curve; see [`ink_through`]). Photoshop corpus cmyk8 and cmyk16 invert, posterize-4,
+/// tone curve; see [`ink_through`]), and a Channel Mixer with CMYK outputs ([`mix_inks`]).
+/// Photoshop corpus cmyk8 and cmyk16 invert, posterize-4,
 /// threshold-128 and brightness-contrast(-legacy) follow these rules on the files' own inks on
 /// every pixel; here the inks are the screen colour separated through the document's CMYK
 /// profile, so neutrals carry the black that profile generates rather than the file's.
 pub fn cmyk_channel_adjustment(adj: &Adjustment) -> bool {
-    stored_channel_adjustment(adj) || cmy_adjustment(adj) || matches!(adj, Adjustment::BrightnessContrast { .. })
+    stored_channel_adjustment(adj) || cmy_adjustment(adj) || cmyk_mixer(adj) || matches!(adj, Adjustment::BrightnessContrast { .. })
+}
+
+/// Whether `adj` is a Channel Mixer with CMYK outputs ([`mix_inks`]).
+pub fn cmyk_mixer(adj: &Adjustment) -> bool {
+    matches!(adj, Adjustment::ChannelMixer { cmyk: Some(_), .. })
+}
+
+/// A CMYK Channel Mixer on one pixel's inks (C, M, Y, K; 0 none): each output ink is its row's
+/// mix of the four ink amounts plus the constant, clipped to 0..1, so a positive constant adds
+/// ink. Photoshop corpus cmyk8 and cmyk16 channel-mixer.psd follow this on every pixel (within
+/// 0.8 and 0.4 of a level of 255), black output included: its all-zero record leaves no black
+/// ink. Mixing the stored values (1 - ink) instead misses by up to 255 levels there. With
+/// `monochrome` the first row's mix goes to the black ink alone and cyan, magenta and yellow are
+/// cleared (no Photoshop sample of a monochrome CMYK mixer yet).
+pub fn mix_inks(rows: &[[f32; 5]; 4], monochrome: bool, ink: &mut [f32]) {
+    let inks: [f32; 4] = std::array::from_fn(|i| {
+        let v = ink.get(i).copied().unwrap_or(0.0);
+        if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 }
+    });
+    let mix = |r: &[f32; 5]| {
+        let v = r[0] * inks[0] + r[1] * inks[1] + r[2] * inks[2] + r[3] * inks[3] + r[4];
+        if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 }
+    };
+    let out: [f32; 4] = if monochrome { [0.0, 0.0, 0.0, mix(&rows[0])] } else { std::array::from_fn(|j| mix(&rows[j])) };
+    for (v, o) in ink.iter_mut().zip(out) {
+        *v = o;
+    }
 }
 
 /// Whether a CMYK document evaluates `adj` on C, M and Y as the complement of an RGB colour,
@@ -420,7 +457,7 @@ pub fn stored_channel_adjustment(adj: &Adjustment) -> bool {
     matches!(adj, Adjustment::Invert | Adjustment::Posterize { .. } | Adjustment::Threshold { .. })
 }
 
-/// Invert, Posterize or Threshold on one pixel's own channels in a Lab or CMYK document of
+/// Invert, Posterize or Threshold (or, in CMYK, a CMYK Channel Mixer: [`mix_inks`]) on one pixel's own channels in a Lab or CMYK document of
 /// `depth` (`None`: unknown, treated as 8-bit): `ch` holds L, a, b normalised as [`lab_norm`]
 /// gives them, or the C, M, Y, K inks (0: none). Lab Invert turns 8-bit bytes `v` into `255 - v`
 /// (a becomes -1 - a) and mirrors a and b around neutral at 16 bits (photoshop corpus lab16
@@ -451,6 +488,7 @@ pub fn stored_channels(adj: &Adjustment, mode: ColorMode, depth: Option<SampleTy
             };
             ch.iter_mut().zip(out).for_each(|(v, o)| *v = o);
         }
+        Adjustment::ChannelMixer { cmyk: Some(rows), monochrome, .. } if mode == ColorMode::Cmyk => mix_inks(rows, *monochrome, ch),
         _ => {}
     }
 }
@@ -1725,7 +1763,7 @@ mod tone_tests {
         // brightness-contrast-legacy.psd
         assert!(near(hdr(&bc, [0.4910, 0.0009, 0.9301]), [0.6280, -0.0721, 1.2553], 2e-4), "{:?}", hdr(&bc, [0.4910, 0.0009, 0.9301]));
         // channel-mixer.psd: pure red, green, blue and black, exactly.
-        let mixer = Adjustment::ChannelMixer { matrix: [[0.8, 0.3, -0.1, 0.0], [0.1, 0.9, 0.0, 0.05], [0.0, 0.2, 0.7, 0.0]], monochrome: false };
+        let mixer = Adjustment::ChannelMixer { matrix: [[0.8, 0.3, -0.1, 0.0], [0.1, 0.9, 0.0, 0.05], [0.0, 0.2, 0.7, 0.0]], monochrome: false, cmyk: None };
         for (c, want) in [
             ([1.0, 0.0, 0.0], [0.7998047, 0.1245117, 0.0]),
             ([0.0, 1.0, 0.0], [0.2998047, 0.9243164, 0.1992188]),
@@ -2469,6 +2507,74 @@ mod tone_tests {
             let t = if reverse { 0.4 } else { 0.6 };
             let want = srgb_to_lab([1.0 - t, 0.0, t]);
             assert!(near(grey, want, 0.05), "{reverse}: {grey:?} vs {want:?}");
+        }
+    }
+
+    /// A CMYK Channel Mixer mixes the ink amounts (#8047): identity keeps the pixel, a mix moves
+    /// only the ink it targets (a positive constant adds ink), monochrome puts its mix in the black
+    /// ink alone, and odd values never panic.
+    #[test]
+    fn cmyk_channel_mixer_mixes_the_inks() {
+        let identity = imagenor_doc::adjust::CMYK_MIXER_IDENTITY;
+        let ink = [0.2, 0.4, 0.6, 0.1];
+        let mut same = ink;
+        mix_inks(&identity, false, &mut same);
+        assert!(same.iter().zip(&ink).all(|(g, w)| (g - w).abs() < 1e-6), "{same:?}");
+        let mut rows = identity;
+        rows[2] = [0.0, 0.0, 1.0, 0.0, 0.25];
+        let mut more_yellow = ink;
+        mix_inks(&rows, false, &mut more_yellow);
+        let want = [0.2, 0.4, 0.85, 0.1];
+        assert!(more_yellow.iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-6), "{more_yellow:?}");
+        let mut mono = ink;
+        mix_inks(&identity, true, &mut mono);
+        assert!(mono[..3] == [0.0; 3] && (mono[3] - 0.2).abs() < 1e-6, "{mono:?}");
+        let mut odd = [f32::NAN, f32::INFINITY, -3.0, 9.0];
+        mix_inks(&[[f32::MAX; 5]; 4], false, &mut odd);
+        assert!(odd.iter().all(|v| (0.0..=1.0).contains(v)), "{odd:?}");
+        mix_inks(&identity, false, &mut [0.5]);
+
+        // In a CMYK document the mixer works on the screen colour's separation: identity is
+        // the round trip through the inks alone; elsewhere it's the same.
+        let mixer =
+            Adjustment::ChannelMixer { matrix: [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]], monochrome: false, cmyk: Some(identity) };
+        assert!(cmyk_channel_adjustment(&mixer) && cmyk_mixer(&mixer));
+        let c = [0.3, 0.5, 0.7, 1.0];
+        let round_trip = {
+            use imagenor_color::convert::{cmyk_to_rgb, rgb_to_cmyk};
+            cmyk_to_rgb(rgb_to_cmyk([c[0], c[1], c[2]]))
+        };
+        for mode in [ColorMode::Cmyk, ColorMode::Rgb] {
+            let mut b = Buffer::filled(crate::Rect::new(0, 0, 1, 1), c);
+            apply_in(&mixer, &mut b, Transfer::Srgb, Some(SampleType::U8), mode);
+            assert!((0..3).all(|i| (b.px[0][i] - round_trip[i]).abs() < 1e-5) && b.px[0][3] == 1.0, "{mode:?}: {:?}", b.px[0]);
+        }
+        let mut more_cyan = identity;
+        more_cyan[0][4] = 0.3;
+        let more_cyan =
+            Adjustment::ChannelMixer { matrix: [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]], monochrome: false, cmyk: Some(more_cyan) };
+        let mut b = Buffer::filled(crate::Rect::new(0, 0, 1, 1), c);
+        apply_in(&more_cyan, &mut b, Transfer::Srgb, Some(SampleType::U8), ColorMode::Cmyk);
+        assert!(b.px[0][0] < round_trip[0] - 0.05, "more cyan ink takes red away: {:?}", b.px[0]);
+    }
+
+    /// Photoshop's own CMYK Channel Mixer (photoshop corpus cmyk16 channel-mixer.psd, made with
+    /// cyan 80/30/-10, magenta 10/90/0 +5, yellow 0/20/70 and an all-zero black record) on three of
+    /// its pixels: each output ink is the mix of the ink amounts, and the empty black record leaves no
+    /// black ink. Values are the file's 16-bit samples (stored as 1 - ink).
+    #[test]
+    fn cmyk_channel_mixer_matches_photoshop_pixels() {
+        let rows = [[0.8, 0.3, -0.1, 0.0, 0.0], [0.1, 0.9, 0.0, 0.0, 0.05], [0.0, 0.2, 0.7, 0.0, 0.0], [0.0; 5]];
+        let ink = |v: [u16; 4]| v.map(|x| 1.0 - f32::from(x) / 65535.0);
+        for (before, after) in [
+            ([65535, 8738, 0, 65535], [55035, 11188, 8396, 65535]),
+            ([31612, 37007, 37007, 60395], [32692, 33233, 39905, 65535]),
+            ([16448, 21074, 21588, 6426], [17322, 17392, 25950, 65535]),
+        ] {
+            let mut got = ink(before);
+            mix_inks(&rows, false, &mut got);
+            let want = ink(after);
+            assert!(got.iter().zip(want).all(|(g, w)| (g - w).abs() <= 1.0 / 255.0), "{before:?}: {got:?} vs {want:?}");
         }
     }
 

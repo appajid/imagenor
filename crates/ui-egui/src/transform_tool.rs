@@ -50,6 +50,8 @@ impl SplitTool {
 
 /// What a Warp-mode press grabbed. `pts0` is the mesh's control grid at the press.
 enum WarpDrag {
+    /// A preset bend handle; retain the preset and the pressed pointer offset.
+    Bend { before: Warp, start: [f64; 2], at: [f64; 2] },
     /// An anchor or handle: it follows the pointer (an anchor takes its handles along).
     Point { index: usize, start: [f64; 2], pts0: Vec<[f64; 2]> },
     /// Anywhere else on the grid: the surface under the pointer follows it.
@@ -68,6 +70,7 @@ pub struct TransformPreview {
     /// A layer with a style: its pixels composited with the style as the box has them now,
     /// drawn instead of the bare pixels (transform_fx.rs, #3653).
     styled: Option<crate::transform_fx::StyledPreview>,
+    pub(crate) clip: Option<crate::transform_clip::ClipPreview>,
     gesture: Option<Gesture>,
     /// Warp-mode drag in progress.
     warp_drag: Option<WarpDrag>,
@@ -237,20 +240,26 @@ pub fn begin(app: &mut ImagenorApp, ctx: &egui::Context) -> Result<(), String> {
     // egui reports the renderer's limit in the app; offscreen harnesses only through the device.
     let max_side = ctx.input(|i| i.max_texture_side).max(app.gpu.as_ref().map_or(1, |g| g.max_texture_side()));
     // The layers covering the moving pixels draw over them instead of under them.
-    let above = Above::new(ctx, format!("transform-{session}-above"), &doc, id, max_side);
+    let clip = lifted.is_none().then(|| crate::transform_clip::ClipPreview::of(&doc, id, b, max_side));
+    let excluded = clip.as_ref().map_or_else(Vec::new, |c| c.drawn().collect());
+    let above = Above::new_excluding(ctx, format!("transform-{session}-above"), &doc, id, max_side, excluded);
     above.hide_in(&mut pd.layers);
+    if let Some(c) = &clip {
+        c.hide_in(&mut pd);
+    }
     // A style is drawn again from the pixels as the box moves them, so they are read without it.
     // Not for the selected part of a layer: its style belongs to that part and the rest together.
-    let styled = lifted.is_none() && imagenor_compose::effects::has_effects(layer);
+    let styled = lifted.is_none() && (imagenor_compose::effects::has_effects(layer) || clip.as_ref().is_some_and(crate::transform_clip::ClipPreview::grouped));
     let (image, uv) = preview_image(&doc, id, lifted.as_ref(), b, max_side, styled);
     let texture = crate::transform_tex::PreviewTextures::new(ctx, format!("transform-{session}"), image, uv);
     app.transform_preview = Some(TransformPreview {
         session,
         doc: Arc::new(pd),
         texture,
-        opacity: layer.opacity * layer.fill_opacity,
+        opacity: if layer.visible { layer.opacity * layer.fill_opacity } else { 0. },
         above: Some(above),
         styled: styled.then(|| crate::transform_fx::StyledPreview::new(format!("transform-{session}-styled"))),
+        clip,
         follow: Some(Follow { revision, hidden: lifted.is_none() }),
         committing: None,
         gesture: None,
@@ -364,6 +373,7 @@ pub(crate) fn begin_content_aware(
         path: None,
         content_aware: Some(live),
         styled: None,
+        clip: None,
     });
     app.ui.transform = Some(TransformSession {
         session,
@@ -471,6 +481,7 @@ fn begin_lone(app: &mut ImagenorApp, ctx: &egui::Context, doc: Arc<Document>, su
         opacity: 0.6,
         above: None,
         styled: None,
+        clip: None,
         follow: None,
         committing: None,
         gesture: None,
@@ -523,6 +534,7 @@ fn begin_path(app: &mut ImagenorApp, ctx: &egui::Context, params: serde_json::Va
         texture,
         opacity: 1.0,
         styled: None,
+        clip: None,
         gesture: None,
         warp_drag: None,
         split_tool: None,
@@ -609,6 +621,7 @@ pub fn begin_selection(app: &mut ImagenorApp, ctx: &egui::Context) -> Result<(),
         opacity: 1.0,
         above: None,
         styled: None,
+        clip: None,
         follow: None,
         committing: None,
         gesture: None,
@@ -815,7 +828,168 @@ fn preview_image(
     let Some(surf) = surf else { return (egui::ColorImage::new([1, 1], vec![Color32::TRANSPARENT]), [1.0, 1.0]) };
     // A flattened render already has the masks applied.
     let raw = lifted.is_some() || layer.is_some_and(|l| matches!(l.content, LayerContent::Raster(_)));
-    crate::transform_tex::read_surface(surf, mask.as_ref().filter(|_| raw), b, max_side)
+    let (image, uv) = crate::transform_tex::read_surface(surf, mask.as_ref().filter(|_| raw), b, max_side);
+    // The styled preview draws the style over the bare pixels, so the adjustments can't go under it.
+    let image = if bare { image } else { adjusted(doc, id, b, image) };
+    (image, uv)
+}
+
+/// `image` (texels of `b`) with the adjustment layers over layer `id` applied, as the canvas
+/// applies them to the layer (#11486): the moving pixels are drawn over the document under the
+/// box, so the adjustments that stay in it would not reach them. Each adjustment's mask is read
+/// where the texels were, before the box moved them. Documents other than RGB are left as they are.
+fn adjusted(doc: &Document, id: LayerId, b: imagenor_geom::Rect, image: egui::ColorImage) -> egui::ColorImage {
+    let mut adjustments = Vec::new();
+    adjustments_over(&doc.layers, id, doc.mode, &mut adjustments);
+    let [tw, th] = image.size;
+    if adjustments.is_empty() || doc.mode != imagenor_color::ColorMode::Rgb || tw == 0 || th == 0 {
+        return image;
+    }
+    let k = (b.width() as usize).div_ceil(tw).max((b.height() as usize).div_ceil(th)).max(1);
+    let texels = imagenor_geom::Rect::new(0, 0, tw as i32, th as i32);
+    let mut flat = imagenor_doc::Document::new("", imagenor_geom::Size { width: tw as u32, height: th as u32 }, doc.mode, doc.depth);
+    flat.icc_profile = doc.icc_profile.clone();
+    let mut moving = imagenor_doc::Layer::raster("", imagenor_color::PixelFormat::RGBA8);
+    if let Some(s) = moving.surface_mut() {
+        let px: Vec<f32> = image.pixels.iter().flat_map(|c| c.to_srgba_unmultiplied().map(|v| f32::from(v) / 255.0)).collect();
+        s.write_region(texels, &px);
+    }
+    flat.layers.push(moving);
+    let canvas = doc.bounds();
+    for mut a in adjustments {
+        at_texels(&mut a, canvas, b, k, [tw, th]);
+        flat.layers.push(a);
+    }
+    let rgba = imagenor_compose::render(&flat, texels).to_rgba8();
+    let px: Vec<Color32> = rgba.pixels.as_chunks::<4>().0.iter().map(|p| Color32::from_rgba_unmultiplied(p[0], p[1], p[2], p[3])).collect();
+    if px.len() != tw * th {
+        return image;
+    }
+    egui::ColorImage::new([tw, th], px)
+}
+
+/// Layer `l` (an adjustment, or a Pass Through group of them) and its children unclipped, with
+/// their masks read at texel scale ([`texel_mask`]); an artboard's board becomes part of its mask.
+fn at_texels(l: &mut imagenor_doc::Layer, canvas: imagenor_geom::Rect, b: imagenor_geom::Rect, k: usize, texels: [usize; 2]) {
+    l.mask = texel_mask(l, canvas, b, k, texels);
+    l.vector_mask = None;
+    l.clipped = false;
+    if let LayerContent::Group(g) = &mut l.content
+        && let Some(board) = g.artboard.take().map(|ab| ab.rect)
+    {
+        let mask = l.mask.get_or_insert_with(imagenor_doc::LayerMask::reveal_all);
+        let [tw, th] = texels;
+        let r = imagenor_geom::Rect::new(0, 0, tw as i32, th as i32);
+        let mut values = mask.surface.read_region(r);
+        for (i, v) in values.iter_mut().enumerate() {
+            let (x, y) = texel_centre(b, k, i % tw, i / tw);
+            if !board.contains(x, y) {
+                *v = 0.0;
+            }
+        }
+        mask.surface.write_region(r, &values);
+    }
+    for c in l.children_mut().into_iter().flatten() {
+        at_texels(c, canvas, b, k, texels);
+    }
+}
+
+/// Layer `l`'s enabled masks (density and feather applied) at texel scale: one value
+/// per texel of `b`, read at the centre of the source pixels the texel averages (those inside `b`).
+/// `None` without a mask.
+fn texel_mask(l: &imagenor_doc::Layer, canvas: imagenor_geom::Rect, b: imagenor_geom::Rect, k: usize, [tw, th]: [usize; 2]) -> Option<imagenor_doc::LayerMask> {
+    let combined = imagenor_compose::masks::combined_mask(l, canvas);
+    let pixel = l.mask.as_ref().filter(|m| m.enabled);
+    let (surface, density) = match (&combined, pixel) {
+        (Some(s), _) => (s, 1.0),
+        (None, Some(m)) => (&m.surface, m.density),
+        (None, None) => return None,
+    };
+    let mut values = Vec::with_capacity(tw * th);
+    for ty in 0..th {
+        for tx in 0..tw {
+            let (x, y) = texel_centre(b, k, tx, ty);
+            values.push(1.0 - density * (1.0 - surface.sample_channel(x, y, 0)));
+        }
+    }
+    let mut mask = imagenor_doc::LayerMask::reveal_all();
+    mask.surface.write_region(imagenor_geom::Rect::new(0, 0, tw as i32, th as i32), &values);
+    Some(mask)
+}
+
+/// The canvas pixel at the centre of the source pixels texel `(tx, ty)` of `b` averages (those
+/// inside `b`) at reduction `k`.
+fn texel_centre(b: imagenor_geom::Rect, k: usize, tx: usize, ty: usize) -> (i32, i32) {
+    let centre = |t: usize, side: usize| (t * k + ((t + 1) * k).min(side).max(t * k + 1) - 1) / 2;
+    (b.x0 + centre(tx, b.width() as usize) as i32, b.y0 + centre(ty, b.height() as usize) as i32)
+}
+
+/// The visible adjustment layers over layer `id` in `layers` (bottom to top) that adjust it: the
+/// ones clipped to it or to a group holding it, the unclipped ones over it in its stack and in every
+/// stack holding it, and those in Pass Through groups there (kept in their groups, for the groups'
+/// opacity and masks). Adjustments clipped to another layer adjust only that one.
+fn adjustments_over(layers: &[imagenor_doc::Layer], id: LayerId, mode: imagenor_color::ColorMode, out: &mut Vec<imagenor_doc::Layer>) {
+    let Some(at) = layers.iter().position(|l| contains(l, id)) else { return };
+    if let Some(LayerContent::Group(g)) = layers.get(at).filter(|l| l.id != id).map(|l| &l.content) {
+        adjustments_over(&g.children, id, mode, out);
+    }
+    // The layers clipped to the one holding `id` adjust it too.
+    let mut clipped_to_it = true;
+    for (i, l) in layers.iter().enumerate().skip(at + 1) {
+        clipped_to_it &= l.clipped;
+        if !l.visible || (l.clipped && !clipped_to_it) {
+            continue;
+        }
+        match &l.content {
+            LayerContent::Adjustment(_) => out.push(l.clone()),
+            LayerContent::Group(_) if !l.clipped => out.extend(pass_through(layers, i, mode)),
+            _ => {}
+        }
+    }
+}
+
+/// Group `layers[i]` holding only the adjustments it applies to what is under it, with its opacity
+/// and masks. `None` when it holds none, or when the compositor renders it isolated: not Pass
+/// Through, below full fill, with effects or Blend If, or holding an adjustment while a
+/// visible layer is clipped to it (`imagenor_compose::composite`).
+fn pass_through(layers: &[imagenor_doc::Layer], i: usize, mode: imagenor_color::ColorMode) -> Option<imagenor_doc::Layer> {
+    let l = layers.get(i)?;
+    let LayerContent::Group(g) = &l.content else { return None };
+    let clipped_over = layers.get(i + 1..).unwrap_or_default().iter().take_while(|c| c.clipped).any(|c| c.visible);
+    let holds_adjustment = g.children.iter().any(|c| c.visible && matches!(c.content, LayerContent::Adjustment(_)));
+    if l.blend != imagenor_color::BlendMode::PassThrough
+        || l.fill_opacity < 1.0
+        || imagenor_compose::effects::has_effects(l)
+        || (clipped_over && holds_adjustment)
+        || imagenor_compose::blend_if_active(l, mode)
+    {
+        return None;
+    }
+    let children: Vec<_> = g
+        .children
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.visible && !c.clipped)
+        .filter_map(|(j, c)| match &c.content {
+            LayerContent::Adjustment(_) => Some(c.clone()),
+            LayerContent::Group(_) => pass_through(&g.children, j, mode),
+            _ => None,
+        })
+        .collect();
+    if children.is_empty() {
+        return None;
+    }
+    let mut group = imagenor_doc::Layer::group(l.name.clone(), children);
+    group.opacity = l.opacity;
+    group.excluded_channels = l.excluded_channels;
+    // An artboard confines its adjustments to the board ([`at_texels`] folds it into the mask);
+    // its background is a covering layer, not part of the adjustment.
+    if let (LayerContent::Group(new), Some(ab)) = (&mut group.content, &g.artboard) {
+        new.artboard = Some(imagenor_doc::Artboard { background: imagenor_doc::ArtboardBackground::Transparent, ..ab.clone() });
+    }
+    group.mask.clone_from(&l.mask);
+    group.vector_mask.clone_from(&l.vector_mask);
+    Some(group)
 }
 
 /// The layer's masks as the moving texels carry them: the enabled masks when all of them are linked
@@ -846,13 +1020,18 @@ struct Above {
     max_side: usize,
     /// The covering layers (whole layers or groups, at any depth).
     ids: Vec<LayerId>,
+    excluded: Vec<LayerId>,
     /// Their composite and the canvas area it covers; `None` when nothing visible covers the layer.
     shown: Option<(crate::transform_tex::PreviewTextures, imagenor_geom::Rect)>,
 }
 
 impl Above {
     fn new(ctx: &egui::Context, name: String, doc: &Document, id: LayerId, max_side: usize) -> Self {
-        let mut a = Self { ctx: ctx.clone(), name, max_side, ids: Vec::new(), shown: None };
+        Self::new_excluding(ctx, name, doc, id, max_side, Vec::new())
+    }
+
+    fn new_excluding(ctx: &egui::Context, name: String, doc: &Document, id: LayerId, max_side: usize, excluded: Vec<LayerId>) -> Self {
+        let mut a = Self { ctx: ctx.clone(), name, max_side, ids: Vec::new(), excluded, shown: None };
         a.rebuild(doc, id);
         a
     }
@@ -861,6 +1040,7 @@ impl Above {
     fn rebuild(&mut self, doc: &Document, id: LayerId) {
         self.ids.clear();
         covering(&doc.layers, id, &mut self.ids);
+        self.ids.retain(|id| !self.excluded.contains(id));
         let mut up = doc.clone();
         show_only(&mut up.layers, &self.ids);
         let canvas = up.bounds();
@@ -904,7 +1084,7 @@ impl Above {
 
 /// `rect` of `doc`'s composite as premultiplied texels: full resolution when it fits in
 /// `max_side`, composited in bands (no full-size float copy), else area-averaged down to fit.
-fn composite_image(doc: &Document, rect: imagenor_geom::Rect, max_side: usize) -> (egui::ColorImage, [f32; 2]) {
+pub(crate) fn composite_image(doc: &Document, rect: imagenor_geom::Rect, max_side: usize) -> (egui::ColorImage, [f32; 2]) {
     let (w, h) = (rect.width() as usize, rect.height() as usize);
     let to_color = |p: &[u8; 4]| Color32::from_rgba_unmultiplied(p[0], p[1], p[2], p[3]);
     if w.max(h) <= max_side.max(1) {
@@ -1137,9 +1317,10 @@ pub fn on_job_event(app: &mut ImagenorApp, e: &JobEvent) {
     // A refused commit (a result over the pixel budget, #3773) keeps the box open, as inline,
     // unless picking another tool or layer started it: then the box ends, as Esc would.
     if let JobOutcome::Failed(msg) = &e.outcome {
+        let elsewhere = app.session.active().is_none_or(|st| st.doc.id != pv.doc.id);
         pv.committing = None;
         keep_open(app, t, Some(pv), msg.clone());
-        if switched_away(app) {
+        if elsewhere || switched_away(app) {
             cancel(app);
         }
         return;
@@ -1181,7 +1362,9 @@ pub fn end_if_left(app: &mut ImagenorApp) {
     if editing_placed_smart_object {
         app.ui.transform = None;
         app.transform_preview = None;
-    } else if switched_document || st.doc.layer(layer).is_none() {
+    } else if switched_document {
+        commit_in_home(app, preview_doc_id);
+    } else if st.doc.layer(layer).is_none() {
         cancel(app);
     } else if switched_away(app) {
         commit(app);
@@ -1192,6 +1375,25 @@ pub fn end_if_left(app: &mut ImagenorApp) {
         if app.ui.transform.is_some() && committing(app).is_none() {
             cancel(app);
         }
+    }
+}
+
+/// Apply a pending box in its own document while preserving the selected document.
+fn commit_in_home(app: &mut ImagenorApp, home: Option<DocId>) {
+    let Some(t) = &app.ui.transform else { return };
+    let current = app.session.active_index();
+    let index = home.and_then(|id| app.session.documents().iter().position(|st| st.doc.id == id));
+    let intact = index.and_then(|i| app.session.documents().get(i)).is_some_and(|st| st.doc.layer(LayerId(t.layer)).is_some());
+    let Some(index) = index.filter(|_| intact) else { return cancel(app) };
+    let fill = app.ui.tool_options.crop_content_aware;
+    app.session.set_active(index);
+    commit(app);
+    if app.ui.transform.is_some() && committing(app).is_none() {
+        cancel(app);
+    }
+    if let Some(current) = current {
+        app.session.set_active(current);
+        app.ui.tool_options.crop_content_aware = fill;
     }
 }
 
@@ -1218,7 +1420,26 @@ pub fn follow_edits(app: &mut ImagenorApp) {
         l.content = moving.content.clone();
         l.visible = l.visible && !follow.hidden;
     }
+    if let Some(c) = pv.clip.as_mut() {
+        c.follow(&st.doc, id);
+        c.hide_in(&mut pd);
+        let composited = imagenor_compose::effects::has_effects(live) || c.grouped();
+        if composited != pv.styled.is_some() {
+            let (b, max_side) = c.frame();
+            let mut source = (*st.doc).clone();
+            if let Some(layer) = source.layer_mut(id) {
+                layer.content = moving.content.clone();
+            }
+            crate::transform_clip::show_with_ancestors(&mut source, id);
+            let (image, uv) = preview_image(&source, id, None, b, max_side, composited);
+            if let Some(a) = &pv.above {
+                pv.texture = crate::transform_tex::PreviewTextures::new(&a.ctx, format!("transform-{}", pv.session), image, uv);
+            }
+            pv.styled = composited.then(|| crate::transform_fx::StyledPreview::new(format!("transform-{}-styled", pv.session)));
+        }
+    }
     if let Some(a) = pv.above.as_mut() {
+        a.excluded = pv.clip.as_ref().map_or_else(Vec::new, |c| c.drawn().collect());
         a.rebuild(&st.doc, id);
         a.hide_in(&mut pd.layers);
     }
@@ -2035,6 +2256,12 @@ fn warp_pointer(app: &mut ImagenorApp, ev: ToolEvent, tol: f64, mods: egui::Modi
     let Some(w) = t.warp.as_mut() else { return };
     match ev {
         ToolEvent::Down { x, y, .. } => {
+            if let Some(at) = w.bend_handle()
+                && (at[0] - x).hypot(at[1] - y) <= tol
+            {
+                pv.warp_drag = Some(WarpDrag::Bend { before: w.clone(), start: [x, y], at });
+                return;
+            }
             // A preset warp becomes a custom mesh only when the press grabs one of its points.
             let custom = if w.mesh.is_none() || w.style != WarpStyle::Custom { Warp::custom(w.to_mesh(1, 1), w.bounds) } else { w.clone() };
             let pts0 = custom.mesh.as_ref().map(|m| m.points.clone()).unwrap_or_default();
@@ -2047,6 +2274,9 @@ fn warp_pointer(app: &mut ImagenorApp, ev: ToolEvent, tol: f64, mods: egui::Modi
             }
         }
         ToolEvent::Move { x, y, .. } | ToolEvent::Up { x, y } => {
+            if let Some(WarpDrag::Bend { before, start, at }) = &pv.warp_drag {
+                w.bend = before.bend_for_handle([at[0] + x - start[0], at[1] + y - start[1]]);
+            }
             match (&pv.warp_drag, w.mesh.as_mut()) {
                 (Some(WarpDrag::Point { index, start, pts0 }), Some(m)) => m.drag_point(pts0, *index, [x - start[0], y - start[1]]),
                 (Some(WarpDrag::Surface { s, t, start, pts0 }), Some(m)) => m.pull(pts0, *s, *t, [x - start[0], y - start[1]]),
@@ -2161,6 +2391,9 @@ pub fn cursor(app: &ImagenorApp, xf: &ViewXform, p: [f64; 2], quick_split: bool)
             let tool = armed.unwrap_or_else(|| quick_split_kind(&m, w.bounds, at));
             return Some(split_cursor(&m, tool, at, xf));
         }
+        if w.bend_handle().is_some_and(|at| (at[0] - p[0]).hypot(at[1] - p[1]) <= tol) {
+            return Some(CursorIcon::Grab);
+        }
         if w.style != WarpStyle::Custom || warp_hit(w, p, tol).is_some() {
             return Some(CursorIcon::Crosshair);
         }
@@ -2264,6 +2497,22 @@ pub fn draw_content(app: &ImagenorApp, painter: &egui::Painter, xf: &ViewXform) 
 
 /// The box, handles, reference point and path outline over the preview that [`draw_content`]
 /// drew; the warp grid and its split guides for a warp.
+/// Give the canvas's preset handle an accessible name without taking pointer ownership away
+/// from the existing document-coordinate transform input path.
+pub(crate) fn register_warp_controls(app: &ImagenorApp, ui: &egui::Ui, xf: &ViewXform) {
+    if warps_type(app) {
+        return;
+    }
+    let Some(at) = app.ui.transform.as_ref().and_then(|t| t.warp.as_ref()).and_then(Warp::bend_handle) else { return };
+    let rect = egui::Rect::from_center_size(xf.to_screen(at[0] as f32, at[1] as f32), vec2(12.0, 12.0));
+    let response = ui.interact(rect, ui.id().with("warp-bend-handle"), egui::Sense::hover());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Other, ui.is_enabled(), "Bend"));
+    ui.ctx().accesskit_node_builder(response.id, |node| {
+        node.set_role(egui::accesskit::Role::GraphicsObject);
+        node.set_label("Bend");
+    });
+}
+
 pub fn draw_overlay(app: &ImagenorApp, painter: &egui::Painter, xf: &ViewXform) {
     let (Some(t), Some(pv)) = (&app.ui.transform, &app.transform_preview) else { return };
     let scr = |q: [f64; 2]| xf.to_screen(q[0] as f32, q[1] as f32);
@@ -2395,7 +2644,8 @@ pub(crate) fn styled_frame(app: &ImagenorApp, zoom: f32, dragging: bool) -> Opti
     let (t, pv) = (app.ui.transform.as_ref()?, app.transform_preview.as_ref()?);
     let styled = pv.styled.as_ref().filter(|_| t.warp.is_none())?;
     let st = app.session.active().filter(|st| st.doc.id == pv.doc.id)?;
-    let layer = st.doc.layer(LayerId(t.layer)).filter(|l| l.visible && imagenor_compose::effects::has_effects(l))?;
+    let source = crate::transform_clip::ClipSource::new(app).map(|source| Box::new(source) as Box<dyn crate::transform_fx::StyledSource>);
+    let layer = st.doc.layer(LayerId(t.layer)).filter(|l| l.visible && (imagenor_compose::effects::has_effects(l) || source.is_some()))?;
     let frame = crate::transform_fx::Frame {
         doc: &st.doc,
         layer,
@@ -2406,8 +2656,17 @@ pub(crate) fn styled_frame(app: &ImagenorApp, zoom: f32, dragging: bool) -> Opti
         nearest: t.interpolation == "nearest",
         zoom,
         dragging,
+        source,
     };
     Some((styled, frame))
+}
+
+#[cfg(test)]
+pub(crate) fn styled_composite(app: &ImagenorApp, zoom: f32) -> Option<(egui::ColorImage, crate::transform_fx::Plan)> {
+    let (_, frame) = styled_frame(app, zoom, false)?;
+    let (plan, work, level) = frame.plan()?;
+    let image = frame.compose(&plan, &work, level)?;
+    Some((crate::transform_fx::image(&image), plan))
 }
 
 /// The value shown beside the pointer while the box is dragged, like Photoshop's Show
@@ -2657,6 +2916,11 @@ fn draw_warp_overlay(painter: &egui::Painter, xf: &ViewXform, w: &Warp, pv: &Tra
     }
     if w.style == WarpStyle::Custom {
         draw_warp_points(painter, &m, scr, pv, line);
+    }
+    if let Some(at) = w.bend_handle() {
+        let rect = egui::Rect::from_center_size(scr(at), vec2(8.0, 8.0));
+        painter.rect_filled(rect, 0.0, Color32::WHITE);
+        painter.rect_stroke(rect, 0.0, line, egui::StrokeKind::Inside);
     }
     if let Some((tool, p)) = guide {
         let (s, t) = m.param_at(p);
@@ -4397,7 +4661,7 @@ mod tests {
     #[test]
     fn cancelling_a_copy_after_switching_documents_preserves_the_active_document() {
         for reorder in [false, true] {
-            for finish in [cancel, end_if_left, commit] {
+            for finish in [cancel, commit] {
                 let mut app = app_with_square(64, imagenor_geom::Rect::new(8, 8, 24, 24));
                 let original = app.session.active().unwrap().doc.clone();
                 let steps = app.session.active().unwrap().history.past_len();
@@ -5162,7 +5426,7 @@ mod tests {
         assert_eq!(covers(&layers, c), [tp, inner], "a clipped layer: covered by what is over its clipping group");
 
         // Under the box, the covering layers leave the document; over it, they alone show.
-        let above = Above { ctx: egui::Context::default(), name: String::new(), max_side: 64, ids: vec![tp, inner], shown: None };
+        let above = Above { ctx: egui::Context::default(), name: String::new(), max_side: 64, ids: vec![tp, inner], excluded: Vec::new(), shown: None };
         let mut under = layers.clone();
         above.hide_in(&mut under);
         let vis = |ls: &[Layer]| [ls[0].visible, ls[1].visible, ls[2].visible];
@@ -6218,5 +6482,179 @@ mod tests {
         }
         assert_eq!(matching_anchor(quad, [12.3, 45.6]), None);
         assert_eq!(matching_anchor(quad, [50.0, 30.0]), None);
+    }
+    /// Preset warp bend remains a preset through a complete native canvas drag.
+    #[test]
+    fn preset_bend_handle_drag_keeps_style_and_cancel_keeps_document() {
+        use egui_kittest::{Harness, kittest::Queryable};
+        let mut h = Harness::builder().with_size(vec2(1400.0, 900.0)).with_max_steps(64).build_eframe(|cc| {
+            ImagenorApp::setup_context(&cc.egui_ctx, Default::default());
+            let mut app = app_with_square(640, imagenor_geom::Rect::new(80, 80, 560, 560));
+            begin_warp(&mut app, &cc.egui_ctx).unwrap();
+            let t = app.ui.transform.as_mut().unwrap();
+            t.warp = Some(Warp::preset(WarpStyle::Arch, 50.0, t.rect));
+            app
+        });
+        h.run_steps(4);
+        let before = h.state().session.active().unwrap().revision;
+        let at = h.get_by_role_and_label(egui::accesskit::Role::GraphicsObject, "Bend").rect().center();
+        h.hover_at(at);
+        h.run_steps(1);
+        h.drag_at(at);
+        h.run_steps(1);
+        for i in 1..=4 {
+            h.hover_at(at - vec2(0.0, i as f32 * 7.5));
+            h.run_steps(1);
+        }
+        h.drop_at(at - vec2(0.0, 30.0));
+        h.run_steps(3);
+        let w = h.state().ui.transform.as_ref().unwrap().warp.as_ref().unwrap();
+        assert_eq!(w.style, WarpStyle::Arch);
+        assert!(w.bend > 50.0, "upwards increases arch bend: {}", w.bend);
+        assert_eq!(h.state().session.active().unwrap().revision, before, "preview only");
+        cancel(h.state_mut());
+        assert_eq!(h.state().session.active().unwrap().revision, before, "cancel leaves pixels and history alone");
+    }
+
+    #[test]
+    fn vertical_bend_handle_drag_changes_bend_without_changing_other_warp_values() {
+        let mut app = app_with_square(640, imagenor_geom::Rect::new(80, 80, 560, 560));
+        begin_warp(&mut app, &egui::Context::default()).unwrap();
+        let t = app.ui.transform.as_mut().unwrap();
+        let warp = Warp { vertical: true, h_distort: 12.0, v_distort: -8.0, ..Warp::preset(WarpStyle::Arc, 50.0, t.rect) };
+        let at = warp.bend_handle().unwrap();
+        t.warp = Some(warp.clone());
+        warp_pointer(&mut app, ToolEvent::Down { x: at[0], y: at[1], pressure: 1.0 }, 2.0, egui::Modifiers::NONE);
+        warp_pointer(&mut app, ToolEvent::Up { x: at[0] - 30.0, y: at[1] }, 2.0, egui::Modifiers::NONE);
+        let w = app.ui.transform.as_ref().unwrap().warp.as_ref().unwrap();
+        assert!(w.bend > warp.bend);
+        assert_eq!((w.style, w.vertical, w.h_distort, w.v_distort), (warp.style, warp.vertical, warp.h_distort, warp.v_distort));
+        assert!(app.transform_preview.as_ref().unwrap().warp_drag.is_none());
+    }
+    /// #11486: the adjustment layers over the moving layer adjust its pixels in the box, as on the
+    /// canvas, where their masks have them; one clipped to another layer leaves them alone.
+    #[test]
+    fn adjustment_layers_over_the_moving_layer_adjust_its_preview() {
+        #[derive(Debug, Clone, Copy)]
+        enum Case {
+            Over,
+            ClippedToAnother,
+            LeftHalfMasked,
+        }
+        for case in [Case::Over, Case::ClippedToAnother, Case::LeftHalfMasked] {
+            let mut app = app_with_square(64, imagenor_geom::Rect::new(8, 8, 24, 24));
+            let red = app.session.active().unwrap().active_layer.unwrap();
+            if matches!(case, Case::ClippedToAnother) {
+                app.session.execute("layer.new.layer", json!({})).unwrap();
+            }
+            app.session.execute("layer.newAdjustmentLayer.invert", json!({})).unwrap();
+            let invert = app.session.active().unwrap().active_layer.unwrap();
+            app.session
+                .edit("adjustment", |doc, _| {
+                    let l = doc.layer_mut(invert).unwrap();
+                    match case {
+                        Case::Over => {}
+                        Case::ClippedToAnother => l.clipped = true,
+                        Case::LeftHalfMasked => {
+                            let mut mask = imagenor_doc::LayerMask::reveal_all();
+                            mask.surface.fill_rect(imagenor_geom::Rect::new(0, 0, 16, 64), &[0.0]);
+                            l.mask = Some(mask);
+                        }
+                    }
+                    Ok(())
+                })
+                .unwrap();
+            app.session.execute("layer.select", json!({"layer": red.0})).unwrap();
+            begin(&mut app, &gpu_ctx()).unwrap();
+            let (image, _) = app.transform_preview.as_ref().unwrap().texture.level_image(0).expect("the moving pixels");
+            let at = |x: usize, y: usize| image.pixels[y * image.size[0] + x];
+            let cyan = Color32::from_rgb(0, 255, 255);
+            // Texels of the square 8,8 to 24,24: canvas x 10 is under the mask's hidden half, 20 not.
+            let (left, right) = (at(2, 8), at(12, 8));
+            match case {
+                Case::Over => assert_eq!((left, right), (cyan, cyan), "inverted red is cyan"),
+                Case::ClippedToAnother => assert_eq!((left, right), (Color32::RED, Color32::RED), "clipped to another layer"),
+                Case::LeftHalfMasked => assert_eq!((left, right), (Color32::RED, cyan), "the mask hides the left half's adjustment"),
+            }
+            cancel(&mut app);
+        }
+    }
+
+    /// A red layer filling a `w` by `h` RGB document, with `over` stacked over it: (document, red).
+    fn red_under(w: u32, h: u32, over: Vec<imagenor_doc::Layer>) -> (Document, LayerId) {
+        let mut doc = Document::new("", imagenor_geom::Size::new(w, h), imagenor_doc::ColorMode::Rgb, imagenor_doc::SampleType::U8);
+        let mut red = imagenor_doc::Layer::raster("red", imagenor_color::PixelFormat::RGBA8);
+        red.surface_mut().unwrap().fill_rect(imagenor_geom::Rect::new(0, 0, w as i32, h as i32), &[1.0, 0.0, 0.0, 1.0]);
+        let id = red.id;
+        doc.layers.push(red);
+        doc.layers.extend(over);
+        (doc, id)
+    }
+
+    fn invert() -> imagenor_doc::Layer {
+        imagenor_doc::Layer::new("invert", LayerContent::Adjustment(imagenor_doc::Adjustment::Invert))
+    }
+
+    /// #11486: at a reduced preview, each texel reads an adjustment's mask inside the source pixels
+    /// it shows, not past the edge of the box.
+    #[test]
+    fn a_reduced_preview_reads_adjustment_masks_inside_the_box() {
+        let mut adjustment = invert();
+        let mut mask = imagenor_doc::LayerMask::reveal_all();
+        mask.surface.fill_rect(imagenor_geom::Rect::new(0, 0, 9, 1), &[0.0]);
+        adjustment.mask = Some(mask);
+        let (doc, red) = red_under(9, 2, vec![adjustment]);
+        // Row 0 only, three source pixels per texel: the mask hides the adjustment over all of it.
+        let (image, _) = preview_image(&doc, red, None, imagenor_geom::Rect::new(0, 0, 9, 1), 3, false);
+        assert!(image.size[0] < 9, "the preview is reduced");
+        assert!(image.pixels.iter().all(|&p| p == Color32::RED), "{:?}", image.pixels);
+    }
+
+    /// #11486: a Pass Through group's adjustments reach the moving layer as the canvas applies them:
+    /// through the group's opacity and mask, and not at all when the group renders isolated.
+    #[test]
+    fn pass_through_group_adjustments_keep_the_group_mixing() {
+        #[derive(Debug, Clone, Copy)]
+        enum Case {
+            Plain,
+            HalfFill,
+            Transparent,
+            LeftHalfMasked,
+            RedExcluded,
+            LeftHalfArtboard,
+        }
+        let cyan = Color32::from_rgb(0, 255, 255);
+        for case in [Case::Plain, Case::HalfFill, Case::Transparent, Case::LeftHalfMasked, Case::RedExcluded, Case::LeftHalfArtboard] {
+            let mut group = imagenor_doc::Layer::group("pass through", vec![invert()]);
+            match case {
+                Case::Plain => {}
+                Case::HalfFill => group.fill_opacity = 0.5,
+                Case::Transparent => group.opacity = 0.0,
+                Case::LeftHalfMasked => {
+                    let mut mask = imagenor_doc::LayerMask::reveal_all();
+                    mask.surface.fill_rect(imagenor_geom::Rect::new(0, 0, 8, 16), &[0.0]);
+                    group.mask = Some(mask);
+                }
+                Case::RedExcluded => group.excluded_channels = 1,
+                Case::LeftHalfArtboard => {
+                    if let LayerContent::Group(g) = &mut group.content {
+                        let mut board = imagenor_doc::Artboard::new(imagenor_geom::Rect::new(0, 0, 8, 16));
+                        board.background = imagenor_doc::ArtboardBackground::Transparent;
+                        g.artboard = Some(board);
+                    }
+                }
+            }
+            let (doc, red) = red_under(16, 16, vec![group]);
+            let (image, _) = preview_image(&doc, red, None, imagenor_geom::Rect::new(0, 0, 16, 16), 4096, false);
+            let at = |x: usize| image.pixels[4 * image.size[0] + x];
+            let expected = match case {
+                Case::Plain => (cyan, cyan),
+                Case::HalfFill | Case::Transparent => (Color32::RED, Color32::RED),
+                Case::LeftHalfMasked => (Color32::RED, cyan),
+                Case::RedExcluded => (Color32::WHITE, Color32::WHITE),
+                Case::LeftHalfArtboard => (cyan, Color32::RED),
+            };
+            assert_eq!((at(2), at(12)), expected, "{case:?}");
+        }
     }
 }

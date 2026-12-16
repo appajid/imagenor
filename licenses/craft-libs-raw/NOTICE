@@ -1,0 +1,14 @@
+Native RAW workflow source adaptations
+
+Save Images options and naming modules in crates/engine/src/raw_save_options/ and
+raw_save_options.rs were adapted from storytold/craft-libs at immutable revision
+16bddc30a99520a1cd356cd0ffc61d7a0ecc1a7d (craft-raw Save Images and craft-naming).
+Copyright 2026 ArtCraft Team and contributors. Licensed MIT OR Apache-2.0;
+complete upstream licence texts are retained in this directory.
+Source: https://github.com/storytold/craft-libs/tree/16bddc30a99520a1cd356cd0ffc61d7a0ecc1a7d
+
+Native RAW filmstrip, shared settings, history and save-job integrations adapt
+PhotoCraft #22207, #22238 and #22287, with shared settings behaviour reviewed in
+craft-libs #7085 and #7099. The native engine, decoder, compositor, CMS and egui
+architecture are retained; no wholesale SDK migration or dependency revision
+change was made. Existing PhotoCraft project copyright/licences remain.

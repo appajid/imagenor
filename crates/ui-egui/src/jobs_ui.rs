@@ -475,7 +475,7 @@ fn on_event(app: &mut ImagenorApp, ctx: &egui::Context, e: JobEvent) {
         return;
     }
     // Camera Raw's open-time re-develop and its final step.
-    if crate::camera_raw_ui::on_redevelop_event(app, &e) {
+    if crate::camera_raw_ui::on_job_event(app, &e) {
         return;
     }
     if e.command == SAVE_JOB
@@ -525,7 +525,11 @@ fn on_event(app: &mut ImagenorApp, ctx: &egui::Context, e: JobEvent) {
             app.sync_views();
             crate::file_ui::print_status(app, result);
         }
-        JobOutcome::Done(_) => {
+        JobOutcome::Done(ref result) => {
+            crate::shortcut_dispatch::warn_weak_channel_load(app, &e.command, result);
+            if e.command.starts_with("channel.load.slot") || e.command == "select.loadLuminosity" {
+                app.ui.view.extras = true;
+            }
             app.sync_views();
             app.ui.status = e.label;
             app.ui.status_error = false;

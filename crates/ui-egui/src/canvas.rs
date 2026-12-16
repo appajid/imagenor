@@ -256,6 +256,8 @@ pub struct Drag {
     /// A Brush or Pencil stroke in Photoshop's Clear mode (`paint_mouse::clears`, #3439): it
     /// erases, sent as `"mode": "clear"` so History names the tool rather than the Eraser.
     pub clear: bool,
+    /// A shift-click segment connected to the preceding stroke.
+    pub line: bool,
     /// ⇧ constraint of a painting stroke (stroke_constraint.rs).
     pub constrain: Option<crate::stroke_constraint::Axis>,
     /// Modifiers held now (updated on every pointer event of the gesture).
@@ -284,6 +286,7 @@ impl Drag {
             modifiers,
             erase,
             clear: false,
+            line: false,
             constrain: None,
             live: modifiers,
             released: egui::Modifiers::NONE,
@@ -683,6 +686,9 @@ fn live_stroke(app: &ImagenorApp, idx: usize) -> Option<&LiveStroke> {
 fn stroke_params(app: &ImagenorApp, d: &Drag, points: &[Vec<f64>]) -> serde_json::Value {
     let tool = d.tool;
     let mut p = json!({ "points": points, "erase": d.erase, "zoom": app.point_zoom(), "target": paint_target(app) });
+    if d.line {
+        p["smoothing"] = json!(false);
+    }
     if d.clear {
         p["mode"] = json!("clear");
     }
@@ -853,17 +859,26 @@ fn begin_live_stroke(app: &ImagenorApp) -> Option<LiveStroke> {
     let stroke = if d.tool == Tool::ColorReplacement {
         // The params `retouch_ui::finish_stroke` commits.
         let mut p = crate::retouch_ui::color_replacement_params(app);
-        p["points"] = json!(d.points);
+        p["points"] = json!(app.stylus.stroke_points_identified(&d.points));
+        if d.line {
+            p["smoothing"] = json!(false);
+        }
         EngineStroke::Dab(imagenor_engine::brush_cmds::live_color_replacement(&app.session, &p).ok()?)
     } else if let Some((cmd, mut p)) = crate::retouch_ui::dab_params(app, d.tool) {
         // The params `retouch_ui::finish_stroke` commits; Sample All Layers isn't previewed.
-        p["points"] = json!(d.points);
+        p["points"] = json!(app.stylus.stroke_points_identified(&d.points));
+        if d.line {
+            p["smoothing"] = json!(false);
+        }
         p["target"] = paint_target(app);
         EngineStroke::Dab(imagenor_engine::retouch_cmds::LiveDab::begin(&app.session, cmd, &p).ok()?)
     } else if d.tool == Tool::PatternStamp {
         // The params `retouch_ui::finish_stroke` commits.
         let mut p = crate::retouch_ui::pattern_stamp_params(app, &d.points);
-        p["points"] = json!(d.points);
+        p["points"] = json!(app.stylus.stroke_points_identified(&d.points));
+        if d.line {
+            p["smoothing"] = json!(false);
+        }
         p["target"] = paint_target(app);
         if app.ui.tool_options.pattern_stamp_impressionist {
             EngineStroke::Dab(imagenor_engine::retouch_cmds::live_pattern_impressionist(&app.session, &p).ok()?)
@@ -877,11 +892,14 @@ fn begin_live_stroke(app: &ImagenorApp) -> Option<LiveStroke> {
     } else if let Some(cmd) = live_retouch_command(d.tool) {
         // The params `retouch_ui::finish_stroke` commits.
         let mut p = if d.tool == Tool::HistoryBrush { json!({}) } else { crate::retouch_ui::clone_params(app)? };
-        p["points"] = json!(d.points);
+        p["points"] = json!(app.stylus.stroke_points_identified(&d.points));
+        if d.line {
+            p["smoothing"] = json!(false);
+        }
         p["target"] = paint_target(app);
         EngineStroke::Retouch(imagenor_engine::retouch_cmds::LiveRetouch::begin(&app.session, cmd, &p).ok()?)
     } else {
-        let p = stroke_params(app, d, &app.stylus.stroke_points(&d.points));
+        let p = stroke_params(app, d, &app.stylus.stroke_points_identified(&d.points));
         EngineStroke::Brush(Box::new(imagenor_engine::brush_cmds::LiveStroke::begin_with(&app.session, stroke_command(app, d.tool), &p).ok()?))
     };
     let n = STROKES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) & 0xff_ffff;
@@ -908,6 +926,7 @@ fn feed_live_stroke(app: &mut ImagenorApp) {
             let mut sp = imagenor_engine::paint::StrokePoint::new(p[0], p[1], p[2] as f32);
             (sp.tilt_x, sp.tilt_y, sp.rotation) = (t[0], t[1], t[2]);
             sp.time = app.stylus.point_ms(i) - t0;
+            sp.pressure_present = app.stylus.pen_at(i);
             Some(sp)
         })
         .collect();
@@ -942,16 +961,18 @@ fn offer_live_retouch(app: &mut ImagenorApp, d: &Drag) {
         return;
     }
     let Some(LiveStroke { stroke, fed, .. }) = app.live_stroke.take() else { return };
-    let rest: Vec<_> = d.points.get(fed..).unwrap_or_default().iter().map(|q| imagenor_engine::paint::StrokePoint::new(q[0], q[1], q[2] as f32)).collect();
+    let params = json!({"points": app.stylus.stroke_points_identified(&d.points)});
+    let Ok(points) = imagenor_engine::brush_cmds::parse_points(&params, "paint.stroke") else { return };
+    let rest = points.get(fed..).unwrap_or_default();
     // A refused offer (the brush changed mid-stroke, say) leaves the commit to render the stroke.
     match stroke {
         EngineStroke::Retouch(mut live) if !dab => {
-            if rest.is_empty() || live.push(&rest).is_ok() {
+            if rest.is_empty() || live.push(rest).is_ok() {
                 let _ = app.session.offer_live_retouch(live);
             }
         }
         EngineStroke::Dab(mut live) if dab => {
-            if rest.is_empty() || live.push(&rest).is_ok() {
+            if rest.is_empty() || live.push(rest).is_ok() {
                 let _ = app.session.offer_live_dab(live);
             }
         }
@@ -1377,17 +1398,26 @@ pub(crate) fn canvas_display(
 ) -> (Option<std::sync::Arc<imagenor_engine::display_color::CanvasDisplay>>, u64) {
     match app.session.color.canvas_display_for(doc, display.or(app.session.color.main_display)) {
         Ok(d) => {
-            let k = d.key;
+            let k = d.key ^ ink_preview_key(doc);
             (Some(d), k)
         }
-        Err(_) => (None, 0),
+        Err(_) => (None, ink_preview_key(doc)),
+    }
+}
+
+/// Inks change their preview when the workspace's dot gain changes, without a document edit.
+pub(crate) fn ink_preview_key(doc: &Document) -> u64 {
+    if doc.mode == imagenor_color::ColorMode::Multichannel {
+        u64::from(imagenor_compose::multichannel::spot_dot_gain().to_bits()).wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1 << 62
+    } else {
+        0
     }
 }
 
 /// [`canvas_display`]'s key for the GPU canvas texture: what the texture stores, the same on
 /// every display (the display LUT holds the monitor profile).
-fn texture_key(display: Option<&imagenor_engine::display_color::CanvasDisplay>) -> u64 {
-    display.map_or(0, |d| d.texture_key)
+fn texture_key(display: Option<&imagenor_engine::display_color::CanvasDisplay>, doc: &Document) -> u64 {
+    display.map_or(0, |d| d.texture_key) ^ ink_preview_key(doc)
 }
 
 /// `app.canvases` key: CPU canvas textures are per document and display (they hold monitor
@@ -1968,7 +1998,7 @@ pub(crate) fn shown_as_document(app: &mut ImagenorApp, doc: imagenor_doc::DocId,
     let outputs: Vec<u32> = app.canvases.keys().filter(|k| k.0 == doc).map(|k| k.1).collect();
     for out in outputs {
         let (display, key) = canvas_display(app, &d, (out != 0 && out != GPU_OUTPUT).then_some(out));
-        let gpu_key = texture_key(display.as_deref());
+        let gpu_key = texture_key(display.as_deref(), &d);
         let Some(c) = app.canvases.get_mut(&(doc, out)) else { continue };
         if was_preview(c.preview_key ^ gpu_key) {
             c.preview_key = gpu_key;
@@ -2016,7 +2046,7 @@ fn ensure_gpu(app: &mut ImagenorApp, ctx: &egui::Context, idx: usize, visible: D
     // viewport. Refresh the affected document region while Pattern Preview is enabled.
     let blend_visible = if app.ui.view.pattern_preview { doc.bounds() } else { visible };
     // The texture is shared by every display: only what it stores counts, not the monitor.
-    let display_key = texture_key(display.as_deref());
+    let display_key = texture_key(display.as_deref(), &doc);
     let seen = app.canvases.get(&(id, GPU_OUTPUT)).map(|c| (c.revision, c.preview_key));
     let mut damage = seen.and_then(|seen| damage_since(app, idx, seen, (revision, raw_key), display_key, last_damage));
     if let Some(region) = damage {
@@ -2987,7 +3017,7 @@ fn pro_tab_title(app: &ImagenorApp, i: usize) -> String {
     let layer = active_layer.map(|l| format!("{}, ", l.name)).unwrap_or_default();
     // A save in progress: "name @ 100% (Layer 1, RGB/16) - Saving 45%", as Photoshop does (#3389).
     let saving = crate::jobs_ui::save_progress(app, st.doc.id).map(|s| format!(" - {s}")).unwrap_or_default();
-    format!("{} @ {}% ({layer}{model}/{}){}{saving}", st.doc.name, fmt_zoom(zoom), st.doc.depth.bits(), if st.is_dirty() { "*" } else { "" })
+    format!("{} @ {}% ({layer}{model}/{}){}{saving}", st.doc.name, fmt_zoom(zoom), st.doc.depth.bits(), if st.is_dirty() { " *" } else { "" })
 }
 
 /// The Studio strip's tab name: "name *" when unsaved, "name * - Saving 45%" while it saves (#3389).
@@ -3667,7 +3697,7 @@ pub fn canvas_view(app: &mut ImagenorApp, ui: &mut egui::Ui, idx: usize, rect: R
             }
         }
         // Channels panel: alpha / Quick Mask overlays and single-channel views (channel_view.rs).
-        if let Some(tex) = crate::channel_view::ensure(app, &ctx, idx) {
+        if let Some(tex) = crate::channel_view::ensure(app, &ctx, idx, output) {
             if view.rotation.abs() > 0.05 {
                 paint_mapped_image(
                     &painter,
@@ -4540,6 +4570,7 @@ pub fn canvas_view(app: &mut ImagenorApp, ui: &mut egui::Ui, idx: usize, rect: R
             painter.rect_stroke(img_rect, 0.0, Stroke::new(1.0, Color32::from_gray(20)), egui::StrokeKind::Outside);
         }
         crate::type_tool::draw_overlay(app, &painter, &xf);
+        crate::transform_tool::register_warp_controls(app, ui, &xf);
         crate::transform_tool::draw_overlay(app, &painter, &xf);
         crate::cam_transform::draw(app, &painter, &xf);
         crate::cam_preview::wake(app, painter.ctx());
@@ -5551,6 +5582,16 @@ fn draw_smoothing_string(painter: &egui::Painter, xf: &ViewXform, (brush, pointe
     painter.circle_filled(a, 2.5, Color32::WHITE);
 }
 
+fn draw_smoothing_feedback(app: &ImagenorApp, painter: &egui::Painter, xf: &ViewXform) {
+    // The leash is a transient guide, so the existing Hide Extras command hides it too.
+    if app.ui.view.extras
+        && let Some(EngineStroke::Brush(l)) = app.live_stroke.as_ref().map(|l| &l.stroke)
+        && let Some(string) = l.smoothing_string()
+    {
+        draw_smoothing_string(painter, xf, string);
+    }
+}
+
 fn draw_drag_preview(app: &mut ImagenorApp, painter: &egui::Painter, xf: &ViewXform) {
     draw_tool_state(app, painter, xf, painter.ctx().input(|i| i.pointer.hover_pos()));
     // Remove strokes waiting for ↩ stay tinted between drags.
@@ -5577,12 +5618,7 @@ fn draw_drag_preview(app: &mut ImagenorApp, painter: &egui::Painter, xf: &ViewXf
         // The canvas shows the live stroke itself (`LiveStroke`); a stroke that couldn't start one
         // (Sample All Layers, say) keeps the trail.
         t if strokes_live(t) && app.live_stroke.is_some() => {
-            // Smoothing holds the brush back from the pointer: draw the string between them.
-            if let Some(EngineStroke::Brush(l)) = app.live_stroke.as_ref().map(|l| &l.stroke)
-                && let Some(s) = l.smoothing_string()
-            {
-                draw_smoothing_string(painter, xf, s);
-            }
+            draw_smoothing_feedback(app, painter, xf);
         }
         t if t.is_brushlike() || t == Tool::QuickSelection => {
             // Retouching strokes preview as a translucent trail of the brush footprint: a mask,
@@ -5603,7 +5639,11 @@ fn draw_drag_preview(app: &mut ImagenorApp, painter: &egui::Painter, xf: &ViewXf
             let trail = app.trail.get_or_insert_with(|| crate::stroke_trail::Trail::new(size));
             if t == Tool::SpotHealing {
                 // What the heal covers, dab by dab: soft edges, pressure and shape dynamics (#2364).
-                trail.feed_dabs(&d.points, || imagenor_engine::retouch_cmds::stroke_brush(&app.session.tools.brush, &json!({})));
+                trail.feed_dabs(&d.points, || {
+                    let mut b = imagenor_engine::retouch_cmds::stroke_brush(&app.session.tools.brush, &json!({}));
+                    b.smoothing.enabled = false;
+                    b
+                });
             } else {
                 trail.feed(&d.points, app.session.tools.brush.size);
             }
@@ -5744,10 +5784,32 @@ fn alt_eyedropper(app: &mut ImagenorApp, ev: ToolEvent, mods: egui::Modifiers) -
 }
 
 fn sample_eyedropper(app: &mut ImagenorApp, x: f64, y: f64, mods: egui::Modifiers) {
-    if let Some([r, g, b]) = eyedropper_color(app, x, y) {
-        let key = if mods.alt { "background" } else { "foreground" };
+    let key = if mods.alt { "background" } else { "foreground" };
+    let native = native_pick(app, x, y, app.ui.tool_options.eyedropper_size, &app.ui.tool_options.eyedropper_sample);
+    if let Some((rgb, inks)) = native {
+        let mut params = json!({ key: [rgb[0], rgb[1], rgb[2], 1.0] });
+        params[format!("{key}Cmyk")] = json!(inks);
+        let _ = app.run("tools.setColors", params);
+    } else if let Some([r, g, b]) = eyedropper_color(app, x, y) {
         let _ = app.run("tools.setColors", json!({ key: [r, g, b, 1.0] }));
     }
+}
+
+/// Native ink sample and the RGB stand-in through the document's own CMYK profile.
+pub(crate) fn native_color(app: &ImagenorApp, x: f64, y: f64, size: u32, source: &str) -> Option<([f32; 3], [f32; 4])> {
+    use imagenor_engine::sample_cmds::{SampleLayers, sample_cmyk_at};
+    let st = app.session.active()?;
+    let inks = sample_cmyk_at(&st.doc, st.active_layer, x, y, size, Some(f64::from(app.current_zoom())), SampleLayers::parse(source)?)?;
+    let space = imagenor_compose::cmyk_space(&st.doc);
+    let rgb = imagenor_color::convert::with_cmyk_space(space.as_ref(), || imagenor_color::convert::cmyk_to_rgb(inks));
+    Some((rgb.map(|value| value.clamp(0.0, 1.0)), inks))
+}
+
+fn native_pick(app: &ImagenorApp, x: f64, y: f64, size: u32, source: &str) -> Option<([f32; 3], [f32; 4])> {
+    if paint_target(app) != json!("pixels") {
+        return None;
+    }
+    native_color(app, x, y, size, source)
 }
 
 /// The colour at document point (x, y) with the Eyedropper's Sample Size (the composite pixel,
@@ -5758,7 +5820,7 @@ fn sample_color(app: &mut ImagenorApp, x: f64, y: f64, sample_layer: &str) -> Op
         return None;
     }
     let size = app.ui.tool_options.eyedropper_size;
-    let v = app.run("document.sampleColor", json!({"x": x, "y": y, "size": size, "sampleLayer": sample_layer})).ok()?;
+    let v = app.run("document.sampleColor", json!({"x": x, "y": y, "size": size, "zoom": app.current_zoom(), "sampleLayer": sample_layer})).ok()?;
     match serde_json::from_value::<Vec<f32>>(v).ok()?[..] {
         [r, g, b, a] if a > 0.0 => Some([r, g, b]),
         _ => None,
@@ -6111,10 +6173,8 @@ pub fn tool_event(app: &mut ImagenorApp, ev: ToolEvent, mods: egui::Modifiers) {
             match tool {
                 Tool::PathSelection => {
                     let tol = 6.0 / f64::from(app.point_zoom().max(0.01));
-                    if let Some(st) = app.session.active()
-                        && let Some(id) = crate::vector_ui::pick_shape_at(&st.doc, [x, y], tol)
-                    {
-                        let _ = app.run("layer.select", json!({"layer": id.0}));
+                    if let Some(id) = crate::vector_ui::path_selection_pick(app, [x, y], tol) {
+                        crate::vector_ui::select_picked_layer(app, id);
                     }
                 }
                 Tool::Pen => {
@@ -6197,7 +6257,7 @@ pub fn tool_event(app: &mut ImagenorApp, ev: ToolEvent, mods: egui::Modifiers) {
             }
             // ⌥ flips Dodge/Burn and Blur/Sharpen for this stroke.
             let tool = crate::retouch_ui::alt_flipped(tool, mods.alt);
-            app.drag = Some(Drag { clear, ..Drag::new(tool, from.map_or([x, y], |p| [p[0], p[1]]), points, mods, erase) });
+            app.drag = Some(Drag { clear, line: from.is_some(), ..Drag::new(tool, from.map_or([x, y], |p| [p[0], p[1]]), points, mods, erase) });
             app.trail = None;
             app.stylus.begin_stroke();
             if from.is_some() {
@@ -6457,7 +6517,7 @@ fn finish_selection_drag(app: &mut ImagenorApp, floating: bool, start: [f64; 2],
 /// the canvas then refreshes only what it hadn't shown yet (`CommittedStroke`).
 fn commit_brush_stroke(app: &mut ImagenorApp, d: &Drag) {
     let live = app.live_stroke.take();
-    let mut p = stroke_params(app, d, &app.stylus.stroke_points(&d.points));
+    let mut p = stroke_params(app, d, &app.stylus.stroke_points_identified(&d.points));
     if let Some(seed) = live.as_ref().and_then(|l| l.stroke.seed()) {
         p["seed"] = json!(seed);
     }
@@ -6474,6 +6534,7 @@ fn commit_brush_stroke(app: &mut ImagenorApp, d: &Drag) {
             let mut sp = imagenor_engine::paint::StrokePoint::new(q[0], q[1], q[2] as f32);
             (sp.tilt_x, sp.tilt_y, sp.rotation) = (t[0], t[1], t[2]);
             sp.time = app.stylus.point_ms(i) - t0;
+            sp.pressure_present = app.stylus.pen_at(i);
             Some(sp)
         })
         .collect();
@@ -6545,7 +6606,8 @@ pub(crate) fn finish_gesture(app: &mut ImagenorApp, d: Drag) {
     if live_retouch_command(d.tool).is_some() || crate::retouch_ui::dab_params(app, d.tool).is_some() || d.tool == Tool::ColorReplacement {
         app.live_stroke = None;
     }
-    let finished = crate::eraser_ui::finish_stroke(app, d.tool, &d.points) || crate::retouch_ui::finish_stroke(app, d.tool, &d.points, d.modifiers);
+    let finished =
+        crate::eraser_ui::finish_stroke(app, d.tool, &d.points) || crate::retouch_ui::finish_stroke_with_line(app, d.tool, &d.points, d.modifiers, d.line);
     app.session.clear_live_stroke();
     if finished {
         return;
@@ -6558,7 +6620,7 @@ pub(crate) fn finish_gesture(app: &mut ImagenorApp, d: Drag) {
             && crate::shape_dialog::is_click(d.start, &d.points, app.point_zoom())
             && crate::shape_dialog::open(app, t, d.start).is_some() => {}
         t if crate::vector_ui::is_shape_tool(t) => crate::vector_ui::finish_shape(app, t, d.start, [end[0], end[1]], d.live),
-        Tool::PathSelection => crate::vector_ui::path_selection_finish(app, d.start, [end[0], end[1]]),
+        Tool::PathSelection => crate::vector_ui::path_selection_finish_with_shift(app, d.start, [end[0], end[1]], d.modifiers.shift),
         Tool::Type | Tool::VerticalType | Tool::HorizontalTypeMask | Tool::VerticalTypeMask => crate::type_tool::pointer_up(app, d.start, [end[0], end[1]]),
         Tool::Brush | Tool::Pencil | Tool::Eraser => commit_brush_stroke(app, &d),
         Tool::RectMarquee | Tool::EllipseMarquee => {
@@ -7585,7 +7647,7 @@ mod tests {
         assert_eq!((gpu.display_lut_signature(key, 1), gpu.display_lut_signature(key, 4)), (Some(s1), Some(s4)));
         assert!(gpu.has_display_lut(key, 4));
         // The shared texture's key is the same for both displays.
-        assert_eq!(texture_key(canvas_display(&app, &doc, Some(1)).0.as_deref()), texture_key(canvas_display(&app, &doc, Some(4)).0.as_deref()));
+        assert_eq!(texture_key(canvas_display(&app, &doc, Some(1)).0.as_deref(), &doc), texture_key(canvas_display(&app, &doc, Some(4)).0.as_deref(), &doc));
     }
 
     /// The navigator's update after an edit (its image with the edit's damage, grown by the
@@ -8355,7 +8417,7 @@ mod tests {
                     app.ui.tool = Tool::Brush;
                     let ctx = egui::Context::default();
                     ctx.input_mut(|i| i.max_texture_side = 256);
-                    let tex = crate::channel_view::ensure(&mut app, &ctx, 0).unwrap();
+                    let tex = crate::channel_view::ensure(&mut app, &ctx, 0, None).unwrap();
                     ctx.tex_manager().write().take_delta().clear();
                     let revision = app.session.documents()[0].revision;
                     let steps = app.session.documents()[0].history.past_len();
@@ -8366,7 +8428,7 @@ mod tests {
                         tool_event(&mut app, ToolEvent::Move { x, y: 30.0, pressure: 1.0 }, egui::Modifiers::NONE);
                         let shown = display_doc(&mut app, 0).0;
                         assert!(shown.layer(layer).unwrap().mask.as_ref().unwrap().value(x as i32, 30) < 0.1);
-                        assert_eq!(crate::channel_view::ensure(&mut app, &ctx, 0), Some(tex));
+                        assert_eq!(crate::channel_view::ensure(&mut app, &ctx, 0, None), Some(tex));
                         let mut delta = ctx.tex_manager().write().take_delta();
                         let uploads = delta.set.get(&tex).unwrap_or_else(|| panic!("{depth}-bit {mode}: live mask texture must upload before release at {x}"));
                         assert_eq!(uploads.len(), 1);
@@ -8391,7 +8453,7 @@ mod tests {
                         assert_eq!(app.session.documents()[0].revision, revision);
                         assert_eq!(app.session.documents()[0].history.past_len(), steps);
                         assert_eq!(app.session.documents()[0].doc.layer(layer).unwrap(), &original);
-                        crate::channel_view::ensure(&mut app, &ctx, 0);
+                        crate::channel_view::ensure(&mut app, &ctx, 0, None);
                         assert!(ctx.tex_manager().write().take_delta().set.is_empty(), "idle frame does not upload");
                     }
                     tool_event(&mut app, ToolEvent::Up { x: 70.0, y: 30.0 }, egui::Modifiers::NONE);
@@ -8399,7 +8461,7 @@ mod tests {
                     assert_eq!(st.history.past_len(), steps + 1);
                     assert!(st.doc.layer(layer).unwrap().mask.as_ref().unwrap().value(50, 30) < 0.1);
                     assert_eq!(st.doc.layer(layer).unwrap().content, original.content);
-                    crate::channel_view::ensure(&mut app, &ctx, 0);
+                    crate::channel_view::ensure(&mut app, &ctx, 0, None);
                     let mut delta = ctx.tex_manager().write().take_delta();
                     // The commit takes the live stroke's pixels, which the texture already shows: at
                     // most a partial upload, never the whole mask again.
@@ -8407,7 +8469,7 @@ mod tests {
                     delta.clear();
                     app.session.undo();
                     assert_eq!(app.session.documents()[0].doc.layer(layer).unwrap(), &original);
-                    crate::channel_view::ensure(&mut app, &ctx, 0);
+                    crate::channel_view::ensure(&mut app, &ctx, 0, None);
                     let mut delta = ctx.tex_manager().write().take_delta();
                     let egui::ImageData::Color(image) = &delta.set.get(&tex).unwrap()[0].image;
                     let st = &app.session.documents()[0];
@@ -8444,14 +8506,14 @@ mod tests {
             app.run("tools.setBrush", json!({"brush": {"size": 12, "hardness": 1.0, "smoothing": {"amount": 0.0}}})).unwrap();
             app.ui.tool = Tool::Brush;
             let ctx = egui::Context::default();
-            let tex = crate::channel_view::ensure(&mut app, &ctx, 0).unwrap();
+            let tex = crate::channel_view::ensure(&mut app, &ctx, 0, None).unwrap();
             ctx.tex_manager().write().take_delta().clear();
             let original = app.session.documents()[0].doc.clone();
             let steps = app.session.documents()[0].history.past_len();
             tool_event(&mut app, ToolEvent::Down { x: 10.0, y: 30.0, pressure: 1.0 }, egui::Modifiers::NONE);
             tool_event(&mut app, ToolEvent::Move { x: 50.0, y: 30.0, pressure: 1.0 }, egui::Modifiers::NONE);
             let shown = display_doc(&mut app, 0).0;
-            crate::channel_view::ensure(&mut app, &ctx, 0);
+            crate::channel_view::ensure(&mut app, &ctx, 0, None);
             let mut delta = ctx.tex_manager().write().take_delta();
             let upload = &delta.set.get(&tex).expect("live channel upload")[0];
             let pos = upload.pos.expect("partial channel upload");
@@ -8490,7 +8552,7 @@ mod tests {
             // document revision did not change. There is no committed damage rectangle to use.
             app.drag = None;
             app.live_stroke = None;
-            crate::channel_view::ensure(&mut app, &ctx, 0);
+            crate::channel_view::ensure(&mut app, &ctx, 0, None);
             let mut delta = ctx.tex_manager().write().take_delta();
             let upload = &delta.set.get(&tex).unwrap()[0];
             assert!(upload.pos.is_none(), "discarding a preview refreshes the view");
@@ -9747,12 +9809,12 @@ mod rotation_preview_isolation_tests {
             .unwrap();
         let before = app.session.active().unwrap().doc.clone();
         let ctx = egui::Context::default();
-        let texture = crate::channel_view::ensure(&mut app, &ctx, 0).unwrap();
+        let texture = crate::channel_view::ensure(&mut app, &ctx, 0, None).unwrap();
         ctx.tex_manager().write().take_delta().clear();
         let dialog = crate::filter_dialog::open(&mut app, "filter.blur.gaussianBlur").unwrap();
         app.ui.dialogs.last_mut().unwrap().fields.insert("radius".into(), json!(2.0));
         ensure_filter_preview(&mut app, 0, &ctx).unwrap();
-        crate::channel_view::ensure(&mut app, &ctx, 0);
+        crate::channel_view::ensure(&mut app, &ctx, 0, None);
         let mut delta = ctx.tex_manager().write().take_delta();
         let egui::ImageData::Color(image) = &delta.set.get(&texture).expect("filter preview must update channel overlay")[0].image;
         let st = app.session.active().unwrap();
@@ -9762,16 +9824,16 @@ mod rotation_preview_isolation_tests {
         delta.clear();
         assert!(std::sync::Arc::ptr_eq(&before, &app.session.active().unwrap().doc));
         app.ui.dialogs.last_mut().unwrap().fields.insert("__preview".into(), json!(false));
-        crate::channel_view::ensure(&mut app, &ctx, 0);
+        crate::channel_view::ensure(&mut app, &ctx, 0, None);
         let mut delta = ctx.tex_manager().write().take_delta();
         let egui::ImageData::Color(image) = &delta.set.get(&texture).expect("Preview off restores channel")[0].image;
         assert_eq!(image.pixels, original);
         delta.clear();
         app.ui.dialogs.last_mut().unwrap().fields.insert("__preview".into(), json!(true));
-        crate::channel_view::ensure(&mut app, &ctx, 0);
+        crate::channel_view::ensure(&mut app, &ctx, 0, None);
         ctx.tex_manager().write().take_delta().clear();
         crate::dialogs::cancel(&mut app, dialog).unwrap();
-        crate::channel_view::ensure(&mut app, &ctx, 0);
+        crate::channel_view::ensure(&mut app, &ctx, 0, None);
         let mut delta = ctx.tex_manager().write().take_delta();
         let egui::ImageData::Color(image) = &delta.set.get(&texture).expect("Cancel restores channel")[0].image;
         assert_eq!(image.pixels, original);
@@ -9908,11 +9970,11 @@ mod rotation_preview_isolation_tests {
                 view.set_color_visible(2, false);
             }
             let ctx = egui::Context::default();
-            let texture = crate::channel_view::ensure(&mut app, &ctx, 0).unwrap();
+            let texture = crate::channel_view::ensure(&mut app, &ctx, 0, None).unwrap();
             ctx.tex_manager().write().take_delta().clear();
             let dialog = crate::filter_dialog::open(&mut app, "filter.blur.gaussianBlur").unwrap();
             app.ui.dialogs.last_mut().unwrap().fields.insert("radius".into(), json!(2.0));
-            crate::channel_view::ensure(&mut app, &ctx, 0).unwrap();
+            crate::channel_view::ensure(&mut app, &ctx, 0, None).unwrap();
             let mut delta = ctx.tex_manager().write().take_delta();
             let egui::ImageData::Color(image) = &delta.set.get(&texture).expect("preview must refresh overlay")[0].image;
             crate::dialogs::confirm(&mut app, dialog).unwrap();
@@ -10253,3 +10315,7 @@ mod lasso_preview_tests {
         assert_eq!((dashes, solid), (0, 1), "Magnetic Lasso: the traced border is solid");
     }
 }
+
+#[cfg(test)]
+#[path = "smoothing_native_ui_tests.rs"]
+mod smoothing_native_ui_tests;

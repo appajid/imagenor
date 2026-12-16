@@ -157,6 +157,24 @@ impl WarpStyle {
     pub fn is_preset(self) -> bool {
         Self::PRESETS.contains(&self)
     }
+
+    /// Where a preset's bend handle sits on its box before the warp, as `(across, down)` fractions of the box for the
+    /// horizontal orientation (a vertical warp swaps them); `None` for a style with no bend. Measured on the
+    /// reference application (#22370): the handle is the warp's image of this point.
+    pub fn bend_handle(self) -> Option<(f64, f64)> {
+        Some(match self {
+            WarpStyle::Arc | WarpStyle::ArcUpper | WarpStyle::Arch | WarpStyle::Bulge | WarpStyle::ShellUpper | WarpStyle::Inflate | WarpStyle::Squeeze => {
+                (0.5, 0.0)
+            }
+            WarpStyle::ArcLower | WarpStyle::ShellLower => (0.5, 1.0),
+            WarpStyle::Flag | WarpStyle::Fish => (0.25, 0.0),
+            WarpStyle::Wave => (0.25, 0.5),
+            WarpStyle::Rise => (0.0, 0.0),
+            WarpStyle::Fisheye => (0.5, 1.0 / 3.0),
+            WarpStyle::Twist => (1.0 / 3.0, 0.5),
+            WarpStyle::None | WarpStyle::Custom | WarpStyle::Cylinder => return None,
+        })
+    }
 }
 
 /// A preset style prepared for one box: its control grid and the box it bends.
@@ -1115,6 +1133,54 @@ impl Warp {
         [b[0] + s * (b[2] - b[0]), b[1] + t * (b[3] - b[1])]
     }
 
+    /// Where this preset's bend handle sits in output space ([`WarpStyle::bend_handle`] taken through the warp);
+    /// `None` for a warp that is no preset.
+    pub fn bend_handle(&self) -> Option<[f64; 2]> {
+        let (across, down) = self.style.bend_handle()?;
+        let (across, down) = if self.vertical { (down, across) } else { (across, down) };
+        let [x0, y0, x1, y1] = self.bounds;
+        let (x, y) = self.map(x0 + across * (x1 - x0), y0 + down * (y1 - y0));
+        (x.is_finite() && y.is_finite()).then_some([x, y])
+    }
+
+    /// The bend (-100..100) that puts the bend handle nearest to `target`, the other values kept: the handle follows
+    /// the pointer along its path. A scan in steps of 0.5 finds the nearest stretch, a ternary search refines it. The
+    /// current bend stays unless another lies strictly nearer, so a handle that sits still for every bend (Arch with
+    /// V 100 folds its top edge to one point) changes nothing; also for a warp that is no preset or a target that is
+    /// not a point.
+    pub fn bend_for_handle(&self, target: [f64; 2]) -> f64 {
+        let distance = |bend: f64| match (Warp { bend, ..self.clone() }).bend_handle() {
+            Some([x, y]) => (x - target[0]).hypot(y - target[1]),
+            None => f64::INFINITY,
+        };
+        if self.style.bend_handle().is_none() || !(target[0].is_finite() && target[1].is_finite()) {
+            return self.bend;
+        }
+        const STEP: f64 = 0.5;
+        // Nearer by less than this is a tie, which the current bend wins.
+        const NEARER: f64 = 1e-9;
+        let current = self.bend.clamp(-100.0, 100.0);
+        let (mut best, mut best_d) = (current, distance(current));
+        for i in 0..=400 {
+            let bend = -100.0 + STEP * f64::from(i);
+            let d = distance(bend);
+            if d < best_d - NEARER {
+                (best, best_d) = (bend, d);
+            }
+        }
+        let (mut lo, mut hi) = ((best - STEP).max(-100.0), (best + STEP).min(100.0));
+        for _ in 0..60 {
+            let (a, b) = (lo + (hi - lo) / 3.0, hi - (hi - lo) / 3.0);
+            if distance(a) <= distance(b) {
+                hi = b;
+            } else {
+                lo = a;
+            }
+        }
+        let refined = (lo + hi) / 2.0;
+        if distance(refined) < best_d - NEARER { refined } else { best }
+    }
+
     /// Maps a source point (inside the box) to output space.
     pub fn map(&self, x: f64, y: f64) -> (f64, f64) {
         match self.style {
@@ -1659,5 +1725,67 @@ mod tests {
             assert_eq!(BezierMesh::locate(&knots, s), linear(s), "knot={s}");
         }
         assert_eq!(BezierMesh::locate(&knots, f64::NAN), linear(f64::NAN));
+    }
+
+    /// #22370: every preset's bend handle is a point a drag can bring back: the bend found for the handle's own place is
+    /// the bend it was drawn at, on a wide and a tall box, both orientations, either sign.
+    #[test]
+    fn every_presets_bend_handle_leads_back_to_its_bend() {
+        for bounds in [[200.0, 150.0, 600.0, 450.0], [10.0, 20.0, 106.0, 276.0]] {
+            for style in WarpStyle::PRESETS {
+                for vertical in [false, true] {
+                    for bend in [-70.0, -20.0, 35.0, 80.0] {
+                        let w = Warp { vertical, ..Warp::preset(style, bend, bounds) };
+                        let at = w.bend_handle().expect("a preset has a bend handle");
+                        let found = w.bend_for_handle(at);
+                        let back = Warp { bend: found, ..w.clone() }.bend_handle().unwrap();
+                        assert!((back[0] - at[0]).hypot(back[1] - at[1]) < 1e-6, "{style:?} vertical {vertical} at {bend}: {found}");
+                    }
+                }
+            }
+        }
+        assert_eq!(Warp::none([0.0, 0.0, 10.0, 10.0]).bend_handle(), None, "no warp, no handle");
+    }
+
+    /// #22370, measured on the reference application over a 400 x 300 box at (200, 150): Arch 50's handle sits on the
+    /// lifted top centre, Flag 50's a quarter of the way along the top, a vertical Flag's a quarter of the way down the
+    /// left side; dragged up, Arch's handle at (400, 35) read Bend 66.2 and Flag's at (300, 34) read 68.4.
+    #[test]
+    fn the_bend_handle_sits_and_follows_as_the_reference_measured() {
+        let b = [200.0, 150.0, 600.0, 450.0];
+        let near = |p: [f64; 2], q: [f64; 2]| (p[0] - q[0]).hypot(p[1] - q[1]) < 1.5;
+        let arch = Warp::preset(WarpStyle::Arch, 50.0, b);
+        let at = arch.bend_handle().unwrap();
+        assert!(near(at, [400.0, 66.5]), "Arch 50: {at:?}");
+        assert!((arch.bend_for_handle([400.0, 35.0]) - 66.2).abs() < 0.5, "{}", arch.bend_for_handle([400.0, 35.0]));
+        let flag = Warp::preset(WarpStyle::Flag, 50.0, b);
+        let at = flag.bend_handle().unwrap();
+        assert!(near(at, [300.0, 65.0]), "Flag 50: {at:?}");
+        assert!((flag.bend_for_handle([300.0, 34.0]) - 68.4).abs() < 0.5, "{}", flag.bend_for_handle([300.0, 34.0]));
+        let upright = Warp { vertical: true, ..Warp::preset(WarpStyle::Flag, 68.4, b) }.bend_handle().unwrap();
+        assert!(near(upright, [45.5, 224.5]), "vertical Flag 68.4: {upright:?}");
+        for (style, want) in [
+            (WarpStyle::ArcLower, [400.0, 532.5]),
+            (WarpStyle::Wave, [300.0, 341.5]),
+            (WarpStyle::Rise, [200.0, 449.5]),
+            (WarpStyle::Fisheye, [400.0, 233.0]),
+            (WarpStyle::Twist, [350.0, 287.0]),
+            (WarpStyle::Inflate, [400.0, 112.0]),
+        ] {
+            let at = Warp::preset(style, 50.0, b).bend_handle().unwrap();
+            assert!(near(at, want), "{style:?} 50: {at:?} against {want:?}");
+        }
+    }
+
+    /// #22370: where the handle sits still for every bend (Arch with V 100 folds its top edge to one point), a drag keeps
+    /// the current bend instead of jumping to an end of the range.
+    #[test]
+    fn a_handle_that_does_not_move_keeps_the_bend() {
+        let w = Warp { v_distort: 100.0, ..Warp::preset(WarpStyle::Arch, 50.0, [200.0, 150.0, 600.0, 450.0]) };
+        let at = w.bend_handle().unwrap();
+        assert_eq!(Warp { bend: -80.0, ..w.clone() }.bend_handle(), Some(at), "the handle sits still for every bend");
+        for target in [at, [at[0], at[1] - 40.0], [at[0] + 25.0, at[1] + 10.0]] {
+            assert_eq!(w.bend_for_handle(target), 50.0, "a drag to {target:?} keeps Bend 50");
+        }
     }
 }

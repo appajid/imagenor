@@ -41,21 +41,19 @@ pub(crate) fn open(app: &mut ImagenorApp) -> Option<u64> {
     let layer = st.active_layer?;
     let color = solid_fill(&st.doc, layer)?;
     let params = json!({"layer": layer.0, "document": st.doc.id.0});
-    let id = color_picker_ui::open_for_command(app, "Color Picker (Solid Color)", color.to_rgb(), COMMAND, params);
+    let id = color_picker_ui::open_for_command(app, "Color Picker (Solid Color)", color_picker_ui::document_color_rgb(app, color), COMMAND, params);
     if let Some(d) = app.ui.dialog_mut(id) {
         d.fields.insert(MARKER.into(), json!(true));
+        if color.mode == imagenor_color::ColorMode::Cmyk {
+            let rgb = color_picker_ui::parse_hex(d.fields["color"].as_str()?).unwrap_or_default();
+            color_picker_ui::seed_native(&mut d.fields, color.c, rgb);
+        }
     }
     Some(id)
 }
 
 pub(crate) fn owns(f: &Map<String, Value>) -> bool {
     f.get(MARKER).and_then(Value::as_bool) == Some(true)
-}
-
-/// The picker's colour as `shape.edit` stores it: RGB with the original fill's alpha.
-fn picked(f: &Map<String, Value>, original: Color) -> Option<Color> {
-    let [r, g, b] = color_picker_ui::parse_hex(f.get("color")?.as_str()?)?;
-    Some(Color::rgba(r, g, b, original.alpha))
 }
 
 /// The target layer and its current fill, unless the dialog is stale (another document is
@@ -75,11 +73,11 @@ fn target(app: &ImagenorApp, f: &Map<String, Value>, idx: usize) -> Result<(Laye
 pub(crate) fn confirm(app: &mut ImagenorApp, f: &Map<String, Value>) -> Result<Value, String> {
     let idx = app.session.active_index().ok_or("no document open")?;
     let (layer, original) = target(app, f, idx)?;
-    if f.get("color") == f.get("__orig") {
+    if color_picker_ui::color_unchanged(f) {
         return Ok(json!({"layer": layer.0, "unchanged": true}));
     }
-    let color = picked(f, original).ok_or("not a colour")?;
-    app.run(COMMAND, json!({"layer": layer.0, "fill": [color.c[0], color.c[1], color.c[2], color.alpha]}))
+    let color = color_picker_ui::native_picker_color(f, original, app.session.active().ok_or("no document")?.doc.mode).ok_or("not a colour")?;
+    app.run(COMMAND, json!({"layer": layer.0, "fill": color}))
 }
 
 /// The canvas preview while the picker is open: the document with the shape re-rendered in the
@@ -89,11 +87,11 @@ pub(crate) fn display_doc(app: &mut ImagenorApp, idx: usize) -> Option<(Arc<Docu
         app.shape_fill_preview = None;
         return None;
     };
-    if d.fields.get("color") == d.fields.get("__orig") {
+    if color_picker_ui::color_unchanged(&d.fields) {
         return None;
     }
     let (layer, original) = target(app, &d.fields, idx).ok()?;
-    let color = picked(&d.fields, original)?;
+    let color = color_picker_ui::native_picker_color(&d.fields, original, app.session.documents().get(idx)?.doc.mode)?;
     let st = app.session.documents().get(idx)?;
     if let Some(p) = &app.shape_fill_preview
         && p.document == st.doc.id
@@ -111,6 +109,7 @@ pub(crate) fn display_doc(app: &mut ImagenorApp, idx: usize) -> Option<(Arc<Docu
     }
     let mut hash = std::collections::hash_map::DefaultHasher::new();
     (st.doc.id.0, st.revision, d.id, layer.0).hash(&mut hash);
+    color.mode.hash(&mut hash);
     for component in color.c.into_iter().chain([color.alpha]) {
         component.to_bits().hash(&mut hash);
     }

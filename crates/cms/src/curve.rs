@@ -237,7 +237,7 @@ fn numeric_inverse(f: impl Fn(f64) -> f64, y: f64) -> f64 {
 }
 
 #[inline]
-fn table(t: &[f32], x: f32) -> f32 {
+pub(crate) fn table(t: &[f32], x: f32) -> f32 {
     let n = t.len();
     match n {
         0 => x,

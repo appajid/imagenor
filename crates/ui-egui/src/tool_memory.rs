@@ -68,6 +68,7 @@ pub fn persist(app: &mut ImagenorApp, ctx: &egui::Context) {
             ctx.request_repaint();
         }
     }
+    persist_colors(app, ctx);
     persist_brushes(app);
     if app.prefs_rt.tool_options.as_ref() == Some(&app.ui.tool_options) {
         return;
@@ -176,7 +177,7 @@ pub fn restore(app: &mut ImagenorApp) {
     }
     app.prefs_rt.selected_tool = Some(app.ui.tool);
     let saved = app.session.prefs().tool_options.clone();
-    if let Some(saved) = saved.as_object()
+    if let Some(saved) = saved.as_object().filter(|saved| !saved.is_empty())
         && let Ok(Value::Object(mut cur)) = serde_json::to_value(&app.ui.tool_options)
     {
         for (k, v) in saved {
@@ -191,11 +192,12 @@ pub fn restore(app: &mut ImagenorApp) {
             sanitize(&mut o);
             app.ui.tool_options = o;
         }
-    } else if !saved.is_null() {
+    } else if !saved.is_null() && !saved.is_object() {
         log::warn!("Preferences: the remembered tool options are not an object; using the defaults");
     }
     app.prefs_rt.tool_options = Some(app.ui.tool_options.clone());
     restore_brushes(app);
+    restore_colors(app);
 }
 
 /// The values Width and Height take under a marquee or Slice tool Style: a size in px for Fixed
@@ -280,6 +282,91 @@ fn nulls(v: &Value) -> usize {
     }
 }
 
+pub(crate) type CmykPicks = Vec<([f32; 3], [f32; 4])>;
+pub(crate) type CmykRoles = imagenor_engine::CmykRoles;
+pub(crate) type ColorPairs = [[[f32; 4]; 2]; 2];
+
+fn colors(app: &ImagenorApp) -> ColorPairs {
+    let tools = &app.session.tools;
+    let current = [tools.foreground, tools.background];
+    if tools.mask_targeted { [tools.other_colors, current] } else { [current, tools.other_colors] }
+}
+
+fn persistent_roles(app: &ImagenorApp) -> CmykRoles {
+    let tools = &app.session.tools;
+    if tools.mask_targeted { [tools.cmyk_roles[1], tools.cmyk_roles[0]] } else { tools.cmyk_roles }
+}
+
+fn persist_colors(app: &mut ImagenorApp, ctx: &egui::Context) {
+    let pairs = colors(app);
+    let roles = persistent_roles(app);
+    if app.prefs_rt.tool_colors == Some(pairs) && app.prefs_rt.tool_cmyk_picks == app.session.tools.cmyk_picks && app.prefs_rt.tool_cmyk_roles == Some(roles) {
+        return;
+    }
+    app.prefs_rt.tool_colors = Some(pairs);
+    app.prefs_rt.tool_cmyk_roles = Some(roles);
+    app.prefs_rt.tool_cmyk_picks = app.session.tools.cmyk_picks.clone();
+    let mut saved = imagenor_engine::ToolState::saved_colors(pairs, &app.prefs_rt.tool_cmyk_picks);
+    saved["cmykRoles"] = json!(roles);
+    app.session.prefs.edit(|prefs| prefs.tool_colors = saved);
+    ctx.request_repaint();
+}
+
+/// Old RGB-keyed preference histories can recover a single separation per colour.
+/// New files keep identical displayed colours independently by role.
+pub(crate) fn restore_colors(app: &mut ImagenorApp) {
+    let saved = app.session.prefs().tool_colors.clone();
+    if !saved.is_object() {
+        if !saved.is_null() {
+            log::warn!("Preferences: remembered tool colors are not an object; keeping current colors");
+        }
+        app.prefs_rt.tool_colors = Some(colors(app));
+        app.prefs_rt.tool_cmyk_roles = Some(persistent_roles(app));
+        app.prefs_rt.tool_cmyk_picks = app.session.tools.cmyk_picks.clone();
+        return;
+    }
+    let mut pairs = colors(app);
+    for (key, pair, role) in [("foreground", 0, 0), ("background", 0, 1), ("maskForeground", 1, 0), ("maskBackground", 1, 1)] {
+        if let Some(color) =
+            saved.get(key).and_then(|value| serde_json::from_value::<[f32; 4]>(value.clone()).ok()).filter(|color| color.iter().all(|value| value.is_finite()))
+        {
+            pairs[pair][role] = color.map(|value| value.clamp(0.0, 1.0));
+        }
+    }
+    if let Some(entries) = saved.get("cmykPicks").and_then(Value::as_array) {
+        let mut picks: CmykPicks = entries
+            .iter()
+            .rev()
+            .filter_map(|entry| serde_json::from_value::<([f32; 3], [f32; 4])>(entry.clone()).ok())
+            .filter(|(rgb, inks)| rgb.iter().all(|value| value.is_finite()) && inks.iter().all(|value| value.is_finite() && (0.0..=1.0).contains(value)))
+            .take(imagenor_engine::ToolState::CMYK_PICKS)
+            .collect();
+        picks.reverse();
+        app.session.tools.cmyk_picks.clear();
+        for (rgb, inks) in picks {
+            app.session.tools.remember_cmyk(rgb, inks);
+        }
+    }
+    let stored = saved.get("cmykRoles").and_then(|value| serde_json::from_value::<CmykRoles>(value.clone()).ok());
+    let mut roles = [[None; 2]; 2];
+    for pair in 0..2 {
+        for role in 0..2 {
+            let color = pairs[pair][role];
+            let rgb = [color[0], color[1], color[2]];
+            let entry = stored.as_ref().map(|roles| roles[pair][role]).unwrap_or_else(|| app.session.tools.picked_cmyk(rgb).map(|inks| (rgb, inks)));
+            roles[pair][role] = entry.filter(|(key, inks)| *key == rgb && inks.iter().all(|value| value.is_finite() && (0.0..=1.0).contains(value)));
+        }
+    }
+    let tools = &mut app.session.tools;
+    let (current, other) = if tools.mask_targeted { (pairs[1], pairs[0]) } else { (pairs[0], pairs[1]) };
+    [tools.foreground, tools.background] = current;
+    tools.other_colors = other;
+    tools.cmyk_roles = if tools.mask_targeted { [roles[1], roles[0]] } else { roles };
+    app.prefs_rt.tool_colors = Some(pairs);
+    app.prefs_rt.tool_cmyk_roles = Some(roles);
+    app.prefs_rt.tool_cmyk_picks = tools.cmyk_picks.clone();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -324,5 +411,25 @@ mod tests {
         assert_eq!(app.ui.tool, original_tool, "an invalid selected tool leaves the current tool intact");
         assert_eq!(app.ui.tool_options.tolerance, 42.5, "valid fields still restore");
         assert_eq!(app.ui.tool_options.contiguous, default_contiguous, "a malformed field falls back to its default");
+    }
+}
+
+#[cfg(test)]
+mod priority_startup_tests {
+    use super::*;
+
+    #[test]
+    fn absent_tool_options_still_restore_per_tool_brushes() {
+        let mut app = ImagenorApp::new(imagenor_engine::Session::new(), crate::Services::default());
+        let mut brush = app.session.tools.brush.clone();
+        brush.size = 77.0;
+        let stored = imagenor_engine::brush_cmds::remembered_settings(&brush).unwrap();
+        app.session.prefs.edit(|p| {
+            p.tool_options = Value::Null;
+            p.tool_brushes = json!({"owner": Tool::Brush, "brushes": {"Eraser": stored}});
+        });
+        restore(&mut app);
+        assert!(app.session.prefs().tool_options.is_null());
+        assert!(app.ui.tool_brushes.iter().any(|(tool, brush)| *tool == Tool::Eraser && (brush.size - 77.0).abs() < f32::EPSILON));
     }
 }

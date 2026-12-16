@@ -11,6 +11,7 @@ mod banded;
 mod blend_modes_corpus;
 mod cancel;
 mod channels;
+mod cmyk_channel_mixer;
 mod cmyk_composite_export;
 mod cmyk_export;
 mod color;
@@ -41,6 +42,7 @@ mod orientation;
 mod pattern_fill_psd;
 mod pcraft_manifest_name;
 mod pdn_corpus;
+mod png_profile_readback;
 mod png_text_metadata;
 mod psd16_merged_transparency;
 mod psd32_export;
@@ -78,3 +80,11 @@ mod tiff_type_geometry;
 mod vector;
 mod xcf;
 mod xmp_export;
+
+mod icc_cmyk_alpha_backports;
+
+mod psd_flat_spot_channels;
+
+mod spot_polarity_backports;
+
+mod tiff_icc_channels;

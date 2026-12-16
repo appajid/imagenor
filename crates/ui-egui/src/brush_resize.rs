@@ -162,7 +162,9 @@ pub fn draw(app: &ImagenorApp, painter: &egui::Painter, xf: &ViewXform) -> bool 
 /// The tip preview's tint: Preferences ▸ Cursors ▸ Brush Preview colour (red by default, as in
 /// Photoshop), at the overlay's alpha. Unreadable values keep the red.
 fn preview_tint(app: &ImagenorApp) -> Color32 {
-    let alpha = 110;
+    // Adapted from PhotoCraft #24010 (wwewtech): the HUD reflects paint opacity.
+    // Color Replacement uses tolerance instead of opacity and keeps the full tint.
+    let alpha = if app.ui.tool == Tool::ColorReplacement { 110 } else { (110.0 * app.session.tools.brush.opacity.clamp(0.0, 1.0)).round() as u8 };
     crate::color_picker_ui::parse_hex(&app.session.prefs().cursors.brush_preview_color).map_or(Color32::from_rgba_unmultiplied(255, 0, 0, alpha), |c| {
         Color32::from_rgba_unmultiplied((c[0] * 255.0).round() as u8, (c[1] * 255.0).round() as u8, (c[2] * 255.0).round() as u8, alpha)
     })
@@ -534,6 +536,21 @@ mod tests {
         assert_eq!(preview_tint(&app), Color32::from_rgba_unmultiplied(0, 255, 128, 110));
         app.session.prefs.edit(|p| p.cursors.brush_preview_color = "nonsense".into());
         assert_eq!(preview_tint(&app), Color32::from_rgba_unmultiplied(255, 0, 0, 110), "unreadable values keep the red");
+    }
+
+    #[test]
+    fn preview_tint_tracks_opacity_without_changing_brush_or_history() {
+        for tool in [Tool::Brush, Tool::Pencil, Tool::Eraser, Tool::ColorReplacement] {
+            let mut app = app(tool);
+            for (opacity, expected) in [(0.0, 0), (0.05, 6), (0.5, 55), (1.0, 110)] {
+                app.run("tools.setBrush", json!({"brush": {"opacity": opacity}})).unwrap();
+                let journal = app.session.journal.len();
+                let steps = history(&app);
+                assert_eq!(preview_tint(&app).a(), if tool == Tool::ColorReplacement { 110 } else { expected });
+                assert_eq!(app.session.journal.len(), journal);
+                assert_eq!(history(&app), steps);
+            }
+        }
     }
 
     #[test]

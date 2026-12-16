@@ -10,10 +10,41 @@ use crate::brush::{BrushSettings, Control, Dynamic, Smoothing};
 use crate::rng::{rand_signed, rand01, stream};
 use crate::{Dab, StrokePoint};
 
-/// Maximum pulled-string length at 100 % smoothing, in screen pixels.
-pub const MAX_STRING_PX: f64 = 100.0;
-/// Stroke time over which exponential smoothing moves its fraction of the way to the pointer.
-pub const SMOOTHING_STEP_MS: f64 = 16.0;
+/// Maximum pulled-string length at 100 % smoothing, in screen pixels: 150 px at 50 %, as measured
+/// in the reference application (#11888).
+pub const MAX_STRING_PX: f64 = 300.0;
+/// How far exponential smoothing moves the brush towards the pointer per pointer sample, by
+/// Smoothing amount, as measured in the reference application with pen samples 8, 16 and 32 ms
+/// apart (the same pull at each: it counts samples, not time). Between the measured amounts the
+/// pull is interpolated on a log scale; from 55 % or so on it stays at its floor.
+const SMOOTHING_PULLS: [(f64, f64); 8] = [(0.01, 0.47), (0.03, 0.43), (0.05, 0.40), (0.10, 0.31), (0.25, 0.158), (0.50, 0.066), (0.75, 0.05), (1.0, 0.05)];
+/// While the pointer brings no new position, Stroke Catch-Up takes one more step towards it every
+/// this many milliseconds (measured: 6 steps in a 320 ms hold, 13 in 600 ms).
+pub const CATCH_UP_STEP_MS: f64 = 50.0;
+/// A mouse reports faster than the reference application reads it, and it reads the newest
+/// position about once a frame: a mouse sample this soon (ms) after the last step only moves the
+/// target. Pen samples each take their step (measured 8 ms apart). With moves 8 ms apart this
+/// reproduces the lags and the wobble damping measured with a mouse (#17732).
+pub const MOUSE_SAMPLE_MS: f64 = 16.0;
+/// Most catch-up steps one report takes (a pointer held for minutes has caught up long before).
+const MAX_CATCH_UP_STEPS: f64 = 400.0;
+
+/// The fraction of the way to the pointer exponential smoothing moves per pointer sample at
+/// `amount` (see [`SMOOTHING_PULLS`]). At 0 (or NaN) it is 1.0: no smoothing.
+pub fn smoothing_pull(amount: f64) -> f64 {
+    if amount.is_nan() || amount <= 0.0 {
+        return 1.0;
+    }
+    let a = amount.min(1.0);
+    let (first, last) = (SMOOTHING_PULLS[0], SMOOTHING_PULLS[SMOOTHING_PULLS.len() - 1]);
+    if a <= first.0 {
+        return first.1;
+    }
+    SMOOTHING_PULLS.windows(2).find(|w| a <= w[1].0).map_or(last.1, |w| {
+        let f = (a - w[0].0) / (w[1].0 - w[0].0);
+        (w[0].1.ln() + (w[1].1.ln() - w[0].1.ln()) * f).exp()
+    })
+}
 
 /// With Spacing unchecked, one dab per this many milliseconds of stroke time, so faster strokes
 /// space their dabs further apart (Photoshop: "the speed of the cursor determines the spacing").
@@ -46,6 +77,7 @@ fn lerp_pt(a: &StrokePoint, b: &StrokePoint, f: f64) -> StrokePoint {
         x: a.x + (b.x - a.x) * f,
         y: a.y + (b.y - a.y) * f,
         pressure: a.pressure + (b.pressure - a.pressure) * ff,
+        pressure_present: a.pressure_present || b.pressure_present,
         tilt_x: a.tilt_x + (b.tilt_x - a.tilt_x) * ff,
         tilt_y: a.tilt_y + (b.tilt_y - a.tilt_y) * ff,
         rotation: a.rotation + (b.rotation - a.rotation) * ff,
@@ -71,6 +103,7 @@ fn pull(brush: &StrokePoint, p: &StrokePoint, f: f64) -> StrokePoint {
         x: brush.x + (p.x - brush.x) * f,
         y: brush.y + (p.y - brush.y) * f,
         pressure: brush.pressure + (p.pressure - brush.pressure) * ff,
+        pressure_present: brush.pressure_present || p.pressure_present,
         tilt_x: brush.tilt_x + (p.tilt_x - brush.tilt_x) * ff,
         tilt_y: brush.tilt_y + (p.tilt_y - brush.tilt_y) * ff,
         rotation: (brush.rotation + dr * ff).rem_euclid(360.0),
@@ -98,20 +131,54 @@ pub struct Smoother {
     zoom: f64,
     pos: Option<StrokePoint>,
     last_input: Option<StrokePoint>,
+    /// Has time passed between two input points? Then the stroke is timed, and a later point
+    /// with no time since the last one moves the brush no further (not by the untimed pull).
+    timed: bool,
+    /// Timed input: the pointer sample the brush steps towards. A sample's step goes towards the
+    /// one before it, so the newest sample's step waits for the next report (measured: a released
+    /// stroke ends one step short of where the last sample would have taken it).
+    target: Option<StrokePoint>,
+    /// Timed input: when the pointer last moved, and how many Stroke Catch-Up steps
+    /// ([`CATCH_UP_STEP_MS`]) the brush has taken since.
+    moved_at: f64,
+    catch_up_steps: f64,
+    /// Timed input: when the brush last took a sample's step (see [`MOUSE_SAMPLE_MS`]).
+    stepped_at: f64,
 }
 
 impl Smoother {
     /// `zoom` is the view zoom (only used with `adjust_for_zoom`).
     pub fn new(cfg: &Smoothing, zoom: f32) -> Self {
-        Self { cfg: cfg.clone(), zoom: f64::from(zoom.max(0.01)), pos: None, last_input: None }
+        Self {
+            cfg: cfg.clone(),
+            zoom: f64::from(zoom.max(0.01)),
+            pos: None,
+            last_input: None,
+            timed: false,
+            target: None,
+            moved_at: 0.0,
+            catch_up_steps: 0.0,
+            stepped_at: 0.0,
+        }
     }
 
     fn active(&self) -> bool {
         self.cfg.enabled && self.cfg.amount > 0.0
     }
 
-    /// Feed one input point; returns the brush positions to paint through.
+    /// Feed one input point; returns the brush positions to paint through. A point without pen
+    /// pressure is a mouse sample (see [`Self::push_sample`]).
     pub fn push(&mut self, p: StrokePoint, out: &mut Vec<StrokePoint>) {
+        self.push_sample(p, p.pressure_present, out);
+    }
+
+    /// [`Self::push`] for a point that came from a pen (`pen`) or a mouse, which the point itself
+    /// no longer says once Brush Pose has given it a pressure.
+    pub fn push_sample(&mut self, p: StrokePoint, pen: bool, out: &mut Vec<StrokePoint>) {
+        // A point without a position is dropped: kept, it would make every later smoothed position NaN.
+        if !(p.x.is_finite() && p.y.is_finite()) {
+            return;
+        }
         let prev_input = self.last_input.replace(p);
         if !self.active() {
             out.push(p);
@@ -119,15 +186,13 @@ impl Smoother {
         }
         let Some(pos) = self.pos else {
             self.pos = Some(p);
+            (self.target, self.moved_at, self.stepped_at) = (Some(p), p.time, p.time);
             out.push(p);
             return;
         };
         let amount = f64::from(self.cfg.amount.clamp(0.0, 1.0));
         if self.cfg.pulled_string {
-            let mut len = amount * MAX_STRING_PX;
-            if self.cfg.adjust_for_zoom {
-                len /= self.zoom;
-            }
+            let len = self.string_length();
             let (dx, dy) = (p.x - pos.x, p.y - pos.y);
             let d = (dx * dx + dy * dy).sqrt();
             if d > len {
@@ -138,28 +203,64 @@ impl Smoother {
             }
             return;
         }
-        // Exponential: every SMOOTHING_STEP_MS of stroke time moves `a` of the way towards the
-        // pointer, so the feel doesn't depend on how often the device reports. Input without
-        // timestamps takes one step per point.
-        let a = 1.0 - amount.min(0.95);
+        // Exponential, as measured in the reference application: each pointer sample moves the brush
+        // `smoothing_pull` of the way towards the sample before it, whatever the time between them
+        // (8 to 32 ms measured), so a fast stroke lags by samples, not by time. With Stroke
+        // Catch-Up, every CATCH_UP_STEP_MS without a new position takes one more step. Input without
+        // timestamps was never measured: it takes one step per point with the pull it always had.
         let dt = prev_input.map_or(0.0, |q| p.time - q.time);
         let still = prev_input.is_some_and(|q| q.x == p.x && q.y == p.y);
         if still && !self.cfg.catch_up {
             // Without Stroke Catch-Up the brush stops while the pointer pauses (Photoshop).
             return;
         }
-        let (iters, step) = if dt > 0.0 && dt.is_finite() {
-            let steps = dt / SMOOTHING_STEP_MS;
-            let iters = steps.ceil().clamp(1.0, 64.0);
-            // Each of `iters` moves covers `steps / iters` steps' worth of pull.
-            (iters as usize, 1.0 - (1.0 - a).powf(steps.min(64.0) / iters))
-        } else {
-            (1, a)
-        };
-        let mut cur = pos;
-        for _ in 0..iters {
-            cur = pull(&cur, &p, step);
+        let has_time = dt > 0.0 && dt.is_finite();
+        self.timed |= has_time;
+        if !self.timed {
+            let cur = pull(&pos, &p, 1.0 - amount.min(0.95));
+            self.pos = Some(cur);
             out.push(cur);
+            // The newest sample, so the first timed step heads on from it.
+            (self.target, self.moved_at, self.stepped_at) = (Some(p), p.time, p.time);
+            return;
+        }
+        // Every pen sample is a sample of its own: the canvas stamps the samples of one frame with
+        // the frame's time, and a tablet reports several per frame. A mouse move is a new sample
+        // once time has passed since the last move (and see MOUSE_SAMPLE_MS); the canvas repeats a
+        // held position every frame while the brush catches up, and the next move can carry that
+        // repeat's time.
+        let since_move = p.time - self.moved_at;
+        if !(if still { has_time } else { pen || (since_move > 0.0 && since_move.is_finite()) }) {
+            // No time passed: the same report as the last one, so its position is the newest
+            // sample without a step of its own.
+            if !still {
+                self.target = Some(p);
+            }
+            return;
+        }
+        let a = smoothing_pull(amount);
+        let target = self.target.unwrap_or(p);
+        // Stroke Catch-Up's steps for the time since the pointer last moved, towards where it was.
+        let since = (p.time - self.moved_at) / CATCH_UP_STEP_MS;
+        let due = if self.cfg.catch_up && since.is_finite() { since.floor().max(0.0) } else { 0.0 };
+        let mut cur = pos;
+        // At most MAX_CATCH_UP_STEPS per report; the rest of a long gap is skipped, not owed, so a
+        // pointer held for minutes keeps stepping (and an airbrush keeps building up).
+        for _ in 0..(due - self.catch_up_steps).clamp(0.0, MAX_CATCH_UP_STEPS) as usize {
+            cur = pull(&cur, &target, a);
+            out.push(cur);
+        }
+        self.catch_up_steps = self.catch_up_steps.max(due);
+        if still {
+            // The pose may still change in place (#7747): the next step takes it along.
+            self.target = Some(p);
+        } else {
+            if pen || p.time - self.stepped_at >= MOUSE_SAMPLE_MS {
+                cur = pull(&cur, &target, a);
+                out.push(cur);
+                self.stepped_at = p.time;
+            }
+            (self.target, self.moved_at, self.catch_up_steps) = (Some(p), p.time, 0.0);
         }
         self.pos = Some(cur);
     }
@@ -181,10 +282,26 @@ impl Smoother {
         (self.active() && (pos.x != last.x || pos.y != last.y)).then_some(([pos.x, pos.y], [last.x, last.y]))
     }
 
+    /// The length of Pulled String Mode's string, in document units: `amount × MAX_STRING_PX` screen pixels, over
+    /// the view zoom with Adjust for Zoom.
+    fn string_length(&self) -> f64 {
+        let len = f64::from(self.cfg.amount.clamp(0.0, 1.0)) * MAX_STRING_PX;
+        if self.cfg.adjust_for_zoom { len / self.zoom } else { len }
+    }
+
+    /// Pulled String Mode's string while the stroke runs: the brush end and the string length, in document units.
+    /// The canvas rings the brush end with it from the press on, as the reference application does (#21276). `None`
+    /// without Pulled String Mode, with smoothing off, or before the first point.
+    pub fn pulled_string(&self) -> Option<([f64; 2], f64)> {
+        let pos = self.pos.filter(|_| self.active() && self.cfg.pulled_string)?;
+        Some(([pos.x, pos.y], self.string_length()))
+    }
+
     /// End of stroke: with Catch-Up On Stroke End the brush finishes at the last pointer position
-    /// and pose.
+    /// and pose. Not in Pulled String Mode: the brush stays the string's length behind the pointer
+    /// (measured, #11888).
     pub fn finish(&mut self, out: &mut Vec<StrokePoint>) {
-        if !self.active() || !self.cfg.catch_up_on_end {
+        if !self.active() || !self.cfg.catch_up_on_end || self.cfg.pulled_string {
             return;
         }
         if let (Some(pos), Some(last)) = (self.pos, self.last_input)
@@ -205,6 +322,211 @@ pub fn smooth_points(cfg: &Smoothing, zoom: f32, pts: &[StrokePoint]) -> Vec<Str
     }
     s.finish(&mut out);
     out
+}
+
+/// Longest straight piece, in pixels, a [`CornerCurve`] arc is split into.
+const CURVE_STEP_PX: f64 = 2.0;
+/// Most pieces one [`CornerCurve`] arc is split into.
+const MAX_CURVE_STEPS: usize = 64;
+/// Longest arc handle, as a multiple of the shorter chord at its point. Centripetal Catmull-Rom
+/// handles can outgrow a short chord between two long ones, and a long chord's handle can swing
+/// far out to meet the heading a short chord next to it sets. Capped by both chords at the point,
+/// a short arc can't loop, and a corner is rounded only within its shorter leg: a small turn at
+/// the end of a long, fast move bends the move's last few pixels, not hundreds of them.
+const MAX_HANDLE_PER_CHORD: f64 = 1.5;
+
+/// Rounds the corners of the pointer's path (#2138). Pointer samples arrive far apart on a fast
+/// stroke (a touchpad or a 60 Hz pointer reports a fast circle a dozen times), and joining them
+/// with straight lines turns a quick curve into a polygon. This joins them with a centripetal
+/// Catmull-Rom spline instead: the path passes through every point, heading at each one along the
+/// line from the point before it to the point after it, so the direction of travel never jumps
+/// and each bend goes the way the samples around it go. Straight input stays straight.
+///
+/// It runs on the smoother's output, so above 0 % it joins the smoothed positions. There, as in
+/// the reference application, a stretch between two points whose turns go opposite ways (a
+/// zigzag's legs, the middle of an S) stays a straight line: the path is rounded only where it
+/// keeps turning one way. At 0 % every stretch is rounded.
+///
+/// The arc into a point waits for the point after it, since that decides the heading there. The
+/// live stroke's tail preview (`DabGenerator::finish` on a copy) draws that last arc, ending
+/// along its chord, every frame, so the brush does not visibly trail the pointer by a sample. A
+/// point that doesn't move (a held pointer repeating itself) and the end of the stroke draw the
+/// waiting arc that same way at once. Guessing the heading at the newest point instead, without
+/// waiting, put an S-bend into every arc whose guess the next sample proved wrong.
+#[derive(Clone, Debug, Default)]
+struct CornerCurve {
+    /// The point before `prev`, which tells which way the path turns at `prev`.
+    before: Option<StrokePoint>,
+    /// Start of the arc that waits for the next point (with `pending`).
+    prev: Option<StrokePoint>,
+    /// The newest point.
+    last: Option<StrokePoint>,
+    /// The path's velocity (per unit of centripetal knot) at the start of the next arc, when it
+    /// is already fixed: by the arc drawn into that point. `None` starts along the chord.
+    start_vel: Option<(f64, f64)>,
+    /// Length of the chord that ends where the next arc starts, which caps that arc's start
+    /// handle (see [`MAX_HANDLE_PER_CHORD`]). `None`: no chord before it.
+    start_chord: Option<f64>,
+    /// The arc `prev` → `last` is not drawn yet.
+    pending: bool,
+    /// Longest leg time, in ms, that is still split into an arc. A longer leg stays one straight
+    /// chord, so the walker's stalled-backlog guard sees the whole gap rather than one piece of it.
+    max_gap_ms: Option<f64>,
+    /// Draw a stretch straight where the turns at its ends go opposite ways (Smoothing above 0 %).
+    /// So is the first stretch, which has no turn before it to go by, as in the reference.
+    straight_at_flips: bool,
+    /// Which way the path turns at `before` and at `prev` (see [`turn_sign`]), once known.
+    turn_at_before: Option<i8>,
+    turn_at_prev: Option<i8>,
+}
+
+/// Centripetal knot interval between two points: the square root of their distance.
+fn knot(a: &StrokePoint, b: &StrokePoint) -> f64 {
+    (b.x - a.x).hypot(b.y - a.y).sqrt()
+}
+
+/// Which way the path `a` → `b` → `c` turns at `b`: 1 or -1, or 0 when it goes straight on.
+fn turn_sign(a: &StrokePoint, b: &StrokePoint, c: &StrokePoint) -> i8 {
+    let (ux, uy, vx, vy) = (b.x - a.x, b.y - a.y, c.x - b.x, c.y - b.y);
+    let cross = ux * vy - uy * vx;
+    if cross.abs() <= 1e-9 * ux.hypot(uy) * vx.hypot(vy) {
+        0
+    } else if cross > 0.0 {
+        1
+    } else {
+        -1
+    }
+}
+
+impl CornerCurve {
+    fn new(max_gap_ms: Option<f64>, straight_at_flips: bool) -> Self {
+        Self { max_gap_ms, straight_at_flips, ..Self::default() }
+    }
+
+    /// Feed one point; appends the path points up to the newest one whose heading is known.
+    fn push(&mut self, p: StrokePoint, out: &mut Vec<StrokePoint>) {
+        let Some(b) = self.last else {
+            self.last = Some(p);
+            out.push(p);
+            return;
+        };
+        let len = (p.x - b.x).hypot(p.y - b.y);
+        if len <= 1e-9 {
+            // Held still: the waiting arc ends here.
+            self.finish(out);
+            self.last = Some(p);
+            out.push(p);
+            return;
+        }
+        if self.max_gap_ms.is_some_and(|g| p.time - b.time > g) {
+            // A long gap is one straight chord; the next arc starts along it.
+            self.finish(out);
+            let h = knot(&b, &p);
+            self.start_vel = Some(((p.x - b.x) / h, (p.y - b.y) / h));
+            self.start_chord = Some(len);
+            self.last = Some(p);
+            out.push(p);
+            return;
+        }
+        if let (true, Some(a)) = (self.pending, self.prev) {
+            let at_b = turn_sign(&a, &b, &p);
+            let flips = self.straight_at_flips && self.turn_at_prev.is_none_or(|at_a| at_a != 0 && at_b != 0 && at_a != at_b);
+            (self.turn_at_before, self.turn_at_prev) = (self.turn_at_prev, Some(at_b));
+            if flips {
+                // The turns at `a` and `b` go opposite ways: a straight stretch, and the next arc
+                // sets off along it.
+                out.push(b);
+                let h = knot(&a, &b);
+                self.start_vel = Some(((b.x - a.x) / h, (b.y - a.y) / h));
+            } else {
+                // Now the heading at `b` is known: along `a` → `p`, with centripetal weights.
+                let (h0, h1) = (knot(&a, &b), knot(&b, &p));
+                let v = |k: fn(&StrokePoint) -> f64| (k(&b) - k(&a)) / h0 - (k(&p) - k(&a)) / (h0 + h1) + (k(&p) - k(&b)) / h1;
+                self.start_vel = Some(self.arc(a, b, Some(((v(|q| q.x), v(|q| q.y)), len)), out));
+            }
+            self.start_chord = Some((b.x - a.x).hypot(b.y - a.y));
+        }
+        self.before = self.prev;
+        self.prev = Some(b);
+        self.last = Some(p);
+        self.pending = true;
+    }
+
+    /// Draws the waiting arc, with a natural end (see [`Self::arc`]). With
+    /// [`Self::straight_at_flips`] it is straight when the path turned the other way at its start
+    /// than just before (or hasn't turned yet): with no point after it, that is all there is to go by.
+    fn finish(&mut self, out: &mut Vec<StrokePoint>) {
+        if let (true, Some(a), Some(b)) = (self.pending, self.prev, self.last) {
+            let flips = self.straight_at_flips
+                && match (self.turn_at_before, self.turn_at_prev) {
+                    (Some(z), Some(at_a)) => z != 0 && at_a != 0 && z != at_a,
+                    (_, at_a) => at_a.is_none(),
+                };
+            if flips {
+                out.push(b);
+                let h = knot(&a, &b);
+                self.start_vel = Some(((b.x - a.x) / h, (b.y - a.y) / h));
+            } else {
+                self.start_vel = Some(self.arc(a, b, None, out));
+            }
+            self.start_chord = Some((b.x - a.x).hypot(b.y - a.y));
+        }
+        self.pending = false;
+    }
+
+    /// The arc `a` → `b` leaving `a` at `start_vel` and arriving at velocity `end_vel` (with the
+    /// length of the chord after `b`), as path points after `a` up to and including `b`; returns
+    /// the velocity it arrives with. An end without a velocity (the stroke's first point, the
+    /// newest one) is natural: it bends as the other end does, not straight along the chord,
+    /// which put a slight S into the first arc.
+    fn arc(&self, a: StrokePoint, b: StrokePoint, end_vel: Option<((f64, f64), f64)>, out: &mut Vec<StrokePoint>) -> (f64, f64) {
+        let (dx, dy) = (b.x - a.x, b.y - a.y);
+        let len = dx.hypot(dy);
+        let h = len.sqrt();
+        // Bézier handles: a third of each end's derivative over this knot interval, capped by the
+        // shorter chord at that end (this one, or its neighbour).
+        let handle = |v: (f64, f64), other: Option<f64>| {
+            let (x, y) = (v.0 * h / 3.0, v.1 * h / 3.0);
+            let m = x.hypot(y);
+            let cap = other.map_or(len, |o| len.min(o)) * MAX_HANDLE_PER_CHORD / 3.0;
+            if m > cap && m.is_finite() { (x * cap / m, y * cap / m) } else { (x, y) }
+        };
+        // A natural end's derivative is (3·chord − m)/2, m the other end's, so the curve's second
+        // derivative is zero there: as handles (a third of each), (chord − other handle)/2.
+        let natural = |other: (f64, f64)| ((dx - other.0) / 2.0, (dy - other.1) / 2.0);
+        let (s, e) = match (self.start_vel.map(|v| handle(v, self.start_chord)), end_vel.map(|(v, next)| handle(v, Some(next)))) {
+            (Some(s), Some(e)) => (s, e),
+            (Some(s), None) => (s, natural(s)),
+            (None, Some(e)) => (natural(e), e),
+            (None, None) => ((dx / 3.0, dy / 3.0), (dx / 3.0, dy / 3.0)),
+        };
+        let c1 = (a.x + s.0, a.y + s.1);
+        let c2 = (b.x - e.0, b.y - e.1);
+        // How far the handles sit off the chord: straight input stays a single straight piece.
+        let off = |c: (f64, f64)| ((c.0 - a.x) * dy - (c.1 - a.y) * dx).abs() / len;
+        let bend = off(c1).max(off(c2));
+        let reach = s.0.hypot(s.1) + (c2.0 - c1.0).hypot(c2.1 - c1.1) + e.0.hypot(e.1);
+        let n = ((reach / CURVE_STEP_PX).ceil() as usize).clamp(1, MAX_CURVE_STEPS);
+        let arrive = (e.0 * 3.0 / h, e.1 * 3.0 / h);
+        if bend.is_nan() || bend <= 0.05 || n == 1 {
+            out.push(b);
+            return arrive;
+        }
+        for i in 1..n {
+            let f = i as f64 / n as f64;
+            let g = 1.0 - f;
+            let (w0, w1, w2, w3) = (g * g * g, 3.0 * g * g * f, 3.0 * g * f * f, f * f * f);
+            // Only the position follows the arc; pose and time run evenly from `a` to `b`, barrel
+            // rotation the shorter way round (as `pull` turns it), not back through 180° at 0°/360°.
+            let x = w0 * a.x + w1 * c1.0 + w2 * c2.0 + w3 * b.x;
+            let y = w0 * a.y + w1 * c1.1 + w2 * c2.1 + w3 * b.y;
+            let dr = (b.rotation - a.rotation + 540.0).rem_euclid(360.0) - 180.0;
+            let rotation = (a.rotation + dr * f as f32).rem_euclid(360.0);
+            out.push(StrokePoint { x, y, rotation, ..lerp_pt(&a, &b, f) });
+        }
+        out.push(b);
+        arrive
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -734,6 +1056,9 @@ pub fn apply_pose(b: &BrushSettings, mut p: StrokePoint) -> StrokePoint {
 #[derive(Clone, Debug)]
 pub struct DabGenerator {
     smoother: Smoother,
+    curve: Option<CornerCurve>,
+    curve_buf: Vec<StrokePoint>,
+    last_input: Option<(f64, f64)>,
     walker: PathWalker,
     dual_walker: Option<PathWalker>,
     builder: DabBuilder,
@@ -762,8 +1087,13 @@ impl DabGenerator {
         if brush.aliased && brush.size * brush.spacing.max(0.01) <= 1.0 {
             walker = walker.pixel_grid(f64::from(crate::render::grid_center(0.0, 0.0, brush.size).0));
         }
+        let smoother = Smoother::new(&brush.smoothing, zoom);
         Self {
-            smoother: Smoother::new(&brush.smoothing, zoom),
+            curve: (brush.smoothing.enabled && !(smoother.active() && brush.smoothing.pulled_string))
+                .then(|| CornerCurve::new(interval.map(|iv| iv * MAX_AIRBRUSH_DABS_PER_SEGMENT as f64), smoother.active())),
+            curve_buf: Vec::new(),
+            last_input: None,
+            smoother,
             walker,
             dual_walker: dual_on.then(|| PathWalker::new(None)),
             builder: DabBuilder::new(&brush),
@@ -793,12 +1123,49 @@ impl DabGenerator {
         }
     }
 
+    /// Feed one input point, from a pen (`pen`) or a mouse, through the smoother and then the
+    /// [`CornerCurve`].
+    fn smooth(&mut self, p: StrokePoint, pen: bool, sm: &mut Vec<StrokePoint>) {
+        let Some(curve) = self.curve.as_mut() else {
+            self.smoother.push_sample(p, pen, sm);
+            return;
+        };
+        let mut cv = std::mem::take(&mut self.curve_buf);
+        cv.clear();
+        self.smoother.push_sample(p, pen, &mut cv);
+        for &q in &cv {
+            curve.push(q, sm);
+        }
+        self.curve_buf = cv;
+        // A held pointer draws the arc that waits for the next point, as a repeated point does
+        // when the curve sees the pointer's own samples, also when the smoother has no step to
+        // add (a tool without a tail preview would otherwise show it only on release).
+        let held = self.last_input.replace((p.x, p.y)) == Some((p.x, p.y));
+        if held && p.x.is_finite() && p.y.is_finite() {
+            curve.finish(sm);
+        }
+    }
+
+    /// The end of the stroke for the smoother and then the [`CornerCurve`].
+    fn finish_smoothing(&mut self, sm: &mut Vec<StrokePoint>) {
+        let Some(curve) = self.curve.as_mut() else {
+            self.smoother.finish(sm);
+            return;
+        };
+        let mut cv = Vec::new();
+        self.smoother.finish(&mut cv);
+        for q in cv {
+            curve.push(q, sm);
+        }
+        curve.finish(sm);
+    }
+
     /// Feed input points; appends the new primary and dual dabs.
     pub fn push(&mut self, pts: &[StrokePoint], dabs: &mut Vec<Dab>, dual: &mut Vec<Dab>) {
         let mut sm = std::mem::take(&mut self.scratch);
         sm.clear();
         for p in pts {
-            self.smoother.push(*p, &mut sm);
+            self.smooth(*p, p.pressure_present, &mut sm);
         }
         self.walk(&sm, dabs, dual);
         self.scratch = sm;
@@ -807,7 +1174,7 @@ impl DabGenerator {
     /// End of stroke.
     pub fn finish(&mut self, dabs: &mut Vec<Dab>, dual: &mut Vec<Dab>) {
         let mut sm = Vec::new();
-        self.smoother.finish(&mut sm);
+        self.finish_smoothing(&mut sm);
         self.walk(&sm, dabs, dual);
         let mut steps = Vec::new();
         self.walker.finish(&mut |s| steps.push(s));
@@ -858,3 +1225,10 @@ mod walker_budget_tests {
         assert_eq!(steps.get(), before + 1);
     }
 }
+
+#[cfg(test)]
+#[path = "smoothing_lag_tests.rs"]
+mod smoothing_lag_tests;
+#[cfg(test)]
+#[path = "smoothing_long_stroke_lag_tests.rs"]
+mod smoothing_long_stroke_lag_tests;

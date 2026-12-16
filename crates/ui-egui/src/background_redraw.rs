@@ -207,7 +207,7 @@ pub(crate) fn start(
     fallback: Option<String>,
 ) {
     let all = blocks(doc.bounds());
-    let display_key = display.as_deref().map_or(0, |d| d.texture_key);
+    let display_key = display.as_deref().map_or(0, |d| d.texture_key) ^ crate::canvas::ink_preview_key(&doc);
     // Taken again when a running redraw continues: the edit (or Memory Usage) may have changed it.
     let cap = keep_cap(app, doc.id);
     app.kept.trim(cap);

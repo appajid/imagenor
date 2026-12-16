@@ -540,7 +540,7 @@ mod tests {
         tool_event(&mut app, ToolEvent::Up { x: 100.0, y: 40.0 }, m);
         let p = app.session.journal.iter().rev().find(|(id, _)| id == "paint.stroke").map(|(_, p)| p.clone()).unwrap();
         assert_eq!(p["erase"], json!(true));
-        assert_eq!(p["points"][0], json!([10.0, 40.0, 0.4f32 as f64]), "pressure reaches the erasing stroke");
+        assert_eq!(p["points"][0], json!([10.0, 40.0, 0.4f32 as f64, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0]), "pressure reaches the erasing stroke");
         // On the Background the erasing stroke paints the background colour (#76).
         let st = app.session.active().unwrap();
         assert_eq!(st.doc.layers[0].surface().unwrap().rgba(50, 40), [1.0, 1.0, 1.0, 1.0]);

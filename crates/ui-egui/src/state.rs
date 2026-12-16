@@ -665,6 +665,8 @@ pub struct ToolOptions {
     /// "ltr" or "rtl" (TYPE-218-2).
     pub type_direction: String,
     /// Clone Stamp / Healing Brush.
+    /// Clone Stamp compositing mode, including native Behind.
+    pub clone_mode: String,
     pub clone_aligned: bool,
     /// Pattern Stamp: lock the tile origin in document space across strokes.
     pub pattern_stamp_aligned: bool,
@@ -749,6 +751,9 @@ pub struct ToolOptions {
     pub move_target: String,
     #[serde(default)]
     pub move_show_transform: bool,
+    /// Path Selection chooses all layers or only selected layers; Reset Tool keeps this choice.
+    #[serde(default = "yes")]
+    pub path_select_all_layers: bool,
     /// Crop options bar: aspect ratio ("" = Ratio/unconstrained, "w:h", or "original") and
     /// Delete Cropped Pixels.
     #[serde(default)]
@@ -974,6 +979,7 @@ impl Default for ToolOptions {
             type_align: "left".into(),
             type_style_defaults: serde_json::Map::new(),
             type_direction: "auto".into(),
+            clone_mode: "Normal".into(),
             clone_aligned: true,
             pattern_stamp_aligned: true,
             pattern_stamp_impressionist: false,
@@ -1017,6 +1023,7 @@ impl Default for ToolOptions {
             move_auto_select: true,
             move_target: default_move_target(),
             move_show_transform: false,
+            path_select_all_layers: true,
             crop_ratio: String::new(),
             crop_custom_ratio_width: 0.0,
             crop_custom_ratio_height: 0.0,
@@ -1173,6 +1180,14 @@ pub struct BoxResize {
 }
 
 /// In-progress inline type editing (Type tool). Offsets are character indices.
+/// Plain clipboard text and its resolved character runs, transient within this app instance.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StyledTextClipboard {
+    pub text: String,
+    /// Lengths in characters, matching type.edit rather than the document's UTF-8 byte runs.
+    pub runs: Vec<(usize, imagenor_doc::text::CharStyle)>,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TextEdit {
     pub layer: u64,
@@ -1380,6 +1395,8 @@ pub struct UiState {
     /// Inline type editing session, if any.
     #[serde(default)]
     pub text_edit: Option<TextEdit>,
+    #[serde(skip)]
+    pub styled_text_clipboard: Option<StyledTextClipboard>,
     /// Clock time in seconds when type cursor blink was last reset (e.g. on keypress/caret move).
     #[serde(skip)]
     pub caret_blink_time: f64,
@@ -1618,6 +1635,16 @@ pub struct UiState {
     #[serde(default)]
     pub camera_raw_scope: CameraRawScopeState,
     #[serde(default)]
+    pub(crate) camera_raw_previous: Option<imagenor_algo::camera_raw::CameraRaw>,
+    #[serde(default)]
+    pub(crate) camera_raw_copied: Option<crate::camera_raw_workspace::Copied>,
+    #[serde(default)]
+    pub(crate) camera_raw_save_options: imagenor_engine::raw_save_options::SaveImagesOptions,
+    #[serde(default)]
+    pub(crate) camera_raw_last_open: Option<serde_json::Value>,
+    #[serde(default)]
+    pub(crate) camera_raw_save_result: Option<serde_json::Value>,
+    #[serde(default)]
     pub camera_raw_preview: CameraRawPreviewState,
 }
 
@@ -1630,6 +1657,7 @@ impl Default for UiState {
             recent_files: Vec::new(),
             recent_fonts: Vec::new(),
             text_edit: None,
+            styled_text_clipboard: None,
             caret_blink_time: 0.0,
             text_edit_return_tool: None,
             type_transform: None,
@@ -1714,6 +1742,11 @@ impl Default for UiState {
             slow_refresh_noticed: Vec::new(),
             chrome: Default::default(),
             camera_raw_scope: Default::default(),
+            camera_raw_previous: None,
+            camera_raw_copied: None,
+            camera_raw_save_options: Default::default(),
+            camera_raw_last_open: None,
+            camera_raw_save_result: None,
             camera_raw_preview: Default::default(),
         }
     }

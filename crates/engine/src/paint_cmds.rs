@@ -69,7 +69,14 @@ fn bucket(s: &mut Session, p: &Value) -> Result<Value> {
         None
     };
     // A foreground picked as CMYK fills a CMYK document with the picked inks (#4196).
-    let inks = s.tools.picked_cmyk([c[0], c[1], c[2]]).filter(|_| c[3] >= 1.0 && pattern.is_none());
+    let inks = if source != "foreground" {
+        None
+    } else if p.get("color").is_none_or(Value::is_null) {
+        s.tools.picked_role_cmyk(0)
+    } else {
+        s.tools.matching_cmyk([c[0], c[1], c[2]])
+    }
+    .filter(|_| c[3] >= 1.0 && pattern.is_none());
     let filled = s.edit("Paint Bucket", |doc, active| {
         let area = doc.bounds();
         let sel = doc.selection.clone();
@@ -356,6 +363,38 @@ mod tests {
         assert_eq!(px(&s, 5, 5), vec![0.0, 0.0, 1.0, 1.0]);
     }
 
+    #[test]
+    fn bucket_null_color_uses_native_foreground_inks() {
+        for depth in [8, 16, 32] {
+            let cyan = [1.0f32, 0.0, 0.0, 0.0];
+            let mut s = crate::Session::new();
+            s.execute("file.new", json!({"width": 10, "height": 10, "mode": "cmyk", "depth": depth, "background": "transparent"})).unwrap();
+
+            let rgb = imagenor_color::convert::cmyk_to_rgb(cyan).map(|c| c.clamp(0.0, 1.0));
+            s.execute(
+                "tools.setColors",
+                json!({
+                    "foreground": rgb,
+                    "foregroundCmyk": cyan
+                }),
+            )
+            .unwrap();
+
+            let result = s.execute("paint.bucket", json!({"x": 2, "y": 2, "color": null, "antiAlias": false})).unwrap();
+
+            assert_eq!(result["filled"], true);
+
+            let st = s.active().unwrap();
+            let surface = st.doc.layer(st.active_layer.unwrap()).unwrap().surface().unwrap();
+            let inks: Vec<f32> = surface.read_region(Rect::new(5, 5, 6, 6)).into_iter().take(4).collect();
+
+            assert_eq!(inks.len(), 4);
+            assert!(
+                inks.iter().zip(cyan).all(|(&value, expected)| (value - expected).abs() < 0.02),
+                "Paint Bucket must retain the original CMYK inks: {inks:?}"
+            );
+        }
+    }
     /// #4196: the Paint Bucket and Edit > Stroke write a CMYK pick as its inks into a CMYK document,
     /// not as its sRGB stand-in converted back (100/0/0/0 cyan would come out as about 100/28/0/17).
     #[test]

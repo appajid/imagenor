@@ -115,7 +115,7 @@ fn is_selection_tool(tool: Tool) -> bool {
 /// Put `tool`'s fields of `o` back to their defaults.
 pub fn reset_options(o: &mut ToolOptions, tool: Tool) {
     let keys = option_keys(tool);
-    if keys.is_empty() {
+    if keys.is_empty() || tool == Tool::PathSelection {
         return;
     }
     let (Ok(Value::Object(mut cur)), Ok(Value::Object(d))) = (serde_json::to_value(&*o), serde_json::to_value(ToolOptions::default())) else {
@@ -196,11 +196,11 @@ pub fn option_keys(tool: Tool) -> &'static [&'static str] {
         }
         Tool::Zoom => reset!(zoom_scrubby),
         Tool::SpotHealing => reset!(spot_type),
-        Tool::Healing => reset!(clone_aligned, clone_sample),
+        Tool::Healing => reset!(clone_mode, clone_aligned, clone_sample),
         Tool::Patch => reset!(patch_mode, patch_content_aware, patch_structure, patch_color),
         Tool::ContentAwareMove => reset!(cam_mode, cam_structure, cam_color, cam_transform_on_drop),
         Tool::RedEye => reset!(red_eye_pupil_size, red_eye_darken),
-        Tool::CloneStamp => reset!(clone_aligned, clone_sample),
+        Tool::CloneStamp => reset!(clone_mode, clone_aligned, clone_sample),
         Tool::PatternStamp => reset!(pattern_stamp_aligned, pattern_stamp_impressionist, pattern_stamp_scale, pattern_stamp_angle),
         Tool::Blur | Tool::Sharpen => reset!(strength, protect_detail),
         Tool::Smudge => reset!(strength, finger_painting),
@@ -213,6 +213,7 @@ pub fn option_keys(tool: Tool) -> &'static [&'static str] {
         Tool::Rectangle | Tool::EllipseShape | Tool::Triangle | Tool::Polygon | Tool::Line | Tool::CustomShape => {
             reset!(vector_mode, shape_fill, stroke_width, shape_stroke, corner_radius, polygon_sides, line_weight)
         }
+        Tool::PathSelection => reset!(path_select_all_layers),
         Tool::ColorSampler
         | Tool::Ruler
         | Tool::Note
@@ -221,7 +222,6 @@ pub fn option_keys(tool: Tool) -> &'static [&'static str] {
         | Tool::Hand
         | Tool::RotateView
         | Tool::HistoryBrush
-        | Tool::PathSelection
         | Tool::DirectSelection
         | Tool::SliceSelect
         | Tool::AddAnchorPoint

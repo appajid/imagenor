@@ -42,6 +42,65 @@ impl AuthorizedWorkspace {
         Ok(Self { read: open_root(read_root, "read")?, write: open_root(write_root, "write")? })
     }
 
+    /// Registers the fonts in the `Document Fonts` folder beside the file `path` names and returns
+    /// their families, sorted (#5464). The folder and its fonts are read through a capability for
+    /// the file's own folder, opened through the root that holds the file, never through a
+    /// pathname: a root link retargeted after launch grants nothing new, and the folder and its
+    /// fonts resolve only inside the document's folder, as the app's open does.
+    pub fn activate_document_fonts(&self, path: &str) -> Vec<String> {
+        use imagenor_engine::document_fonts as fonts;
+        let Some(root) = self.read.as_ref() else {
+            return Vec::new();
+        };
+        let Ok(relative) = request_path(path, self.read.as_ref()) else {
+            return Vec::new();
+        };
+        if root.dir.metadata(&relative).is_err() {
+            return Vec::new();
+        }
+        let parent = relative.parent().unwrap_or(Path::new(""));
+        let base = if parent.as_os_str().is_empty() { root.dir.try_clone() } else { root.dir.open_dir(parent) };
+        let Ok(base) = base else {
+            return Vec::new();
+        };
+        let folder = Path::new(fonts::FOLDER);
+        let Ok(entries) = base.read_dir(folder) else {
+            return Vec::new();
+        };
+        let mut files: Vec<_> = entries
+            .take(fonts::MAX_SCAN_ENTRIES)
+            .filter_map(|e| Some(e.ok()?.file_name()))
+            .filter(|name| fonts::is_font_file(Path::new(name)))
+            .filter_map(|name| Some((base.metadata(folder.join(&name)).ok().filter(|m| m.is_file())?, name)))
+            .collect();
+        files.sort_by(|a, b| a.1.cmp(&b.1));
+        // Links to one font are read once and take one place in the quota, as the app's open
+        // dedups the paths they resolve to.
+        #[cfg(unix)]
+        {
+            use cap_std::fs::MetadataExt;
+            let mut seen = std::collections::HashSet::new();
+            files.retain(|(m, _)| seen.insert((m.dev(), m.ino())));
+        }
+        files.truncate(fonts::MAX_FILES);
+        let mut bytes_left = fonts::MAX_TOTAL_BYTES;
+        files.retain(|(metadata, _)| {
+            if metadata.len() > fonts::MAX_FILE_BYTES || metadata.len() > bytes_left {
+                return false;
+            }
+            bytes_left -= metadata.len();
+            true
+        });
+        let families = files
+            .iter()
+            .flat_map(|(metadata, name)| {
+                let key = root.path.join(parent).join(folder).join(name);
+                fonts::register(key, font_stamp(metadata), || read_font_in(&base, &folder.join(name), font_stamp(metadata)))
+            })
+            .collect();
+        fonts::sorted(families)
+    }
+
     /// Read one regular file below the configured read root.
     pub fn read(&self, path: &str) -> Result<Vec<u8>, AutomationError> {
         let relative = request_path(path, self.read.as_ref())?;
@@ -124,6 +183,39 @@ impl AuthorizedWorkspace {
     }
 }
 
+/// The file a document font's metadata describes, so a font replaced under the same name is read
+/// again rather than taken from the session's registrations.
+fn font_stamp(metadata: &cap_std::fs::Metadata) -> imagenor_engine::document_fonts::Stamp {
+    #[cfg(unix)]
+    let id = {
+        use cap_std::fs::MetadataExt;
+        Some((metadata.dev(), metadata.ino()))
+    };
+    #[cfg(not(unix))]
+    let id = None;
+    imagenor_engine::document_fonts::Stamp::new(metadata.len(), metadata.modified().ok().map(|t| t.into_std()), id)
+}
+
+/// One regular font file at `path` below `dir`, if it is no larger than a document font may be.
+/// The open does not wait on a FIFO or device that has no writer; the regular-file check on the
+/// opened handle then refuses it.
+fn read_font_in(dir: &Dir, path: &Path, expected: imagenor_engine::document_fonts::Stamp) -> Option<Vec<u8>> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use cap_std::fs::OpenOptionsExt;
+        options.custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32);
+    }
+    let mut file = dir.open_with(path, &options).ok()?;
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() || font_stamp(&metadata) != expected || metadata.len() > imagenor_engine::document_fonts::MAX_FILE_BYTES {
+        return None;
+    }
+    let bytes = read_to_observed_length(&mut file, metadata.len()).ok()?;
+    (font_stamp(&file.metadata().ok()?) == expected).then_some(bytes)
+}
+
 fn read_to_observed_length(reader: &mut impl Read, observed_length: u64) -> Result<Vec<u8>, AutomationError> {
     // Do not reserve from a potentially stale or attacker-controlled metadata length. Read in
     // chunks, and reject growth beyond the length observed on the opened file before appending.
@@ -172,7 +264,9 @@ fn open_root(path: Option<&Path>, authority: &str) -> Result<Option<RootCapabili
 /// resolved on the filesystem; the held directory handle still does all the opening, so
 /// links cannot escape the root.
 fn request_path(raw: &str, root: Option<&RootCapability>) -> Result<PathBuf, AutomationError> {
-    let Some(root) = root.filter(|_| Path::new(raw).is_absolute()) else { return relative_path(raw) };
+    let Some(root) = root.filter(|_| Path::new(raw).is_absolute()) else {
+        return relative_path(raw);
+    };
     let mut request = Path::new(raw).components();
     for want in root.path.components() {
         let same = match (request.next(), want) {
@@ -385,7 +479,9 @@ fn preference_uses_ambient_filesystem(path: &str) -> bool {
     // The engine skips empty segments (`.scriptEvents.enabled` sets `scriptEvents.enabled`), so
     // judge the first non-empty one; no segment at all is the whole-preferences update.
     let mut segments = path.split('.').filter(|segment| !segment.is_empty());
-    let Some(section) = segments.next() else { return true };
+    let Some(section) = segments.next() else {
+        return true;
+    };
     // File Handling's LUT folder (#6558) is listed from disk; the rest of that section is not.
     matches!(section, "colorSettings" | "scriptEvents" | "historyLog" | "plugIns" | "scratchDisks")
         || (section == "fileHandling" && segments.next().is_none_or(|key| key == "lutFolder"))
@@ -411,7 +507,7 @@ fn command_uses_ambient_path(id: &str, params: &Value) -> bool {
         "edit.keyboardShortcuts" => {
             params.get("path").is_some() || ["importKys", "exportKys", "summarize"].iter().any(|k| params.get(*k).and_then(|v| v.get("path")).is_some())
         }
-        "plugin.reload" => true,
+        "plugin.reload" | "edit.importProfile" => true,
         _ => false,
     }
 }
@@ -946,6 +1042,7 @@ mod tests {
                 | "path.list"
                 | "path.info"
                 | "path.set"
+                | "path.toShape" // Inline/document vector geometry; no host path is accepted.
                 | "path.transform"
                 | "path.moveAnchors"
                 | "path.moveHandle"
@@ -1065,5 +1162,15 @@ mod tests {
         assert!(workspace.read(&target.to_string_lossy()).is_err(), "not under the read root");
         let none = AuthorizedWorkspace::default();
         assert!(none.read(&target.to_string_lossy()).is_err());
+    }
+}
+
+#[cfg(test)]
+mod icc_import_policy_tests {
+    #[test]
+    fn importing_profiles_always_writes_outside_document_capability() {
+        for p in [serde_json::json!({}), serde_json::json!({"path":"outside.icc"}), serde_json::json!({"data":"AA=="})] {
+            assert!(super::authorize_engine_command("edit.importProfile", &p).is_err());
+        }
     }
 }

@@ -341,10 +341,6 @@ pub fn web_document(doc: &Document, p: &Value, st: &WebSettings) -> Result<(Docu
     if mode != imagenor_color::ColorMode::Rgb {
         tmp.execute("image.mode.rgb", json!({}))?;
     }
-    if st.convert_to_srgb && doc.icc_profile.is_some() {
-        // Documents without a profile are treated as sRGB already.
-        tmp.execute("edit.convertToProfile", json!({"profile": "srgb", "intent": "perceptual"}))?;
-    }
     let (w0, h0) = (f64::from(doc.size.width), f64::from(doc.size.height));
     let pct = p.get("percent").and_then(Value::as_f64).filter(|v| *v > 0.0);
     let w = p.get("width").and_then(Value::as_f64).filter(|v| *v > 0.0);
@@ -357,12 +353,74 @@ pub fn web_document(doc: &Document, p: &Value, st: &WebSettings) -> Result<(Docu
         _ => (w0, h0),
     };
     let (nw, nh) = (nw.round().max(1.0), nh.round().max(1.0));
-    if (nw - w0).abs() >= 1.0 || (nh - h0).abs() >= 1.0 {
+    let resized = (nw - w0).abs() >= 1.0 || (nh - h0).abs() >= 1.0;
+    if st.convert_to_srgb && doc.icc_profile.is_some() {
+        if !resized && flattens_before_srgb(doc) {
+            tmp.edit("Flatten for export", |d, active| {
+                let format = d.pixel_format();
+                let surface = crate::file_cmds::flattened_checked(d, format, "file.export.saveForWebLegacy")?;
+                let mut flat = imagenor_doc::Layer::raster("Background", format);
+                *crate::pixels_mut(&mut flat)? = surface;
+                *active = Some(flat.id);
+                d.layers = vec![flat];
+                Ok(())
+            })?;
+        }
+        tmp.execute("edit.convertToProfile", json!({"profile": "srgb", "intent": "perceptual"}))?;
+    }
+    if resized {
         let resample = p.get("resample").and_then(Value::as_str).unwrap_or("bicubic");
         tmp.execute("image.imageSize", json!({"width": nw, "height": nh, "resample": resample}))?;
     }
     let out = (*tmp.active().ok_or(EngineError::NoDocument)?.doc).clone();
     Ok((out, nw / w0, nh / h0))
+}
+
+/// The narrow original-size RGB/8 Adobe-compatible path from upstream #14312.
+pub(crate) fn flattens_before_srgb(doc: &Document) -> bool {
+    if doc.mode != imagenor_color::ColorMode::Rgb || doc.depth != imagenor_color::SampleType::U8 {
+        return false;
+    }
+    // The layer check first: it is cheap, and the profile comparison samples a colour grid.
+    if !plain_layers(&doc.layers, 0) {
+        return false;
+    }
+    let Some(profile) = doc.icc_profile.as_deref().and_then(|b| imagenor_cms::Profile::parse(b).ok()) else {
+        return false;
+    };
+    profile.same_colors(imagenor_cms::Builtin::AdobeRgbCompat.profile())
+}
+
+/// Whether every visible layer (hidden ones and the contents of hidden groups do not render) is
+/// a pixel layer or a group that blends Normal (a group may pass through) with no active effects,
+/// no active Blend If, no excluded channels and default Advanced Blending. Adjustment, fill,
+/// text, shape and smart object layers (with their smart filters), artboards, frames (Frame Tool
+/// frames and imported frames with a frame stroke) and video layers were not measured, so they
+/// keep the per-layer conversion.
+fn plain_layers(layers: &[imagenor_doc::Layer], depth: usize) -> bool {
+    use imagenor_doc::{BlendMode, LayerContent};
+    if depth > imagenor_doc::MAX_GROUP_DEPTH {
+        return false;
+    }
+    layers.iter().filter(|l| l.visible).all(|l| {
+        let blend_ok = match l.children() {
+            Some(_) => matches!(l.blend, BlendMode::Normal | BlendMode::PassThrough),
+            None => l.blend == BlendMode::Normal,
+        };
+        blend_ok
+            && match &l.content {
+                LayerContent::Raster(_) => true,
+                // An artboard paints its own background and clips; an imported frame draws its stroke.
+                LayerContent::Group(g) => g.artboard.is_none(),
+                _ => false,
+            }
+            && l.video.is_none()
+            && !imagenor_compose::effects::has_effects(l)
+            && !imagenor_compose::blend_if_active(l, imagenor_color::ColorMode::Rgb)
+            && l.excluded_channels == 0
+            && l.advanced.is_default()
+            && l.children().is_none_or(|kids| plain_layers(kids, depth + 1))
+    })
 }
 
 /// An optimised image.
@@ -423,6 +481,11 @@ fn web_warnings(st: &WebSettings, exif: Option<&[u8]>, dpi: f32) -> Vec<String> 
         .collect()
 }
 
+enum WebOutput {
+    Standard,
+    QuickExport { linear_jpeg_input: bool },
+}
+
 /// Optimises `rect` of `px` (straight RGBA, `bw` wide) with `st`. `preview` also returns what
 /// the file looks like (the dialog's panes); exports skip it.
 #[allow(clippy::too_many_arguments)]
@@ -436,6 +499,22 @@ pub fn optimize(
     xmp: Option<&str>,
     dpi: f32,
     preview: bool,
+) -> Result<Optimized> {
+    optimize_for_output(px, bw, rect, st, icc, exif, xmp, dpi, preview, WebOutput::Standard)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn optimize_for_output(
+    px: &[[f32; 4]],
+    bw: usize,
+    rect: Rect,
+    st: &WebSettings,
+    icc: Option<&[u8]>,
+    exif: Option<&[u8]>,
+    xmp: Option<&str>,
+    dpi: f32,
+    preview: bool,
+    output: WebOutput,
 ) -> Result<Optimized> {
     if bw == 0 || rect.x0 < 0 || rect.y0 < 0 || rect.is_empty() || rect.x1 as usize > bw || (rect.y1 as usize).checked_mul(bw).is_none_or(|end| end > px.len())
     {
@@ -471,16 +550,25 @@ pub fn optimize(
             }
             let layout = if alpha { imagenor_codecs::ChannelLayout::Rgba } else { imagenor_codecs::ChannelLayout::Rgb };
             let meta = imagenor_codecs::Metadata { dpi: Some((dpi, dpi)), xmp: xmp.map(str::to_string), ..Default::default() };
+            let icc = icc.filter(|_| st.embed_icc);
             let img = imagenor_codecs::Image::from_u8(ww, hh, layout, data).map_err(e)?.with_icc(icc.map(<[u8]>::to_vec)).with_meta(meta);
-            let opts =
-                imagenor_codecs::EncodeOptions { png_interlaced: st.interlaced, embed_icc: icc.is_some(), embed_metadata: xmp.is_some(), ..Default::default() };
+            let opts = imagenor_codecs::EncodeOptions {
+                png_interlaced: st.interlaced,
+                embed_icc: icc.is_some(),
+                embed_metadata: matches!(output, WebOutput::QuickExport { .. }) || xmp.is_some(),
+                ..Default::default()
+            };
             (imagenor_codecs::encode(&img, imagenor_codecs::Format::Png, &opts).map_err(e)?, None)
         }
         WebFormat::Jpeg => {
             let mut rgb = Vec::with_capacity(w * h * 3);
             for p in region() {
-                let q = over(p);
-                rgb.extend_from_slice(&[to8(q[0]), to8(q[1]), to8(q[2])]);
+                let [r, g, b, _] = over(p);
+                let mut channels = [r, g, b];
+                if matches!(output, WebOutput::QuickExport { linear_jpeg_input: true }) {
+                    channels = channels.map(imagenor_color::convert::linear_to_srgb);
+                }
+                rgb.extend_from_slice(&channels.map(to8));
             }
             // Save for Web's 0–100 quality → encoder 1–100.
             let q = st.quality.max(1);
@@ -889,14 +977,25 @@ fn save_for_web_impl(s: &mut Session, p: &Value, write: &mut dyn FnMut(&str, &[u
     }
     // Direct platform calls must export the moved selection as it appears on the canvas,
     // just as Session::execute does before dispatching the native command.
-    crate::float_cmds::before_command(s, cmd)?;
     let st = WebSettings::from_params(p, cmd)?;
-    let d = s.active().ok_or(EngineError::NoDocument)?;
-    let doc = d.doc.clone();
+    let working = {
+        let doc = &s.active().ok_or(EngineError::NoDocument)?.doc;
+        if st.embed_icc && !st.convert_to_srgb && doc.icc_profile.is_none() && doc.mode == imagenor_doc::ColorMode::Rgb {
+            Some(crate::color_cmds::export_working_profile(s, doc.mode)?.to_bytes())
+        } else {
+            None
+        }
+    };
+    crate::float_cmds::before_command(s, cmd)?;
+    let mut doc = s.active().ok_or(EngineError::NoDocument)?.doc.clone();
+    if let Some(profile) = working {
+        std::sync::Arc::make_mut(&mut doc).icc_profile = Some(profile);
+    }
     let (wdoc, sx, sy) = web_document(&doc, p, &st)?;
     let buf = imagenor_compose::flatten(&wdoc);
     let bw = wdoc.size.width as usize;
-    let icc = wdoc.icc_profile.as_deref().map(|v| v.as_slice());
+    let srgb = (st.embed_icc && wdoc.icc_profile.is_none()).then(|| imagenor_cms::Builtin::Srgb.profile().to_bytes());
+    let icc = wdoc.icc_profile.as_deref().map(|v| v.as_slice()).or_else(|| srgb.as_deref().map(|v| v.as_slice()));
     let xmp = web_xmp(&doc, st.metadata);
     let exif = web_exif(&doc, st.metadata);
     let dpi = wdoc.resolution_dpi;
@@ -1027,6 +1126,7 @@ fn export_preferences(s: &mut Session, p: &Value) -> Result<Value> {
     let mut values = serde_json::Map::new();
     for (k, key) in [
         ("quickExportFormat", "export.quickExportFormat"),
+        ("pngTransparency", "export.pngTransparency"),
         ("quickExportLocation", "export.quickExportLocation"),
         ("jpegQuality", "export.jpegQuality"),
         ("webpLossless", "export.webpLossless"),
@@ -1115,8 +1215,12 @@ fn quick_export(s: &mut Session, p: &Value) -> Result<Value> {
             "copyright"
         }),
     );
+    // The pinned JPEG decoder misreads separate optimized baseline scans, including
+    // uniform 4:4:4 gray. Standard tables preserve samples and make Quick Export
+    // files reopen correctly; this affects compression size, not image quality.
+    o.insert("optimized".into(), json!(false));
     o.insert("convertToSrgb".into(), json!(prefs.convert_to_srgb));
-    o.insert("transparency".into(), json!(true));
+    o.insert("transparency".into(), json!(fmt != "png" || prefs.png_transparency));
     o.insert("matte".into(), json!("#ffffff"));
     match fmt.as_str() {
         "jpg" => {
@@ -1130,7 +1234,10 @@ fn quick_export(s: &mut Session, p: &Value) -> Result<Value> {
             // WebP uses the regular exporter. Its optional quality is in the Photoshop-style
             // 0–12 save scale: invert that mapping so the codec receives the chosen 1–100.
             // Keeping quality absent preserves the historical lossless Quick Export behavior.
-            let (wdoc, _, _) = web_document(&doc, &json!({}), &WebSettings { convert_to_srgb: prefs.convert_to_srgb, ..Default::default() })?;
+            let (mut wdoc, _, _) = web_document(&doc, &json!({}), &WebSettings { convert_to_srgb: prefs.convert_to_srgb, ..Default::default() })?;
+            if !prefs.convert_to_srgb && doc.icc_profile.is_none() && doc.mode == imagenor_doc::ColorMode::Rgb {
+                wdoc.icc_profile = Some(crate::color_cmds::export_working_profile(s, doc.mode)?.to_bytes());
+            }
             let quality = if prefs.webp_lossless { None } else { Some((f64::from(prefs.webp_quality.clamp(1, 100)) - 1.0) * 12.0 / 99.0) };
             let warnings = crate::file_cmds::save_doc(&wdoc, &path, quality)?;
             crate::automate_cmds::fire_event(s, "export");
@@ -1143,10 +1250,27 @@ fn quick_export(s: &mut Session, p: &Value) -> Result<Value> {
     let q = Value::Object(o);
     let st = WebSettings::from_params(&q, cmd)?;
     let (wdoc, _, _) = web_document(&doc, &json!({}), &st)?;
-    let buf = imagenor_compose::flatten(&wdoc);
+    let mut buf = imagenor_compose::flatten(&wdoc);
+    let encode_linear_rgb =
+        st.convert_to_srgb && doc.mode == imagenor_color::ColorMode::Rgb && doc.depth == imagenor_color::SampleType::F32 && doc.icc_profile.is_none();
+    if fmt == "png" && encode_linear_rgb {
+        let matte = (!st.transparency).then(|| st.matte.unwrap_or([1.0, 1.0, 1.0]));
+        for [r, g, b, a] in &mut buf.px {
+            if let Some(m) = matte {
+                let coverage = a.clamp(0.0, 1.0);
+                *r = *r * coverage + m[0] * (1.0 - coverage);
+                *g = *g * coverage + m[1] * (1.0 - coverage);
+                *b = *b * coverage + m[2] * (1.0 - coverage);
+                *a = 1.0;
+            }
+            *r = imagenor_color::convert::linear_to_srgb(*r);
+            *g = imagenor_color::convert::linear_to_srgb(*g);
+            *b = imagenor_color::convert::linear_to_srgb(*b);
+        }
+    }
     let xmp = web_xmp(&doc, st.metadata);
     let exif = web_exif(&doc, st.metadata);
-    let opt = optimize(
+    let opt = optimize_for_output(
         &buf.px,
         wdoc.size.width as usize,
         wdoc.bounds(),
@@ -1156,6 +1280,7 @@ fn quick_export(s: &mut Session, p: &Value) -> Result<Value> {
         xmp.as_deref(),
         wdoc.resolution_dpi,
         false,
+        WebOutput::QuickExport { linear_jpeg_input: encode_linear_rgb },
     )?;
     write_file(&path, &opt.bytes)?;
     crate::automate_cmds::fire_event(s, "export");
@@ -1572,7 +1697,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Export Preferences…",
             &["File", "Export"],
             None,
-            r##"{"quickExportFormat":"png|jpg|gif|webp|exr"?,"quickExportLocation":"ask|sameFolder"?,"jpegQuality":1..100?,"webpLossless":bool?,"webpQuality":1..100?,"metadata":"none|copyright|all"?,"convertToSrgb":bool?} → {values}"##,
+            r##"{"quickExportFormat":"png|jpg|gif|webp|exr"?,"pngTransparency":bool? (false writes RGB over white),"quickExportLocation":"ask|sameFolder"?,"jpegQuality":1..100?,"webpLossless":bool?,"webpQuality":1..100?,"metadata":"none|copyright|all"?,"convertToSrgb":bool?} → {values}"##,
             |_| Ok(()),
             export_preferences
         ),
@@ -1600,3 +1725,23 @@ pub fn specs() -> Vec<CommandSpec> {
 #[cfg(test)]
 #[path = "web_cmds/tests.rs"]
 mod tests;
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "quick_export_color_tests.rs"]
+mod quick_export_color_tests;
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "quick_png_phys_tests.rs"]
+mod quick_png_phys_tests;
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "png_embed_icc_tests.rs"]
+mod png_embed_icc_tests;
+
+#[cfg(test)]
+#[path = "web_srgb_composite_backport_tests.rs"]
+mod web_srgb_composite_backport_tests;
+
+#[cfg(test)]
+#[path = "quick_png_transparency_tests.rs"]
+mod quick_png_transparency_tests;

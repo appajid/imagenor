@@ -1,0 +1,1 @@
+SVG resource guard, preflight, CSS cascade and rendering helpers adapted from storytold/craft-libs, MIT OR Apache-2.0. Native image decoding and ICC integration are Imagenor adaptations. Original license notices are retained here.

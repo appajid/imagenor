@@ -581,7 +581,24 @@ pub(crate) fn feather(m: &[f32], w: usize, h: usize, radius: f32) -> Vec<f32> {
     });
     // Columns, a strip of columns at a time.
     let rows = Rows { tmp: &tmp, gw, bh: b.h(), off: b.y0 - win.y0, gh };
-    let res = strips(gw, |c0, sw| kv.strip(&rows, c0, sw));
+    let res = strips(gw, |c0, sw| {
+        let mut strip = kv.strip(&rows, c0, sw);
+        if radius.is_finite() && radius <= 20.0 {
+            // Trim only newly spread sub-level coverage; original faint coverage survives.
+            const FRINGE: f32 = 0.96 / 255.0;
+            for (y, row) in strip.chunks_exact_mut(sw).enumerate() {
+                let start = (win.y0 + y) * w + win.x0 + c0;
+                if let Some(before) = m.get(start..start.saturating_add(sw)) {
+                    for (v, original) in row.iter_mut().zip(before) {
+                        if *original == 0.0 && *v < FRINGE {
+                            *v = 0.0;
+                        }
+                    }
+                }
+            }
+        }
+        strip
+    });
     drop(tmp);
     // Rounding residue of the sliding sums is not coverage.
     assemble(&res, win, w, h, 0.0, |v| if v.abs() < 1e-7 { 0.0 } else { v })
@@ -832,6 +849,42 @@ mod tests {
                 Kernel::Cos(_) => {}
                 _ => panic!("σ {sigma}: expected the sliding cosine kernel"),
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod priority_fringe_tests {
+    use super::*;
+    use crate::selection::{SelectionMode, combine, ellipse_surface, mask_from_surface};
+    use imagenor_geom::Rect;
+
+    #[test]
+    fn original_faint_coverage_survives_while_its_new_fringe_is_trimmed() {
+        let mut input = vec![0.0; 17 * 17];
+        let center = 8 * 17 + 8;
+        input[center] = 1.0 / 255.0;
+        let output = feather(&input, 17, 17, 2.0);
+        assert!(output[center] > 0.0);
+        assert_eq!(output[center + 1], 0.0);
+    }
+
+    #[test]
+    fn small_radius_feather_bounds_grow_monotonically() {
+        let canvas = Rect::new(0, 0, 120, 100);
+        let input = ellipse_surface(Rect::new(30, 30, 90, 70), canvas, true);
+        let input = mask_from_surface(Some(&input), canvas);
+        let mut radii: Vec<f32> = (2..=44).map(|n| n as f32 * 0.05).chain([1.99]).collect();
+        radii.sort_by(f32::total_cmp);
+        let mut previous = None;
+        for radius in radii {
+            let output = feather(&input, 120, 100, radius);
+            let selected = combine(None, &output, canvas, SelectionMode::Replace).unwrap();
+            let bounds = selected.content_bounds();
+            if let Some(before) = previous {
+                assert!(bounds.contains_rect(&before), "radius {radius}: {bounds:?} shrank from {before:?}");
+            }
+            previous = Some(bounds);
         }
     }
 }

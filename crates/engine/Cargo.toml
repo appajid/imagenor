@@ -67,3 +67,7 @@ imagenor-testkit = { workspace = true }
 wat = "1.228"
 # Synthetic multi-part EXR fixtures for the parts-commands tests.
 exr = { version = "1.73", default-features = false }
+
+# Bounded, nonblocking document font file reads.
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1", default-features = false, features = ["std", "fs"] }

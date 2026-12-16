@@ -7,6 +7,10 @@
 use imagenor_psd::atn;
 use imagenor_psd::descriptor::{Descriptor, ReferenceItem, Value};
 
+fn clean(s: &str) -> String {
+    s.chars().flat_map(char::escape_debug).collect()
+}
+
 fn summary(v: &Value) -> String {
     match v {
         Value::Integer(i) => i.to_string(),
@@ -15,7 +19,7 @@ fn summary(v: &Value) -> String {
         Value::Boolean(b) => b.to_string(),
         Value::Text(t) => format!("{:?}", t.to_string_lossy()),
         Value::Enumerated { type_id, value } => format!("{}.{}", String::from_utf8_lossy(type_id.as_bytes()), String::from_utf8_lossy(value.as_bytes())),
-        Value::Descriptor(d) | Value::GlobalObject(d) => format!("{{{}}}", keys(d)),
+        Value::Descriptor(d) | Value::GlobalObject(d) => format!("{{{}}}", clean(&keys(d))),
         Value::List(l) => format!("[{}]", l.iter().map(summary).collect::<Vec<_>>().join(", ")),
         Value::Reference(r) => format!("ref[{}]", r.iter().map(reference).collect::<Vec<_>>().join(" ")),
         other => format!("{other:?}").chars().take(40).collect(),
@@ -48,7 +52,7 @@ fn main() {
         let bytes = match std::fs::read(&path) {
             Ok(b) => b,
             Err(e) => {
-                eprintln!("{path}: {e}");
+                eprintln!("{}: {}", clean(&path), clean(&e.to_string()));
                 failed = true;
                 continue;
             }
@@ -59,21 +63,21 @@ fn main() {
                     "== {path}: set {:?}, {} actions{}",
                     f.name.to_string_lossy(),
                     f.actions.len(),
-                    if f.warnings.is_empty() { String::new() } else { format!(" ({})", f.warnings.join("; ")) }
+                    if f.warnings.is_empty() { String::new() } else { format!(" ({})", clean(&f.warnings.join("; "))) }
                 );
                 for a in &f.actions {
                     println!("  action {:?} ({} steps)", a.name.to_string_lossy(), a.items.len());
                     for item in &a.items {
                         let flags = format!("{}{}", if item.enabled { "" } else { " off" }, if item.with_dialog { " dialog" } else { "" });
                         match &item.descriptor {
-                            Some(d) => println!("    {:<22} {:<28}{flags}  {}", item.event.id(), item.label(), keys(d)),
-                            None => println!("    {:<22} {:<28}{flags}", item.event.id(), item.label()),
+                            Some(d) => println!("    {:<22} {:<28}{flags}  {}", clean(&item.event.id()), item.label(), clean(&keys(d))),
+                            None => println!("    {:<22} {:<28}{flags}", clean(&item.event.id()), item.label()),
                         }
                     }
                 }
             }
             Err(e) => {
-                println!("== {path}: {e}");
+                println!("== {}: {}", clean(&path), clean(&e.to_string()));
                 failed = true;
             }
         }

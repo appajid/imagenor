@@ -78,9 +78,9 @@ note = "io pdf.rs: Save As / Save a Copy / CLI write one flattened RGB/Gray/CMYK
 [[item]]
 id = "FILE-215-11"
 target = "RAW: lossy DNG, highlight modes, .xmp sidecars, RAW prefs wired, per-camera corpus"
-status = "missing"
+status = "partial"
 issue = 215
-note = "raw sensor.rs:210 lossy DNG unsupported; raw_defaults unread; no xmp"
+note = "Native RAW filmstrip, shared settings/history, supported XMP read and metadata-preserving sidecar updates, selected-image export with ICC/depth/resize, serial opening and completed-file cancellation reports (#22207/#22238/#22287 local adaptations). Native demosaic, resolution and open-dialog preferences are consumed; optional auto tone is a native heuristic. Unsupported XMP crop/mask/calibration/lens values are preserved and reported, not applied; full camera coverage, highlight parity, remaining hidden RAW preferences and reference-editor pixel parity remain open. Evidence: plan/verification/priority-backlog-followup-2026-12-13/raw-native-results.json"
 
 [[item]]
 id = "FILE-215-12"

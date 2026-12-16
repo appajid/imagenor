@@ -1,5 +1,5 @@
-//! #5473 in the app: a focused value field takes the wheel over the canvas, which neither pans
-//! nor zooms with it.
+//! Options-bar numbers require clicked focus and only take the wheel over the options bar.
+//! The canvas retains scrolling and zooming even while an options number has focus (#22486).
 
 use egui::accesskit::Role;
 use egui::vec2;
@@ -41,7 +41,7 @@ fn view(h: &Harness<'_, ImagenorApp>) -> (f32, [f32; 2]) {
 }
 
 #[test]
-fn a_focused_field_takes_the_wheel_over_the_canvas() {
+fn a_focused_options_field_leaves_the_canvas_wheel_alone() {
     let mut h = harness();
     let canvas = egui::pos2(640.0, 500.0);
     let before = view(&h);
@@ -51,24 +51,29 @@ fn a_focused_field_takes_the_wheel_over_the_canvas() {
     field(&h, "10").click();
     h.run();
     wheel(&mut h, canvas, -2.0, egui::Modifiers::NONE);
-    assert_eq!(view(&h), before, "the canvas neither pans nor zooms");
-    assert!(h.query_all_by_role(Role::SpinButton).any(|n| n.value().as_deref() == Some("8")), "Smoothing stepped from 10 to 8");
+    assert_ne!(view(&h), before, "the canvas keeps its wheel with an options number focused");
+    assert!(h.query_all_by_role(Role::SpinButton).any(|n| n.value().as_deref() == Some("10")), "Smoothing stays at 10");
     // ⌥/Alt + wheel is still the view's zoom.
     wheel(&mut h, canvas, 1.0, egui::Modifiers::ALT);
     assert_ne!(view(&h).0, before.0, "Alt + wheel zooms");
-    assert!(h.query_all_by_role(Role::SpinButton).any(|n| n.value().as_deref() == Some("8")));
+    assert!(h.query_all_by_role(Role::SpinButton).any(|n| n.value().as_deref() == Some("10")));
 }
 
 #[test]
-fn the_wheel_over_a_field_steps_it_without_a_click() {
+fn an_options_field_requires_a_click_before_the_wheel_steps_it() {
     let mut h = harness();
     let before = view(&h);
     let at = field(&h, "10").rect().center();
     wheel(&mut h, at, 1.0, egui::Modifiers::NONE);
-    assert!(h.query_all_by_role(Role::SpinButton).any(|n| n.value().as_deref() == Some("11")), "Smoothing stepped from 10 to 11");
+    assert!(h.query_all_by_role(Role::SpinButton).any(|n| n.value().as_deref() == Some("10")), "hovering leaves Smoothing at 10");
+    assert!(!field(&h, "10").is_focused());
+    field(&h, "10").click();
+    h.run();
+    wheel(&mut h, at, 1.0, egui::Modifiers::NONE);
+    assert!(h.query_all_by_role(Role::SpinButton).any(|n| n.value().as_deref() == Some("11")));
     wheel(&mut h, at, 1.0, egui::Modifiers::SHIFT);
     assert!(h.query_all_by_role(Role::SpinButton).any(|n| n.value().as_deref() == Some("21")), "Shift: ten a notch");
-    assert!(!field(&h, "21").is_focused(), "hovering doesn't put the cursor in the field");
+    assert!(field(&h, "21").is_focused(), "clicked focus remains in the field");
     assert_eq!(view(&h), before, "the canvas didn't move");
 }
 

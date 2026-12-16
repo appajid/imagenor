@@ -3,9 +3,10 @@
 //! canvas right-click layer list). Like Photoshop, Auto-Select hits a type layer anywhere inside its
 //! text's bounds, so a click between letters picks the type rather than the layer under it (#2370).
 
-use imagenor_doc::{Document, LayerContent, LayerId};
+use imagenor_doc::{Document, LayerContent, LayerId, ShapeLayer};
 use imagenor_geom::Rect;
 use serde_json::{Value, json};
+use std::borrow::Cow;
 
 use crate::commands::CommandSpec;
 use crate::{EngineError, Result, Session};
@@ -16,14 +17,18 @@ fn has_doc(s: &Session) -> std::result::Result<(), String> {
 
 /// Layers with visible pixels at (x, y), topmost first (hidden layers and hidden groups skipped).
 pub fn layers_at(doc: &Document, x: i32, y: i32) -> Vec<LayerId> {
-    layers_hit(doc, x, y, false)
+    layers_hit(doc, x, y, false, false)
 }
 
 /// [`layers_at`], but with `type_bounds` a type layer is hit anywhere inside the bounds of its
 /// rendered text (the gaps between glyphs included), as Photoshop's Auto-Select does.
-fn layers_hit(doc: &Document, x: i32, y: i32, type_bounds: bool) -> Vec<LayerId> {
+fn layers_hit(doc: &Document, x: i32, y: i32, type_bounds: bool, pasteboard: bool) -> Vec<LayerId> {
     // A 1×1 read at i32::MAX would be an empty rect (huge `x` params saturate there).
     if x.checked_add(1).is_none() || y.checked_add(1).is_none() {
+        return Vec::new();
+    }
+    let off_canvas = !doc.has_artboards() && !doc.bounds().contains(x, y);
+    if off_canvas && !pasteboard {
         return Vec::new();
     }
     let rows = doc.walk();
@@ -49,9 +54,21 @@ fn layers_hit(doc: &Document, x: i32, y: i32, type_bounds: bool) -> Vec<LayerId>
         }
         let alpha = match &l.content {
             // Fill layers cover the canvas (their mask limits them).
+            LayerContent::Fill(_) if off_canvas => 0.0,
             LayerContent::Fill(_) => 1.0,
+            LayerContent::Shape(shape) if off_canvas => off_canvas_part(shape).map_or(0.0, |part| {
+                if !imagenor_vector::shape_may_draw(&part, doc.depth) {
+                    return 0.0;
+                }
+                let point = Rect::from_xywh(x, y, 1, 1);
+                let coverage = imagenor_vector::feather::grow(point, imagenor_vector::feather::feather_sigma(part.feather));
+                let compiled = imagenor_vector::CompiledShape::with_frames(&part, imagenor_vector::DEFAULT_TOLERANCE, coverage, doc.bounds());
+                let mut pixel = [[0.0; 4]; 1];
+                compiled.render(doc.pixel_format(), point).read_rgba_into(point, &mut pixel);
+                pixel[0][3]
+            }),
             // The text's pixel bounds (in document space, so they follow the layer's transform).
-            LayerContent::Text(t) if type_bounds && t.cache.as_ref().is_some_and(|c| c.content_bounds().contains(x, y)) => 1.0,
+            LayerContent::Text(t) if type_bounds && t.cache.as_ref().is_some_and(|c| imagenor_compose::bounds::content_bounds(c).contains(x, y)) => 1.0,
             _ => match l.surface() {
                 Some(s) => {
                     let mut px = [[0.0f32; 4]; 1];
@@ -70,6 +87,87 @@ fn layers_hit(doc: &Document, x: i32, y: i32, type_bounds: bool) -> Vec<LayerId>
     out
 }
 
+/// Whether the shape's fill shows everywhere (an inverted path, or below 100 % density), so it has
+/// no extent of its own.
+fn unbounded_fill(sh: &imagenor_doc::ShapeLayer) -> bool {
+    sh.fill.is_some() && (sh.path.inverted || (sh.density.is_finite() && sh.density < 1.0))
+}
+
+/// Largest area [`shape_pixel_bounds`] renders to find a shape's extent; beyond it the path and
+/// stroke bounds stand in.
+const SHAPE_BOUNDS_MAX_PX: u64 = 64 << 20;
+
+/// Pixels [`shape_pixel_bounds`] renders at a time.
+const SHAPE_BOUNDS_BAND_PX: u64 = 1 << 20;
+
+/// The pixels a shape layer draws, wherever they fall. Its cache is rendered clipped to the
+/// canvas, so a shape partly off the canvas measured from it looked smaller and Align moved it
+/// by the wrong amount, a little more on each click (#8660). The shape is rendered again over
+/// everything it can draw (its path, stroke and feather), unclipped, and measured from that. A fill
+/// that shows everywhere (an inverted path, or below 100 % density) has no extent of its own and
+/// keeps the canvas-clipped measure (`None`).
+fn shape_pixel_bounds(sh: &imagenor_doc::ShapeLayer, canvas: Rect, sample: imagenor_color::SampleType) -> Option<Rect> {
+    if unbounded_fill(sh) {
+        return None;
+    }
+    let reach = imagenor_compose::shape_bounds(sh)?.inflate(1);
+    if u64::from(reach.width()) * u64::from(reach.height()) > SHAPE_BOUNDS_MAX_PX {
+        return imagenor_compose::hard_shape_bounds(sh);
+    }
+    // Gradients lay out in the document's frame (as the cached render does); the feather and the
+    // clip cover the shape's whole reach, beyond the canvas too.
+    let shape = imagenor_vector::CompiledShape::with_frames(sh, imagenor_vector::DEFAULT_TOLERANCE, reach, canvas);
+    // Alpha at the document's own precision, as the document stores it: an 8-bit render drops the
+    // faint stroke of a 16-bit or float document (the opaque body then aligns by a different
+    // extent than the document draws), and a float one would find alpha an 8-bit document never
+    // stores. A band of rows at a time keeps the working copy a few MB however large the shape.
+    let format = imagenor_color::PixelFormat::new(imagenor_color::ColorMode::Grayscale, sample, true);
+    let band_rows = i32::try_from((SHAPE_BOUNDS_BAND_PX / u64::from(reach.width().max(1))).max(1)).unwrap_or(i32::MAX);
+    let mut bounds = Rect::EMPTY;
+    let mut top = reach.y0;
+    while top < reach.y1 {
+        let bottom = top.saturating_add(band_rows).min(reach.y1);
+        bounds = bounds.union(&shape.render(format, Rect::new(reach.x0, top, reach.x1, bottom)).covered_bounds());
+        top = bottom;
+    }
+    (!bounds.is_empty()).then_some(bounds)
+}
+
+fn off_canvas_part(shape: &ShapeLayer) -> Option<Cow<'_, ShapeLayer>> {
+    if unbounded_fill(shape) {
+        shape.stroke.as_ref()?;
+        return Some(Cow::Owned(ShapeLayer { fill: None, cache: None, ..shape.clone() }));
+    }
+    Some(Cow::Borrowed(shape))
+}
+
+fn shape_draws_in_probe(shape: &ShapeLayer, doc: &Document, probe: Rect) -> bool {
+    if !imagenor_vector::shape_may_draw(shape, doc.depth) {
+        return false;
+    }
+    let sigma = imagenor_vector::feather::feather_sigma(shape.feather);
+    let fits = |side: u32| {
+        let grown = imagenor_vector::feather::grow(Rect::from_xywh(0, 0, side, side), sigma);
+        imagenor_vector::fits_feather_budget(grown.width() as usize, grown.height() as usize)
+    };
+    let mut side = probe.width().max(probe.height()).max(1);
+    while side > 1 && !fits(side) {
+        side /= 2;
+    }
+    let step = i32::try_from(side).unwrap_or(i32::MAX);
+    for y in (probe.y0..probe.y1).step_by(side as usize) {
+        for x in (probe.x0..probe.x1).step_by(side as usize) {
+            let tile = Rect::new(x, y, x.saturating_add(step), y.saturating_add(step)).intersect(&probe);
+            let coverage = imagenor_vector::feather::grow(tile, sigma);
+            let compiled = imagenor_vector::CompiledShape::with_frames(shape, imagenor_vector::DEFAULT_TOLERANCE, coverage, doc.bounds());
+            if !compiled.render(doc.pixel_format(), tile).covered_bounds().is_empty() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// The outermost group containing `id` (the layer itself when it isn't in a group). An artboard
 /// is not a group here: Group mode stops at the outermost group on the board.
 fn top_group(doc: &Document, id: LayerId) -> LayerId {
@@ -84,7 +182,7 @@ fn top_group(doc: &Document, id: LayerId) -> LayerId {
 /// still shows it. The click (`layer.pickAt`) and the Move tool's rollover highlight both ask
 /// here, so the outline always names the layer a click takes.
 pub fn auto_select_target(doc: &Document, x: i32, y: i32, group: bool) -> Option<LayerId> {
-    let hit = layers_hit(doc, x, y, true).into_iter().find(|id| !doc.effective_locks(*id).all)?;
+    let hit = layers_hit(doc, x, y, true, true).into_iter().find(|id| !doc.effective_locks(*id).all)?;
     Some(if group { top_group(doc, hit) } else { hit })
 }
 
@@ -94,7 +192,7 @@ fn pick(s: &mut Session, p: &Value) -> Result<Value> {
     let doc = s.active().ok_or(EngineError::NoDocument)?.doc.clone();
     // The right-click list includes type layers between glyphs, like Auto-Select.
     if p.get("list").and_then(Value::as_bool).unwrap_or(false) {
-        let hits = layers_hit(&doc, x, y, true);
+        let hits = layers_hit(&doc, x, y, true, false);
         let names: Vec<Value> = hits.iter().filter_map(|id| doc.layer(*id)).map(|l| json!({"layer": l.id.0, "name": l.name})).collect();
         return Ok(json!({ "layers": names }));
     }
@@ -129,9 +227,26 @@ pub fn layers_in_rect(doc: &Document, r: Rect, group: bool) -> Vec<LayerId> {
         {
             continue;
         }
-        let mut b = imagenor_compose::layer_bounds(l, canvas);
-        if let Some(board) = path.first().and_then(|i| doc.layers.get(*i)).and_then(|t| t.artboard()) {
-            b = b.intersect(&board.rect);
+        let board = path.first().and_then(|i| doc.layers.get(*i)).and_then(|t| t.artboard()).map(|board| board.rect);
+        let shown = |bounds: Rect| board.map_or(bounds, |board| bounds.intersect(&board));
+        let mut b = shown(imagenor_compose::layer_bounds(l, canvas));
+        if b.intersect(&r).is_empty()
+            && let LayerContent::Shape(shape) = &l.content
+            && let Some(part) = off_canvas_part(shape)
+            && let Some(reach) = imagenor_compose::shape_bounds(&part).map(|bounds| bounds.inflate(1))
+            && !shown(reach).intersect(&r).is_empty()
+        {
+            let pixels = |r: Rect| u64::from(r.width()) * u64::from(r.height());
+            let drawn = if pixels(reach) > SHAPE_BOUNDS_MAX_PX {
+                let probe = shown(reach).intersect(&r);
+                let draws = pixels(probe) > SHAPE_BOUNDS_MAX_PX || shape_draws_in_probe(&part, doc, probe);
+                draws.then_some(probe)
+            } else {
+                shape_pixel_bounds(&part, canvas, doc.depth)
+            };
+            if let Some(drawn) = drawn.map(shown).filter(|bounds| !bounds.is_empty()) {
+                b = if b.is_empty() { drawn } else { b.union(&drawn) };
+            }
         }
         if b.is_empty() || b.intersect(&r).is_empty() {
             continue;

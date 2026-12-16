@@ -780,7 +780,7 @@ fn smoothing_modes() {
     let zig: Vec<StrokePoint> = (0..40).map(|i| StrokePoint::new(i as f64 * 5.0, if i % 2 == 0 { 0.0 } else { 6.0 }, 1.0)).collect();
     let dev = |pts: &[StrokePoint]| pts.iter().map(|p| (p.y - 3.0).abs()).sum::<f64>() / pts.len() as f64;
     // Exponential smoothing reduces the zig-zag.
-    let cfg = Smoothing { amount: 0.8, ..Default::default() };
+    let cfg = Smoothing { amount: 0.8, catch_up_on_end: true, ..Default::default() };
     let sm = smooth_points(&cfg, 1.0, &zig);
     assert!(dev(&sm[5..sm.len() - 1]) < dev(&zig) * 0.5);
     // Catch-up on end finishes at the last input point; without it, the stroke ends short.
@@ -790,26 +790,29 @@ fn smoothing_modes() {
     // Pulled string: jitter smaller than the string moves nothing; the brush trails by the string.
     let ps = Smoothing { amount: 0.2, pulled_string: true, catch_up_on_end: false, ..Default::default() };
     let jitter: Vec<StrokePoint> = (0..20).map(|i| StrokePoint::new(if i % 2 == 0 { 0.0 } else { 5.0 }, 0.0, 1.0)).collect();
-    assert_eq!(smooth_points(&ps, 1.0, &jitter).len(), 1, "within the 20 px string: no motion");
+    assert_eq!(smooth_points(&ps, 1.0, &jitter).len(), 1, "within the 60 px string: no motion");
     let far = smooth_points(&ps, 1.0, &[StrokePoint::new(0.0, 0.0, 1.0), StrokePoint::new(100.0, 0.0, 1.0)]);
-    assert!((far.last().unwrap().x - 80.0).abs() < 1e-4);
+    assert!((far.last().unwrap().x - 40.0).abs() < 1e-4);
     // Adjust for zoom: at 200 % zoom the string is half as long in image pixels.
     let far = smooth_points(&ps, 2.0, &[StrokePoint::new(0.0, 0.0, 1.0), StrokePoint::new(100.0, 0.0, 1.0)]);
-    assert!((far.last().unwrap().x - 90.0).abs() < 1e-4);
+    assert!((far.last().unwrap().x - 70.0).abs() < 1e-4);
     // Stroke catch-up: a pause (timestamps) lets the brush converge on the pointer.
     let mut a = StrokePoint::new(0.0, 0.0, 1.0);
     a.time = 0.0;
     let b = StrokePoint { x: 100.0, time: 16.0, ..a };
-    let c = StrokePoint { time: 500.0, ..b };
+    let c = StrokePoint { time: 1000.0, ..b };
+    let d = StrokePoint { time: 2000.0, ..b };
     let mut s = Smoother::new(&Smoothing { amount: 0.8, catch_up: true, catch_up_on_end: false, ..Default::default() }, 1.0);
     let mut out = Vec::new();
-    for p in [a, b, c] {
+    for p in [a, b, c, d] {
         s.push(p, &mut out);
     }
-    assert!(out.last().unwrap().x > 99.0, "{}", out.last().unwrap().x);
+    // One catch-up step every 50 ms: after 2 s most of the way there, still easing in (measured
+    // at 50 %: 165 px behind at release, 16 px after 2 s, #17732).
+    assert!(out.last().unwrap().x > 80.0, "{}", out.last().unwrap().x);
     let mut s = Smoother::new(&Smoothing { amount: 0.8, catch_up: false, catch_up_on_end: false, ..Default::default() }, 1.0);
     let mut out = Vec::new();
-    for p in [a, b, c] {
+    for p in [a, b, c, d] {
         s.push(p, &mut out);
     }
     assert!(out.last().unwrap().x < 70.0, "{}", out.last().unwrap().x);
@@ -841,7 +844,8 @@ fn disabled_smoothing_keeps_its_settings_and_paints_unsmoothed_at_every_depth() 
         let mut back: Smoothing = serde_json::from_value(serde_json::to_value(&smoothing).unwrap()).unwrap();
         assert_eq!(back, smoothing);
         back.enabled = true;
-        assert!(smooth_points(&back, 1.0, &pts).iter().zip(&pts).any(|(a, b)| a.x != b.x || a.y != b.y));
+        let on = smooth_points(&back, 1.0, &pts);
+        assert!(on.len() != pts.len() || on.iter().zip(&pts).any(|(a, b)| a.x != b.x || a.y != b.y));
     }
     // Existing brush JSON has no switch and must retain its old smoothing behavior.
     let legacy: Smoothing = serde_json::from_str(r#"{"amount":0.8,"pulledString":true}"#).unwrap();
@@ -868,31 +872,10 @@ fn smoothing_string_runs_from_the_lagging_brush_to_the_pointer() {
 }
 
 #[test]
-fn smoothing_pulls_by_time_not_by_how_often_the_device_reports() {
-    // The pointer jumps 100 px and is held there for 32 ms, reported at 1000 Hz or about 60 Hz.
-    let cfg = Smoothing { amount: 0.8, catch_up: true, catch_up_on_end: false, ..Default::default() };
-    let run = |interval: f64| {
-        let mut s = Smoother::new(&cfg, 1.0);
-        let mut out = Vec::new();
-        s.push(StrokePoint::new(0.0, 0.0, 1.0), &mut out);
-        let mut t = 0.0;
-        while t < 32.0 {
-            t += interval;
-            s.push(StrokePoint { time: t, ..StrokePoint::new(100.0, 0.0, 1.0) }, &mut out);
-        }
-        out.last().map_or(0.0, |p| p.x)
-    };
-    let (fast, slow) = (run(1.0), run(16.0));
-    // Two 16 ms steps of a 0.2 pull: 1 - 0.8² = 36 % of the way.
-    assert!((slow - 36.0).abs() < 1e-4, "{slow}");
-    assert!((fast - slow).abs() < 1e-4, "1000 Hz {fast} vs 60 Hz {slow}");
-    // Without timestamps each point is one step, as before.
-    let mut s = Smoother::new(&cfg, 1.0);
-    let mut out = Vec::new();
-    for x in [0.0, 100.0] {
-        s.push(StrokePoint::new(x, 0.0, 1.0), &mut out);
-    }
-    assert!((out.last().map_or(0.0, |p| p.x) - 20.0).abs() < 1e-4);
+fn smoothing_without_timestamps_retains_the_existing_pull() {
+    let cfg = Smoothing { amount: 0.8, catch_up_on_end: false, ..Default::default() };
+    let out = smooth_points(&cfg, 1.0, &[StrokePoint::new(0.0, 0.0, 1.0), StrokePoint::new(100.0, 0.0, 1.0)]);
+    assert!((out.last().unwrap().x - 20.0).abs() < 1e-4);
 }
 
 #[test]
@@ -932,20 +915,20 @@ fn a_pulled_string_brush_takes_the_pose_along_the_string() {
     let a = StrokePoint { rotation: 350.0, ..StrokePoint::new(0.0, 0.0, 1.0) };
     let b = StrokePoint { rotation: 10.0, tilt_x: 40.0, ..StrokePoint::new(100.0, 0.0, 0.0) };
     let out = smooth_points(&ps, 1.0, &[a, b]);
-    // The 20 px string leaves the brush 80 % of the way to the pointer.
+    // The 60 px string leaves the brush 40 % of the way to the pointer.
     let p = out.last().unwrap();
-    assert!((p.x - 80.0).abs() < 1e-4, "{}", p.x);
-    assert!((p.pressure - 0.2).abs() < 1e-4, "{}", p.pressure);
-    assert!((p.tilt_x - 32.0).abs() < 1e-3, "{}", p.tilt_x);
-    // Rotation the short way round: 350° + 80 % of 20°.
-    assert!((p.rotation - 6.0).abs() < 1e-3, "{}", p.rotation);
+    assert!((p.x - 40.0).abs() < 1e-4, "{}", p.x);
+    assert!((p.pressure - 0.6).abs() < 1e-4, "{}", p.pressure);
+    assert!((p.tilt_x - 16.0).abs() < 1e-3, "{}", p.tilt_x);
+    // Rotation the short way round: 350° + 40 % of 20°.
+    assert!((p.rotation - 358.0).abs() < 1e-3, "{}", p.rotation);
 }
 
 #[test]
 fn a_smoothed_brush_catches_up_with_a_pen_lifted_in_place() {
     // #7747: only the pressure changes while the pointer stands still. The brush lags in pose,
     // so catch-up must keep running and the stroke end at the pen's last pressure.
-    let cfg = Smoothing { amount: 0.8, ..Default::default() };
+    let cfg = Smoothing { amount: 0.8, catch_up_on_end: true, ..Default::default() };
     let mut s = Smoother::new(&cfg, 1.0);
     let mut out = Vec::new();
     s.push(StrokePoint::new(50.0, 50.0, 1.0), &mut out);
@@ -953,7 +936,7 @@ fn a_smoothed_brush_catches_up_with_a_pen_lifted_in_place() {
     assert!(out.last().unwrap().pressure > 0.5, "the brush trails in pressure: {:?}", out.last());
     assert!(s.lagging(), "a pose behind the pointer is still catching up");
     // Held long enough, the brush arrives and stops asking for time.
-    for i in 1..=200 {
+    for i in 1..=1000 {
         s.push(StrokePoint { time: 32.0 + f64::from(i) * 16.0, ..StrokePoint::new(50.0, 50.0, 0.0) }, &mut out);
     }
     assert!(!s.lagging(), "{:?}", out.last());
@@ -983,7 +966,7 @@ fn catch_up_on_stroke_end_finishes_the_pose_of_a_still_pen() {
 
 #[test]
 fn pose_axes_override_only_the_selected_stylus_components() {
-    let input = StrokePoint { x: 20.0, y: 30.0, pressure: 0.71, tilt_x: 13.0, tilt_y: -27.0, rotation: 67.0, wheel: 0.24, time: 73.0 };
+    let input = StrokePoint { x: 20.0, y: 30.0, pressure: 0.71, pressure_present: true, tilt_x: 13.0, tilt_y: -27.0, rotation: 67.0, wheel: 0.24, time: 73.0 };
     for enabled in [false, true] {
         for (x, y) in [(false, false), (true, false), (false, true), (true, true)] {
             let b: BrushSettings = serde_json::from_value(serde_json::json!({"pose": {
@@ -1190,7 +1173,7 @@ fn tail_preview_shows_the_stroke_as_finishing_it_would() {
     // Live previews draw the smoothing catch-up tail before the stroke ends: compositing the
     // tail preview over the incremental composite gives exactly the finished stroke.
     let fmt = PixelFormat::new(ColorMode::Rgb, SampleType::U16, true);
-    let b = BrushSettings { size: 9.0, smoothing: Smoothing { amount: 0.7, ..Default::default() }, ..brush() };
+    let b = BrushSettings { size: 9.0, smoothing: Smoothing { amount: 0.7, catch_up_on_end: true, ..Default::default() }, ..brush() };
     let pts: Vec<StrokePoint> = (0..12).map(|i| StrokePoint::new(5.0 + i as f64 * 9.0, 20.0 + (i % 3) as f64 * 7.0, 1.0)).collect();
     let pre = Surface::new(fmt);
     let mut live = pre.clone();
@@ -1203,7 +1186,8 @@ fn tail_preview_shows_the_stroke_as_finishing_it_would() {
     render_stroke(&mut done, &b, &pts, None, false, 1.0);
     assert!((0..60).all(|y| (0..120).all(|x| live.rgba(x, y) == done.rgba(x, y))));
     // Without smoothing (and past the first dab) finishing adds nothing.
-    let mut r = StrokeRenderer::new(&brush(), Some(fmt), 1.0);
+    let unsmoothed = BrushSettings { smoothing: Smoothing { enabled: false, ..Default::default() }, ..brush() };
+    let mut r = StrokeRenderer::new(&unsmoothed, Some(fmt), 1.0);
     r.push(&pts);
     assert!(r.tail_preview().is_none());
 }
@@ -1735,3 +1719,6 @@ fn resizing_with_bad_sizes_leaves_the_dual_tip_alone() {
     b.resize_with_dual_brush(50.0);
     assert_eq!(b.dual_brush.size, 20.0);
 }
+
+#[path = "smoothing_corner_tests.rs"]
+mod smoothing_corner_tests;

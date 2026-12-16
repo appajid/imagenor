@@ -727,3 +727,67 @@ fn a_job_lands_in_the_recording_it_was_started_in_only() {
     s.execute("actions.stop", json!({})).unwrap();
     assert_eq!(action_steps(&mut s, "A"), ["filter.blur.gaussianBlur"]);
 }
+
+/// Cancellation must retain the paths of files already published by RAW Save Images.
+#[test]
+fn priority_raw_cancel_keeps_completed_file_report() {
+    let mut s = Session::new();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("complete.txt");
+    let output = path.clone();
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+    let (go_tx, go_rx) = std::sync::mpsc::channel();
+    let id = job(s
+        .start_job(
+            crate::file_cmds::RAW_SAVE_IMAGES,
+            json!({}),
+            "Save Images",
+            false,
+            move |ctx| {
+                std::fs::write(&output, b"complete").unwrap();
+                ready_tx.send(()).unwrap();
+                go_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+                Ok(json!({"files":[output],"errors":[],"warnings":[],"stopped":ctx.cancelled(),"nextBegin":3}))
+            },
+            |_, r| Ok(r),
+        )
+        .unwrap());
+    ready_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert!(s.cancel_job(id));
+    assert!(!s.cancel_job(id));
+    assert_eq!(s.jobs().len(), 1);
+    go_tx.send(()).unwrap();
+    let result = s.wait_job(id).unwrap();
+    assert_eq!(result["files"][0], path.to_string_lossy().as_ref());
+    assert_eq!(result["stopped"], true);
+    assert_eq!(std::fs::read(path).unwrap(), b"complete");
+    let info = s.jobs_with_recent().into_iter().find(|j| j.id == id).unwrap();
+    assert_eq!(info.state, "cancelled");
+    assert_eq!(info.result, Some(result));
+}
+#[test]
+fn priority_raw_cancellation_policy_does_not_change_other_workers() {
+    let mut s = Session::new();
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+    let (go_tx, go_rx) = std::sync::mpsc::channel();
+    let id = job(s
+        .start_job(
+            "test.unrelated",
+            json!({}),
+            "Other worker",
+            false,
+            move |_| {
+                ready_tx.send(()).unwrap();
+                go_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+                Ok(json!({"files":["discarded"]}))
+            },
+            |_, r| Ok(r),
+        )
+        .unwrap());
+    ready_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert!(s.cancel_job(id));
+    go_tx.send(()).unwrap();
+    assert!(s.jobs().is_empty());
+    assert!(matches!(s.wait_job(id), Err(EngineError::Cancelled)));
+    assert!(s.jobs_with_recent().into_iter().find(|j| j.id == id).unwrap().result.is_none());
+}

@@ -1934,7 +1934,7 @@ dependencies = [
  "profiling",
  "self_cell",
  "serde",
- "skrifa",
+ "skrifa 0.44.0",
  "smallvec",
  "unicode-general-category",
  "unicode-segmentation",
@@ -2230,7 +2230,7 @@ dependencies = [
  "objc2-core-text",
  "objc2-foundation 0.3.2",
  "parlance",
- "read-fonts",
+ "read-fonts 0.41.0",
  "roxmltree 0.21.1",
  "smallvec",
  "windows",
@@ -2535,7 +2535,7 @@ dependencies = [
  "hashbrown 0.17.1",
  "log",
  "peniko",
- "skrifa",
+ "skrifa 0.44.0",
  "smallvec",
  "vello_common",
 ]
@@ -2686,7 +2686,7 @@ checksum = "c03d949a14aa089bbb282f7dd76a498a7f684428e4257202efc119ec010376f9"
 dependencies = [
  "bitflags 2.13.2",
  "bytemuck",
- "read-fonts",
+ "read-fonts 0.41.0",
  "smallvec",
 ]
 
@@ -3059,7 +3059,7 @@ dependencies = [
 
 [[package]]
 name = "imagenor"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 dependencies = [
  "arboard",
  "async-io",
@@ -3108,7 +3108,7 @@ dependencies = [
 
 [[package]]
 name = "imagenor-affinity"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 dependencies = [
  "crc32fast",
  "flate2",
@@ -3118,7 +3118,7 @@ dependencies = [
 
 [[package]]
 name = "imagenor-algo"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 dependencies = [
  "imagenor-color",
  "imagenor-geom",
@@ -3132,7 +3132,7 @@ dependencies = [
 
 [[package]]
 name = "imagenor-automation"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 dependencies = [
  "base64 0.22.1",
  "cap-std",
@@ -3145,18 +3145,20 @@ dependencies = [
  "imagenor-format",
  "imagenor-io",
  "imagenor-raw",
+ "imagenor-text",
  "rmcp",
  "rustix 1.1.5",
  "schemars",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror 2.0.21",
  "tokio",
 ]
 
 [[package]]
 name = "imagenor-cli"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 dependencies = [
  "clap",
  "clap_complete",
@@ -3175,7 +3177,7 @@ dependencies = [
 
 [[package]]
 name = "imagenor-cms"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 dependencies = [
  "moxcms",
  "rayon",
@@ -3183,7 +3185,7 @@ dependencies = [
 
 [[package]]
 name = "imagenor-codecs"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 dependencies = [
  "exr",
  "flate2",
@@ -3204,7 +3206,7 @@ dependencies = [
 
 [[package]]
 name = "imagenor-color"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 dependencies = [
  "imagenor-cms",
  "serde",
@@ -3212,7 +3214,7 @@ dependencies = [
 
 [[package]]
 name = "imagenor-compose"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 dependencies = [
  "criterion",
  "imagenor-cms",
@@ -3228,7 +3230,7 @@ dependencies = [
 
 [[package]]
 name = "imagenor-doc"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 dependencies = [
  "imagenor-color",
  "imagenor-geom",
@@ -3239,7 +3241,7 @@ dependencies = [
 
 [[package]]
 name = "imagenor-engine"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 dependencies = [
  "blake3",
  "chrono",
@@ -3268,6 +3270,7 @@ dependencies = [
  "imagenor-vector",
  "rayon",
  "roxmltree 0.21.1",
+ "rustix 1.1.5",
  "same-file",
  "semver",
  "serde",
@@ -3280,7 +3283,7 @@ dependencies = [
 
 [[package]]
 name = "imagenor-format"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 dependencies = [
  "blake3",
  "crc32fast",
@@ -3303,14 +3306,14 @@ dependencies = [
 
 [[package]]
 name = "imagenor-geom"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "imagenor-gpu"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 dependencies = [
  "half",
  "imagenor-cms",
@@ -3328,14 +3331,14 @@ dependencies = [
 
 [[package]]
 name = "imagenor-heif"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 dependencies = [
  "heic-rs",
 ]
 
 [[package]]
 name = "imagenor-io"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 dependencies = [
  "blake3",
  "craft-docpath",
@@ -3362,22 +3365,23 @@ dependencies = [
  "roxmltree 0.21.1",
  "serde_json",
  "thiserror 2.0.21",
+ "tiff",
 ]
 
 [[package]]
 name = "imagenor-ipp"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 
 [[package]]
 name = "imagenor-ops"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 dependencies = [
  "imagenor-doc",
 ]
 
 [[package]]
 name = "imagenor-paint"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 dependencies = [
  "imagenor-color",
  "imagenor-geom",
@@ -3388,7 +3392,7 @@ dependencies = [
 
 [[package]]
 name = "imagenor-plugins"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 dependencies = [
  "imagenor-color",
  "imagenor-geom",
@@ -3404,8 +3408,9 @@ dependencies = [
 
 [[package]]
 name = "imagenor-psd"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 dependencies = [
+ "encoding_rs",
  "flate2",
  "imagenor-psd",
  "proptest",
@@ -3415,7 +3420,7 @@ dependencies = [
 
 [[package]]
 name = "imagenor-raster"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 dependencies = [
  "imagenor-color",
  "imagenor-geom",
@@ -3426,7 +3431,7 @@ dependencies = [
 
 [[package]]
 name = "imagenor-raw"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 dependencies = [
  "flate2",
  "image",
@@ -3441,7 +3446,7 @@ dependencies = [
 
 [[package]]
 name = "imagenor-tablet"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 dependencies = [
  "block2 0.6.2",
  "objc2 0.6.4",
@@ -3453,7 +3458,7 @@ dependencies = [
 
 [[package]]
 name = "imagenor-testkit"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 dependencies = [
  "memory-stats",
  "serde_json",
@@ -3461,9 +3466,11 @@ dependencies = [
 
 [[package]]
 name = "imagenor-text"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 dependencies = [
  "flate2",
+ "imagenor-cms",
+ "imagenor-codecs",
  "imagenor-color",
  "imagenor-doc",
  "imagenor-geom",
@@ -3471,12 +3478,16 @@ dependencies = [
  "imagenor-raster",
  "parley",
  "rayon",
- "skrifa",
+ "resvg",
+ "skrifa 0.47.0",
+ "thiserror 2.0.21",
+ "unicode-script",
+ "unicode-segmentation",
 ]
 
 [[package]]
 name = "imagenor-ui-egui"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 dependencies = [
  "base64 0.22.1",
  "craft-print",
@@ -3519,7 +3530,7 @@ dependencies = [
 
 [[package]]
 name = "imagenor-vector"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 dependencies = [
  "imagenor-color",
  "imagenor-doc",
@@ -3530,7 +3541,7 @@ dependencies = [
 
 [[package]]
 name = "imagenor-web"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 dependencies = [
  "eframe",
  "egui",
@@ -3552,7 +3563,7 @@ dependencies = [
 
 [[package]]
 name = "imagenor-web-boot"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 dependencies = [
  "flate2",
  "js-sys",
@@ -5114,7 +5125,7 @@ dependencies = [
  "linebender_resource_handle",
  "parlance",
  "parley_data",
- "skrifa",
+ "skrifa 0.44.0",
 ]
 
 [[package]]
@@ -5821,6 +5832,17 @@ name = "read-fonts"
 version = "0.41.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "046a7d674daf459825b32f5062056d6882db0d2f5a479fbd76ccfc870ac18709"
+dependencies = [
+ "bytemuck",
+ "font-types",
+ "once_cell",
+]
+
+[[package]]
+name = "read-fonts"
+version = "0.44.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d5a0cf4bb6cbce4c29756270d189a5e400ac05e91192161d83a0bcb6e68492e8"
 dependencies = [
  "bytemuck",
  "font-types",
@@ -6755,7 +6777,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "819ab7d62b1d3e72d9d9dea5650bac30424f9111364bb94928dbf5ecad1baa68"
 dependencies = [
  "bytemuck",
- "read-fonts",
+ "read-fonts 0.41.0",
+]
+
+[[package]]
+name = "skrifa"
+version = "0.47.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "526e654b303ff4ad73a5a40b25de2b3ce3d039c5e3b6da5f89ae6e57004cb40f"
+dependencies = [
+ "bytemuck",
+ "read-fonts 0.44.0",
 ]
 
 [[package]]
@@ -8881,7 +8913,7 @@ checksum = "ec7a2a501ed189703dba8b08142f057e887dfc4b2cc4db2d343ac6376ba3e0b9"
 
 [[package]]
 name = "xtask"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 dependencies = [
  "chrono",
  "serde",

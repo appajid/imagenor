@@ -421,3 +421,145 @@ mod tests {
         assert_eq!(r.ignored, vec!["Contrast2012".to_string(), "ToneCurvePV2012".to_string()]);
     }
 }
+
+/// Updates supported Camera Raw values while preserving unrelated sidecar metadata and
+/// unsupported settings (including crops and masks). Malformed/oversized input is refused.
+pub fn merge_settings(params: &CameraRaw, existing: &[u8]) -> Result<String, String> {
+    if existing.is_empty() {
+        return Ok(save(params));
+    }
+    if existing.len() > MAX_XMP_BYTES {
+        return Err("the settings file is too large".into());
+    }
+    let text = std::str::from_utf8(existing).map_err(|_| "the sidecar is not UTF-8")?;
+    let old = roxmltree::Document::parse(text).map_err(|e| format!("the existing sidecar cannot be updated: {e}"))?;
+    let rdf = old
+        .descendants()
+        .find(|n| n.is_element() && n.tag_name().namespace() == Some(RDF_NS) && n.tag_name().name() == "RDF")
+        .ok_or("the sidecar has no RDF container")?;
+    let fresh = save(params);
+    let generated = roxmltree::Document::parse(&fresh).map_err(|e| e.to_string())?;
+    let description = generated
+        .descendants()
+        .find(|n| n.is_element() && n.tag_name().namespace() == Some(RDF_NS) && n.tag_name().name() == "Description")
+        .ok_or("no generated settings description")?;
+    let known: std::collections::BTreeSet<_> = description
+        .attributes()
+        .filter(|a| a.namespace() == Some(CRS_NS))
+        .map(|a| a.name())
+        .chain(description.children().filter(|n| n.is_element() && n.tag_name().namespace() == Some(CRS_NS)).map(|n| n.tag_name().name()))
+        .collect();
+    let addition = fresh[description.range()].replacen("<rdf:Description", &format!("<rdf:Description xmlns:rdf=\"{RDF_NS}\""), 1);
+    let mut removed = Vec::new();
+    for desc in rdf.descendants().filter(|n| {
+        n.is_element()
+            && n.tag_name().namespace() == Some(RDF_NS)
+            && n.tag_name().name() == "Description"
+            && n.attribute((RDF_NS, "about")).is_none_or(str::is_empty)
+    }) {
+        let disposable =
+            desc.attributes().all(|a| (a.namespace() == Some(RDF_NS) && a.name() == "about") || (a.namespace() == Some(CRS_NS) && known.contains(a.name())))
+                && desc.children().all(|n| {
+                    (n.is_text() && n.text().is_none_or(|t| t.trim().is_empty()))
+                        || (n.is_element() && n.tag_name().namespace() == Some(CRS_NS) && known.contains(n.tag_name().name()))
+                });
+        if disposable {
+            removed.push(desc.range());
+            continue;
+        }
+        for attr in desc.attributes().filter(|a| a.namespace() == Some(CRS_NS) && known.contains(a.name())) {
+            removed.push(attr.range());
+        }
+        for child in desc.children().filter(|n| n.is_element() && n.tag_name().namespace() == Some(CRS_NS) && known.contains(n.tag_name().name())) {
+            removed.push(child.range());
+        }
+    }
+    removed.sort_by_key(|r| r.start);
+    let root = rdf.range();
+    let body = &text[root.clone()];
+    let mut out = String::new();
+    out.try_reserve(text.len().saturating_add(addition.len()).saturating_add(128)).map_err(|e| format!("cannot allocate updated sidecar: {e}"))?;
+    if let Some(body_prefix) = body.strip_suffix("/>") {
+        let end = body[1..].find(|c: char| c.is_whitespace() || matches!(c, '/' | '>')).map(|i| i + 1).ok_or("invalid RDF element")?;
+        let qualified = &body[1..end];
+        out.push_str(&text[..root.start]);
+        out.push_str(body_prefix);
+        out.push('>');
+        out.push_str(&addition);
+        out.push_str(&format!("</{qualified}>"));
+        out.push_str(&text[root.end..]);
+    } else {
+        let insert = root.start + body.rfind("</").ok_or("the RDF container has no closing tag")?;
+        let mut cursor = 0usize;
+        let mut removed_before = 0usize;
+        for range in removed {
+            if range.start >= cursor {
+                out.push_str(&text[cursor..range.start]);
+                removed_before = removed_before.saturating_add(range.end.min(insert).saturating_sub(range.start.min(insert)));
+                cursor = range.end;
+            } else if range.end > cursor {
+                removed_before = removed_before.saturating_add(range.end.min(insert).saturating_sub(cursor.min(insert)));
+                cursor = range.end;
+            }
+        }
+        out.push_str(&text[cursor..]);
+        let at = insert.saturating_sub(removed_before);
+        if !out.is_char_boundary(at) {
+            return Err("the sidecar cannot be updated at a valid text boundary".into());
+        }
+        out.insert_str(at, &addition);
+    }
+    if out.len() > MAX_XMP_BYTES {
+        return Err("the updated sidecar would be too large".into());
+    }
+    roxmltree::Document::parse(&out).map_err(|e| format!("cannot produce a valid sidecar: {e}"))?;
+    Ok(out)
+}
+
+#[cfg(test)]
+mod merge_priority_tests {
+    use super::*;
+    #[test]
+    fn sidecar_updates_preserve_crops_masks_namespaces_and_indian_metadata() {
+        let old=br#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><r:RDF xmlns:r="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><r:Description r:about="" xmlns:s="http://ns.adobe.com/camera-raw-settings/1.0/" xmlns:u="urn:user" s:Exposure2012="-1" s:HasCrop="True" s:CropTop="0.2" u:Title="User"><s:Masks><r:Seq><r:li>kept</r:li></r:Seq></s:Masks><u:Caption>CAPTION</u:Caption></r:Description></r:RDF></x:xmpmeta>"#;
+        let old = std::str::from_utf8(old).unwrap().replace("CAPTION", "భారతం भारत");
+        let next = CameraRaw { exposure: 1.25, ..Default::default() };
+        let merged = merge_settings(&next, old.as_bytes()).unwrap();
+        assert!(merged.contains("s:HasCrop=\"True\"") && merged.contains("s:CropTop=\"0.2\"") && merged.contains("<s:Masks>"));
+        assert!(merged.contains("భారతం भारत"));
+        assert!(!merged.contains("s:Exposure2012=\"-1\""));
+        let mut loaded = CameraRaw::default();
+        load(&mut loaded, merged.as_bytes()).unwrap();
+        assert_eq!(loaded.exposure, 1.25);
+    }
+    #[test]
+    fn sidecar_merge_handles_empty_and_self_closing_rdf() {
+        let p = CameraRaw { contrast: 20.0, ..Default::default() };
+        assert_eq!(merge_settings(&p, &[]).unwrap(), save(&p));
+        for old in ["<r:RDF xmlns:r=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\"/>", "<RDF xmlns=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\" />"] {
+            let merged = merge_settings(&p, old.as_bytes()).unwrap();
+            let mut loaded = CameraRaw::default();
+            load(&mut loaded, merged.as_bytes()).unwrap();
+            assert_eq!(loaded.contrast, 20.0);
+        }
+    }
+    #[test]
+    fn repeated_sidecar_updates_replace_supported_values_without_growing_forever() {
+        let mut xml = save(&CameraRaw::default());
+        for exposure in [1.0, 2.0, 3.0] {
+            xml = merge_settings(&CameraRaw { exposure, ..Default::default() }, xml.as_bytes()).unwrap();
+        }
+        let mut loaded = CameraRaw::default();
+        load(&mut loaded, xml.as_bytes()).unwrap();
+        assert_eq!(loaded.exposure, 3.0);
+        // Old empty RDF descriptions are harmless; only the current value is retained.
+        assert_eq!(xml.matches("crs:Exposure2012=").count(), 1);
+    }
+    #[test]
+    fn malformed_oversized_or_non_rdf_sidecars_are_refused() {
+        for old in [b"<broken".as_slice(), b"<other/>", b"\xff\xfe"] {
+            assert!(merge_settings(&CameraRaw::default(), old).is_err());
+        }
+        assert!(merge_settings(&CameraRaw::default(), &vec![b' '; MAX_XMP_BYTES + 1]).is_err());
+    }
+}

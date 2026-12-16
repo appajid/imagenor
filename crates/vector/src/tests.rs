@@ -238,6 +238,26 @@ fn render_shape_formats_and_paint() {
 }
 
 #[test]
+fn native_cmyk_shape_drops_invisible_ink_in_alpha_free_output() {
+    let ink = [1.0, 0.0, 0.0, 0.0];
+    let canvas = Rect::new(0, 0, 20, 20);
+    let format = PixelFormat::new(ColorMode::Cmyk, SampleType::U8, false);
+    let mut shape = ShapeLayer {
+        path: shapes::rect(2.0, 2.0, 10.0, 10.0),
+        fill: Some(Fill::Solid(Color { mode: ColorMode::Cmyk, c: ink, alpha: 0.0 })),
+        ..Default::default()
+    };
+
+    let transparent = render_shape(&shape, format, canvas);
+    assert_eq!(transparent.pixel(7, 7), vec![0.0; 4]);
+    assert!(transparent.content_bounds().is_empty());
+
+    shape.fill = Some(Fill::Solid(Color { mode: ColorMode::Cmyk, c: ink, alpha: 1.0 }));
+    let opaque = render_shape(&shape, format, canvas);
+    assert_eq!(opaque.pixel(7, 7), ink);
+}
+
+#[test]
 fn gradient_fill_spans_bounds() {
     let sh = ShapeLayer {
         path: shapes::rect(0.0, 0.0, 100.0, 10.0),
@@ -613,4 +633,57 @@ fn gradient_stops_are_found_by_bisection_and_agree_with_a_scan() {
         sample_color(&many, &[], 0.9 + i as f32 * 1e-7);
     }
     assert!(started.elapsed().as_secs() < 5, "{:?}", started.elapsed());
+}
+
+#[test]
+fn native_cmyk_fill_stroke_and_edge_keep_four_separations_at_all_depths() {
+    let canvas = Rect::new(0, 0, 24, 24);
+    let ink = Color { mode: ColorMode::Cmyk, c: [0.95, 0.1, 0.2, 0.3], alpha: 0.75 };
+    for depth in SampleType::ALL {
+        let format = PixelFormat::new(ColorMode::Cmyk, depth, true);
+        let mut shape = ShapeLayer { path: shapes::rect(3.25, 3.25, 16., 16.), fill: Some(Fill::Solid(ink)), ..Default::default() };
+        let output = render_shape(&shape, format, canvas);
+        let tolerance = match depth {
+            SampleType::U8 => 1. / 255.,
+            SampleType::U16 => 1. / 65535.,
+            SampleType::F32 => 1e-6,
+        };
+        for (x, y) in [(10, 10), (3, 10)] {
+            for (i, want) in ink.c.into_iter().enumerate() {
+                assert!((output.sample_channel(x, y, i) - want).abs() <= tolerance, "{depth:?}: channel {i}");
+            }
+        }
+        assert!((output.sample_channel(10, 10, 4) - 0.75).abs() <= tolerance);
+        assert!((output.sample_channel(3, 10, 4) - 0.5625).abs() <= tolerance);
+        shape.fill = None;
+        shape.stroke = Some(ShapeStroke { width: 2., paint: Fill::Solid(ink), ..Default::default() });
+        let output = render_shape(&shape, format, canvas);
+        for (i, want) in ink.c.into_iter().enumerate() {
+            assert!((output.sample_channel(4, 10, i) - want).abs() <= tolerance);
+        }
+    }
+}
+
+/// Review of #23758: a shape skips its render only where every pixel's stored alpha is zero, so the
+/// skip matches the render: the fill and stroke add up, and a deeper document keeps fainter alpha.
+#[test]
+fn a_shape_may_draw_only_with_alpha_the_document_stores() {
+    let faint = |alpha: f32| Fill::Solid(Color { alpha, ..Color::rgb(1.0, 0.0, 0.0) });
+    let fill = ShapeLayer { fill: Some(faint(0.0015)), ..Default::default() };
+    assert!(!shape_may_draw(&fill, SampleType::U8), "8-bit rounds the faint fill to zero");
+    assert!(shape_may_draw(&fill, SampleType::U16), "16-bit stores it");
+    let both = ShapeLayer { stroke: Some(ShapeStroke { width: 2.0, paint: faint(0.0015), ..Default::default() }), ..fill.clone() };
+    assert!(shape_may_draw(&both, SampleType::U8), "fill and stroke together reach a stored level");
+    // At the 8-bit half step the render's rounding decides: a fill there under a feather, or a fill and a
+    // faint stroke composited, can store 1, so neither skips.
+    let edge = ShapeLayer { fill: Some(faint(f32::from_bits(0x3b00_807f))), feather: 2.97, ..Default::default() };
+    assert!(shape_may_draw(&edge, SampleType::U8), "a feathered fill at the half step");
+    let stroked = ShapeLayer {
+        fill: Some(faint(f32::from_bits(0x3aea_1fd8))),
+        stroke: Some(ShapeStroke { width: 2.0, paint: faint(f32::from_bits(0x3937_5d10)), ..Default::default() }),
+        ..Default::default()
+    };
+    assert!(shape_may_draw(&stroked, SampleType::U8), "a fill and stroke at the half step");
+    let clear = ShapeLayer { fill: Some(faint(0.0)), stroke: Some(ShapeStroke { width: 0.0, ..Default::default() }), ..Default::default() };
+    assert!(!shape_may_draw(&clear, SampleType::F32), "a clear fill and no stroke");
 }

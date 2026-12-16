@@ -954,3 +954,28 @@ fn locked_stale_preview_does_not_fail_committed_save() {
     assert!(!dir.join("thumb.png").exists());
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn world_ready_paragraph_and_named_style_survive_native_save() {
+    use imagenor_doc::text::{Composer, ParagraphRun};
+    let mut doc = rich_doc(ColorMode::Rgb, SampleType::U8);
+    let text = TextLayer {
+        text: "తెలుగు క్షి\nहिन्दी क्षि\nاردو".into(),
+        paragraphs: vec![ParagraphRun {
+            len: "తెలుగు క్షి\nहिन्दी क्षि\nاردو".len(),
+            style: ParagraphStyle { composer: Composer::WorldReady, style_sheet: Some(1), ..Default::default() },
+        }],
+        ..Default::default()
+    };
+    doc.layers.first_mut().unwrap().content = LayerContent::Text(text);
+    doc.text_styles.paragraph.push(ParagraphStyleDef {
+        id: 1,
+        name: "Indic paragraphs".into(),
+        para_attrs: std::iter::once(("composer".into(), serde_json::json!("worldReady"))).collect(),
+        ..Default::default()
+    });
+    let bytes = save_to_bytes(&doc, &SaveOptions::default()).unwrap();
+    assert_eq!(load_from_bytes(&bytes).unwrap(), doc);
+    let legacy: ParagraphStyle = serde_json::from_str("{}").unwrap();
+    assert_eq!(legacy.composer, Composer::SingleLine);
+}

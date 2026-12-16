@@ -14,3 +14,5 @@ mod native_save_name;
 mod openraster;
 mod raw_defaults;
 mod smart_filter_authorization;
+
+mod pdf_spot_plates;

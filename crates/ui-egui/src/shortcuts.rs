@@ -33,6 +33,7 @@ pub fn parse(s: &str) -> Option<KeyboardShortcut> {
     let key = match key_name {
         "+" => Some(Key::Plus),
         "=" => Some(Key::Equals),
+        "`" => Some(Key::Backtick),
         "-" => Some(Key::Minus),
         "[" => Some(Key::OpenBracket),
         ";" => Some(Key::Semicolon),

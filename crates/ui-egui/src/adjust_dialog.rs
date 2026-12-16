@@ -288,6 +288,11 @@ pub fn open_last(app: &mut ImagenorApp, command: &str) -> Option<u64> {
     let mode = curve_mode(app, kind);
     let Some(last) = app.session.prefs().dialogs.get(command).cloned() else { return Some(id) };
     let Ok(adjustment) = imagenor_engine::adjust_params::from_params(kind, &last, None, mode) else { return Some(id) };
+    if let imagenor_doc::Adjustment::ChannelMixer { cmyk, .. } = &adjustment
+        && cmyk.is_some() != (mode == imagenor_doc::ColorMode::Cmyk)
+    {
+        return Some(id);
+    }
     if let (Some(dialog), Value::Object(values)) = (app.ui.dialog_mut(id), imagenor_engine::adjust_params::to_params(&adjustment)) {
         dialog.fields.retain(|k, _| k.starts_with("__"));
         dialog.fields.extend(values);
@@ -318,7 +323,7 @@ fn isolated(app: &ImagenorApp) -> Option<imagenor_engine::channel_cmds::Isolated
 /// and the fields carry no Lab or CMYK records (#5335).
 fn curve_mode(app: &ImagenorApp, kind: &str) -> imagenor_doc::ColorMode {
     let mode = app.session.active().map_or(imagenor_doc::ColorMode::Rgb, |s| s.doc.mode);
-    if kind == "curves" && isolated(app).is_some_and(|c| c.gray.is_some()) { imagenor_doc::ColorMode::Grayscale } else { mode }
+    if matches!(kind, "curves" | "channelMixer") && isolated(app).is_some_and(|c| c.gray.is_some()) { imagenor_doc::ColorMode::Grayscale } else { mode }
 }
 
 /// Dialog body: the kind's editor over the fields, then the Preview checkbox.
@@ -1208,5 +1213,21 @@ mod tests {
     /// The Channel popup's selected value (its option labels are what it shows).
     fn popup_channels(h: &mut Harness<'static, ImagenorApp>) -> Vec<String> {
         h.query_all_by_role(egui::accesskit::Role::ComboBox).filter_map(|n| n.value().map(|s| s.to_string())).collect()
+    }
+}
+
+#[cfg(test)]
+mod native_mixer_dialog_priority_tests {
+    use super::*;
+
+    #[test]
+    fn last_rgb_mixer_does_not_seed_rgb_outputs_into_a_new_cmyk_dialog() {
+        let mut app = ImagenorApp::new(imagenor_engine::Session::new(), Default::default());
+        app.run("file.new", json!({"width": 20, "height": 20, "mode": "cmyk"})).unwrap();
+        app.session.prefs.edit(|p| p.dialogs.insert("image.adjustments.channelMixer".into(), json!({"red": [50, 50, 0, 0]})));
+        let id = open_last(&mut app, "image.adjustments.channelMixer").unwrap();
+        let fields = &app.ui.dialogs.iter().find(|d| d.id == id).unwrap().fields;
+        assert!(fields.contains_key("cyan") && fields.contains_key("black"));
+        assert!(!fields.contains_key("red"));
     }
 }

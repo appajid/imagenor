@@ -112,7 +112,7 @@ pub fn show(app: &mut ImagenorApp, ui: &mut egui::Ui) {
                 Row::Alpha(i) => (
                     doc.channels[i].name.clone(),
                     1 + shown_colors + i,
-                    Some(3 + shown_colors + i).filter(|s| *s <= 9),
+                    Some(3 + shown_colors + i).filter(|s| *s <= if crate::shortcut_dispatch::legacy_channel_layout(app).is_some() { 11 } else { 9 }),
                     view.alpha_shown(i),
                     view.target == ChannelTarget::Alpha(i),
                 ),
@@ -188,11 +188,15 @@ pub fn show(app: &mut ImagenorApp, ui: &mut egui::Ui) {
             let galley = painter.layout_job(job);
             let text_pos = pos2(cell.right() + 10.0, rect.center().y - galley.size().y / 2.0);
             painter.galley(text_pos, galley, t.text);
-            if let Some(slot) = slot {
+            let hint = slot.and_then(|slot| match crate::shortcut_dispatch::legacy_channel_layout(app) {
+                Some(layout) => imagenor_engine::prefs::legacy_channel_key(layout, slot),
+                None => Some(slot.to_string()),
+            });
+            if let Some(key) = hint {
                 painter.text(
                     pos2(rect.right() - 8.0, rect.center().y),
                     Align2::RIGHT_CENTER,
-                    crate::shortcuts::pretty(&format!("Cmd+{slot}")),
+                    crate::shortcuts::pretty(&format!("Cmd+{key}")),
                     theme::mono(11.0),
                     t.text_faint,
                 );
@@ -320,9 +324,10 @@ pub fn show(app: &mut ImagenorApp, ui: &mut egui::Ui) {
             ChannelTarget::LayerMask => json!("mask"),
             ChannelTarget::VectorMask => json!("vectorMask"),
         };
-        let trash = icons::button(ui, "trash", 26.0, false, tl!("Delete current channel"));
+        let can_delete = quick || mask_targeted || matches!(view.target, ChannelTarget::Alpha(_));
+        let trash = ui.add_enabled_ui(can_delete, |ui| icons::button(ui, "trash", 26.0, false, tl!("Delete current channel"))).inner;
         if trash.clicked() {
-            actions.push(("channel.delete".into(), json!({})));
+            actions.push(if quick { ("select.editInQuickMaskMode".into(), json!({"on": false})) } else { ("channel.delete".into(), json!({})) });
         }
         actions.extend(drop(ui, &trash, Footer::Delete));
         let new = icons::button(ui, "plus", 26.0, false, tl!("Create new channel"));
@@ -330,7 +335,7 @@ pub fn show(app: &mut ImagenorApp, ui: &mut egui::Ui) {
             actions.push(("channel.new".into(), json!({})));
         }
         actions.extend(drop(ui, &new, Footer::New));
-        if icons::button(ui, "square-dashed", 26.0, false, tl!("Save selection as channel")).clicked() {
+        if ui.add_enabled_ui(!quick, |ui| icons::button(ui, "square-dashed", 26.0, false, tl!("Save selection as channel"))).inner.clicked() {
             actions.push(("select.saveSelection".into(), json!({})));
         }
         let load = icons::button(ui, "circle-dashed", 26.0, false, tl!("Load channel as selection"));
@@ -364,7 +369,7 @@ pub fn show(app: &mut ImagenorApp, ui: &mut egui::Ui) {
             crate::channel_options_ui::open(app, &p);
             continue;
         }
-        let _ = app.run(&id, p);
+        let _ = if id == "select.editInQuickMaskMode" { crate::menus::quick_mask(app, p) } else { app.run(&id, p) };
     }
     if let Some(on) = mask_click {
         app.ui.mask_target = on;
@@ -388,6 +393,7 @@ fn drop_action(row: Row, name: &str, mask_layer: Option<u64>, on: Footer) -> Opt
         (Footer::Delete, Row::Alpha(i)) => Some(("channel.delete".into(), json!({ "channel": i }))),
         // Asks "Apply mask to layer before removing?", like dropping the mask's Layers thumbnail.
         (Footer::Delete, Row::LayerMask) => Some(crate::mask_trash_prompt::drop_action(mask_layer?, crate::mask_thumbs_ui::MaskKind::Pixel)),
+        (Footer::Delete, Row::QuickMask) => Some(("select.editInQuickMaskMode".into(), json!({"on": false}))),
         (Footer::Delete, _) => None,
         // The engine would name a mask's copy after the composite; Photoshop says "Layer 1 Mask copy".
         (Footer::New, Row::LayerMask) => Some(("channel.duplicate".into(), json!({ "channel": "mask", "name": format!("{name} copy") }))),

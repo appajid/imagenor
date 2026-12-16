@@ -16,6 +16,7 @@
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
+mod black_point;
 pub mod builtin;
 pub mod bundled;
 pub mod clut;
@@ -108,3 +109,5 @@ impl std::fmt::Display for CmsError {
 }
 
 impl std::error::Error for CmsError {}
+
+mod rgb_lut;

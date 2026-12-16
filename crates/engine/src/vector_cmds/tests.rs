@@ -1170,3 +1170,83 @@ fn triangles_and_polygons_take_a_corner_radius_kept_through_edits_and_scaling() 
     s.execute("shape.edit", json!({"layer": id, "transform": [0.5, 0, 0, 0.5, 0, 0]})).unwrap();
     assert!(matches!(live(&s), Some(LiveShape::Polygon { corner_radius, .. }) if (corner_radius - 5.0).abs() < 1e-9));
 }
+
+#[test]
+fn path_set_rejects_a_misspelled_append_operation_before_replacing_the_work_path() {
+    let mut s = session(100, 100, 8);
+    let outer = json!({"subpaths": [{"knots": [[10, 10], [80, 10], [80, 80], [10, 80]]}]});
+    let inner = json!({"subpaths": [{"knots": [[20, 20], [40, 20], [30, 40]]}]});
+    s.execute("path.set", json!({"path": outer})).unwrap();
+    let state = s.active().unwrap();
+    let before = state.doc.clone();
+    let history = state.history.past_len();
+
+    let error = s.execute("path.set", json!({"path": inner, "po": "subtract"})).unwrap_err();
+    assert!(error.to_string().contains("unknown parameter `po`"), "{error}");
+    let state = s.active().unwrap();
+    assert!(std::sync::Arc::ptr_eq(&state.doc, &before));
+    assert_eq!(state.history.past_len(), history);
+
+    s.execute("path.set", json!({"path": inner, "op": "subtract"})).unwrap();
+    let state = s.active().unwrap();
+    let subpaths = &state.doc.work_path.as_ref().unwrap().subpaths;
+    assert_eq!(subpaths.len(), 2);
+    assert_eq!(&subpaths[0], &before.work_path.as_ref().unwrap().subpaths[0]);
+    assert_eq!(subpaths[1].op, PathOp::Subtract);
+    assert_eq!(state.history.past_len(), history + 1);
+}
+
+#[test]
+fn convert_to_shape_rejects_unknown_parameters_before_creating_a_layer() {
+    let mut s = session(100, 100, 8);
+    s.execute("select.rect", json!({"x": 12, "y": 14, "width": 24, "height": 26})).unwrap();
+    let selection = selection_mask(&s);
+    let st = s.active().unwrap();
+    let active = st.active_layer;
+    let layer_count = st.doc.layers.len();
+    let past = st.history.past_len();
+
+    let err = s.execute("select.convertToShape", json!({"tolerence": 1.5, "name": "My Shape"})).unwrap_err().to_string();
+    assert!(err.contains("unknown parameter `tolerence`"), "{err}");
+    let st = s.active().unwrap();
+    assert_eq!(st.active_layer, active);
+    assert_eq!(st.doc.layers.len(), layer_count);
+    assert_eq!(st.history.past_len(), past);
+    assert_eq!(selection_mask(&s), selection);
+
+    let shape = s.execute("select.convertToShape", json!({"name": "My Shape", "stroke": {"width": 3, "color": "#ff0000"}})).unwrap();
+    assert_eq!(shape["name"], "My Shape");
+    assert_eq!(shape["stroke"]["width"].as_f64(), Some(3.0));
+    assert_eq!(s.active().unwrap().history.past_len(), past + 1);
+}
+
+#[test]
+fn path_to_shape_validates_before_consuming_and_undo_restores_the_path() {
+    for depth in [8, 16, 32] {
+        let mut s = session(80, 80, depth);
+        assert!(s.execute("path.toShape", json!({})).is_err());
+        let path = json!({"subpaths": [{"knots": [[12,12], [60,12], [60,60]], "closed": true}]});
+        s.execute("path.set", json!({"path": path})).unwrap();
+        s.execute("path.set", json!({"name": "Saved", "path": path})).unwrap();
+        let before = doc(&s).clone();
+        let steps = s.active().unwrap().history.past_len();
+        let error = s.execute("path.toShape", json!({"nmae": "Saved"})).unwrap_err().to_string();
+        assert!(error.contains("unknown parameter `nmae`"), "{error}");
+        for invalid in
+            [json!({"name":42}), json!({"name":"missing"}), json!({"name":"Saved", "path":path}), json!({"consumeWorkPath":"yes"}), json!({"layerName":" "})]
+        {
+            assert!(s.execute("path.toShape", invalid).is_err());
+            assert_eq!(*doc(&s), before);
+            assert_eq!(s.active().unwrap().history.past_len(), steps);
+        }
+        s.execute("path.toShape", json!({"layerName":"Path shape", "fill":"#1278ab"})).unwrap();
+        assert!(doc(&s).work_path.is_none());
+        assert!(doc(&s).paths.iter().any(|path| path.name == "Saved"));
+        assert_eq!(s.active().unwrap().history.past_len(), steps + 1);
+        assert!(s.undo());
+        assert_eq!(*doc(&s), before);
+        s.execute("path.toShape", json!({"name":"Saved"})).unwrap();
+        assert!(doc(&s).work_path.is_some());
+        assert!(doc(&s).paths.iter().any(|path| path.name == "Saved"));
+    }
+}

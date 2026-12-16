@@ -1,8 +1,10 @@
 # Imagenor vs Adobe Photoshop: target-app parity
 
+Local implementation evidence updated **2026-12-16**: the priority backlog is resolved locally, and the documented CMS SDR accuracy gap is corrected against Little CMS, with RGB→CMYK acceleration retaining the same tolerances. Readiness estimates retain their earlier audit dates.
+
 Owner language scope (2026-10-25): English-only interface; no translation catalogs or language selectors. Prioritize Indian-language document text (Unicode input, fonts, shaping, editing and `.ignr` save/reopen), including Urdu/Sindhi direction. Inherited international-localization parity rows are historical and outside this fork’s scope.
 
-> **Last reviewed:** 2026-10-25 · **Last updated:** 2026-10-25 · **Change:** minor (Help › Check for Updates and an opt-out check once per launch, DIST-220-1 partial, #5485; area type, TYPE-218-10 partial, Type scorecard 5 / 5 / 0; compound layer properties export as separate Photoshop Set events, #8304; JPEG Options dialog landed, FILE-215-19 partial; Print › Functions › Bleed through `file.print`; Content-Aware Move live preview for every selection size, TOOL-213-4 done, #6680; retouching evidence: Pattern Stamp and Background Eraser draw live, only the Mixer Brush is left of TOOL-213-7; fill and adjustment layers copy and paste whole, UI-217-23 partial, #2344; shape layers take Density and Feather, TOOL-214-12 done, #5846; on-canvas corner radius widgets, TOOL-214-12; `.atn` import maps 112 events; Free Transform H/V skew fields; stale rows corrected against `main` and the scorecard, estimates unchanged; Photoshop Actions `.atn` load and save; 2026-10-10: Tilt-Shift measurements added; earlier the same day: major, full re-measure against Photoshop 2026 27.11.0; merged `parity-estimate.md` and the roadmap's honest assessment; stale missing-tool rows corrected: Color Replacement and Red Eye are live toolbar tools, Frame landed; percentages unchanged) · **Target:** Adobe Photoshop 2026
+> **Last reviewed:** 2026-10-25 · **Last updated:** 2026-12-14 · **Change:** minor (completed local priority backlog and native RAW workflows; PDF named spot-plate evidence, local #10384; local TIFF ICC/extra-channel evidence, #7415/#8878; Help › Check for Updates and an opt-out check once per launch, DIST-220-1 partial, #5485; area type, TYPE-218-10 partial, Type scorecard 5 / 5 / 0; compound layer properties export as separate Photoshop Set events, #8304; JPEG Options dialog landed, FILE-215-19 partial; Print › Functions › Bleed through `file.print`; Content-Aware Move live preview for every selection size, TOOL-213-4 done, #6680; retouching evidence: Pattern Stamp and Background Eraser draw live, only the Mixer Brush is left of TOOL-213-7; fill and adjustment layers copy and paste whole, UI-217-23 partial, #2344; shape layers take Density and Feather, TOOL-214-12 done, #5846; on-canvas corner radius widgets, TOOL-214-12; `.atn` import maps 112 events; Free Transform H/V skew fields; stale rows corrected against `main` and the scorecard, estimates unchanged; Photoshop Actions `.atn` load and save; 2026-10-10: Tilt-Shift measurements added; earlier the same day: major, full re-measure against Photoshop 2026 27.11.0; merged `parity-estimate.md` and the roadmap's honest assessment; stale missing-tool rows corrected: Color Replacement and Red Eye are live toolbar tools, Frame landed; percentages unchanged) · **Target:** Adobe Photoshop 2026
 
 The authoritative answer to "how close is Imagenor to Photoshop, and how much work is left". The
 one-page summary is [`ROADMAP.md`](../ROADMAP.md); the ranked work list is [`gaps.md`](gaps.md);
@@ -448,7 +450,7 @@ filled bar. This extends UI reachability and does not claim Photoshop-authored s
 | UI / UX polish | Shortcut audit 214 → 0 failures; dock, Layers rows and menus reworked; first visual-QA sweep found 14 defects (#147–#157). 2026-10-07: the keyboard-only shortcuts with no menu item (⌥[ ⌥] ⌥, ⌥. layer navigation, ⇧⌥[ ⇧⌥] to extend the selection, 1–0 for opacity and ⇧ for flow or fill, ⇧[ ⇧] hardness, ⌥⌘T to transform a copy and ⌥⇧⌘T to step and repeat), ⌥-click colour sampling with painting tools, double-click a Layers row for Layer Style, File › New from Clipboard, a centred main window and remembered Liquify settings (#352, #417, #350, #368, #419, #418). 2026-10-09: canvas zoom is physical at any display scale — 100% is one document pixel per physical display pixel, and every screen-space overlay, cursor, scrollbar, navigator and fit follows it (#1943) | low–medium | Needs recurring visual QA with realistic documents. |
 | Tools | 2026-10-10: Pencil, Mixer Brush, Color Replacement, Patch, Content-Aware Move, Vertical Type, Pattern Stamp and Rotate View are toolbar tools. The only tool still missing is Art History Brush: Frame landed (#2914), Red Eye is a live toolbar tool (`paint.redEye`, TOOL-213-17) and Perspective Crop landed (2026-10-10, #1043, `image.perspectiveCrop`) | low–medium | Patch has a live healing preview. Content-Aware Move is done (`TOOL-213-4`): Move/Extend, Structure/Color, Sample All Layers, Transform On Drop, and a live result preview for every selection the command takes (coarse first for large ones, then exact; 2026-10-16, #6680). Magic/Background Eraser added; live gradients in progress (#180). Magnetic Lasso added 2026-10-08 (live-wire edge tracing, Width/Contrast/Frequency, `select.magneticLasso`). Pattern Stamp added 2026-10-08 (S flyout, `paint.patternStamp`, Aligned / Impressionist). Rotate View (2026-10-09) turns the canvas camera around its centre without rewriting pixels; Reset View and Match Rotation copy the angle. Crop rotation (2026-10-09, #1792): dragging outside the crop frame turns it (⇧ 15° steps, angle readout), and ↵ rotates the document and crops in one undo step (`image.crop` `angle`); the frame turns over the image as in Photoshop's Classic Mode, and the options-bar Straighten is still missing. |
 | Painting | Brush model and Brush Settings panel near Photoshop; .abr/.grd import; persistent presets; pen pressure/tilt on Windows, web, macOS and X11 | medium | Native Wayland pen input open (#79; a pen opens the window through Xwayland meanwhile); X11 pressure confirmed by a user, macOS not yet verified on tablet hardware. |
-| Text / typography | Engine works; caret placement and size editing fixed; OpenType features, text-on-path editing, composer parity partial | medium-low | Measure with the Photoshop-authored set. |
+| Text / typography | Engine works; caret placement and size editing fixed; OpenType features, text-on-path editing, composer parity partial | medium-low | Measure with the Photoshop-authored set. Local 2026-12-14: ICC-managed COLR/SVG palettes in Display P3 and CMYK, exact foreground inks and bounded embedded glyph resources; 311 text tests and native capture verified. |
 | Colour management | Colour-managed canvas (document → monitor), embedded CMYK profiles, linear EXR/HDR, 16-bit float canvas | medium-high | Monitor profile follows only at launch. |
 | Performance | 14k+ px on the GPU at ~⅓ the memory; adjustment preview 285 ms → 4–9 ms; font-size edits 297 ms → 4.6 ms; 2026-10-07: 30 MP TIFF open (banded, parallel strip/tile decode) Deflate 345 → 32 ms, LZW 428 → 43 ms, BigTIFF and every IFD readable; 2026-10-09: 4.2 MP Indexed Color, 256 colours, full-resolution CPU preview p50 3018 → 1061 ms (Ryzen AI 7 350, three measured runs; GPU upload excluded); 2026-10-10: Liquify 3500×2200, 800 px brush, visible 1:1 crop 3.20 → 3.63 ms p50 (5 runs) while refreshing ~9× as many pixels | medium-high on rasters | Complex layout documents still laggy (#125/#128); >16384 px GPU tiling in progress (#49). Liquify now displays source-resolution detail above 100% zoom; its ≤1 ms update target is not met (3.73 ms p95 on a Windows run; GPU upload excluded). Native Indexed Color previews run on one background worker with stale-result rejection; large palettes can still take about a second to compute. Web previews remain synchronous. |
 | Stability | Never-crash lint series, crash guard, `panic_hunt` fuzzing in the gate | medium-high | No field crash data yet. |
@@ -567,6 +569,15 @@ See [method, raw measurements and reproduction](five-algorithm-performance.md).
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-14 | minor | Completed the local priority backlog with native RAW filmstrip/settings/Save Images; no readiness estimate raised |
+| 2026-12-14 | minor | Native PDF/X-1a (#8086), 19 regressions, full corpus/gates and rendered evidence; independent LCMS gap recorded, no readiness estimate changed |
+| 2026-12-14 | minor | Photomerge memory admission (#10463), bounded native decoder/read/type-cache prerequisites, 28 regressions and full corpus/gates; four 24 MP source measurement recorded; no readiness estimate changed |
+| 2026-12-14 | minor | Native timed smoothing and rounded corners (#23767), thirty new regressions, full corpus, native capture and 36 MP before/after brush measurements; no readiness estimate changed |
+| 2026-12-14 | minor | Native legacy channel-shortcut preference and CMYK/Lab/Gray layouts (#14859/#23099), sixteen new regressions, full corpus and two native captures; no readiness estimate changed |
+| 2026-12-14 | minor | Native clipping-group transform previews (#23402), eighteen new regressions, full corpus, two native captures and 24 MP preparation evidence; prior readiness estimates retain their audit dates |
+| 2026-12-14 | minor | Local ICC-managed COLR/SVG font colors (#23467, prerequisite #8247) and RGB transform-preview adjustments (#23259), with full corpus, native captures and performance evidence in the priority verification reports |
+| 2026-12-13 | minor | Local single-page PDF Separation plates (#10384 core), ICC-aware CMYK alternates, native Lab metadata and independent Ghostscript checks; scores unchanged |
+| 2026-12-13 | minor | Local TIFF backports retain up to 16 spot/alpha/Quick Mask planes and document ICC handling; corpus and native compile evidence recorded in competitive-plan.md; estimates and readiness scores unchanged |
 | 2026-10-22 | minor | Platforms: Help › Check for Updates and an opt-out check once per launch (#5485), DIST-220-1 partial; percentages unchanged |
 | 2026-10-21 | minor | #8304: compound layer properties export as separate Set events, rename last; independent Photoshop replay pending; percentages and estimates unchanged |
 | 2026-10-19 | minor | JPEG Options dialog landed (FILE-215-19 partial: no Matte, progressive Scans or size preview); percentages unchanged |
@@ -612,3 +623,105 @@ Final PSD Lab spot validation (2026-10-25): 16 related unit +25 integration test
 `file.exportSpotPlate` exports one original-coverage 16-bit grayscale TIFF, retaining ink metadata and document DPI, independent of display ICC transforms and preview solidity. Four engine tests and automation path-policy regression pass; actual CLI sample inspected as 16-bit by an independent image reader. This is a foundation for plate workflows, not full process/spot print separation, overprint or measured press fidelity. Existing estimated scores unchanged.
 
 2026-11-11 local upstream backport batch: applied merged PhotoCraft #9076 (Average alpha/selection weighting), #12260 (Lab/8 Color Replacement keeps L) and #12381 (Background Eraser uses original picked CMYK inks). Paint127 tests and20 related engine tests pass, one benchmark ignored; strict lint and WASM pass. Scope/revisions and deferred dependent PRs are in competitive-plan.md. No readiness score increased; existing full-CI blockers remain.
+
+
+### Local TIFF ICC and extra-channel evidence — 2026-12-13
+
+Backported #7415/#8878 with the current PSD spot migration preserved. Flat/layered TIFF retain up to 16 alpha, spot and Quick Mask planes; native CMYK samples, document ICC tags, Lab alternates and channel identifiers are covered by the full codec/IO/PSD corpus and six additional local ICC regressions, including a 96-case matrix. CMYK ink metadata uses the source profile, including exports with ICC embedding disabled. Layered Lab and measured press/RIP fidelity remain unverified. No readiness percentage changed; see competitive-plan.md and `plan/verification/tiff-icc-cmyk-2026-12-13/results.json`.
+
+
+### Local PDF named-ink evidence — 2026-12-13
+
+Core #10384 adds single-page spot Separation output and Multichannel plates-only export, using document-profile CMYK alternates and native Lab ink metadata. Full IO/PSD and targeted engine/automation tests pass; Ghostscript independently verifies exact named-ink samples and preserved process inks. This closes the local PDF plate-encoding portion, with preview, PDF/X and physical press validation still open. No estimated readiness percentage changed. Evidence: `plan/verification/pdf-spot-icc-2026-12-13/results.json`.
+
+
+### Priority backlog progress — 2026-12-13
+
+20 priority adaptations passed local verification, including PSD fidelity, recovery safety, export options, shared-tile Curves and GPU cache reuse. Apple silicon native suites and compile gates passed; Windows/Linux runtime, physical print matching and full priority backlog completion are not established. That initial checkpoint is superseded by the completed priority-backlog record below; see plan/upstream-pr-inventory-2026-12-13/execution.md.
+
+### Completed local priority backlog and native RAW workflows — 2026-12-14
+
+Completed the final priority RAW batch (#22238 and #22287), with native filmstrip prerequisite #22207. The remaining 48 entries are resolved as 40 suitable source adaptations and eight reviewed entries requiring no local port; all 68 priority entries now have an explicit disposition. Native multi-image selection/settings/history, serial opening, metadata-preserving sidecar updates and ICC-aware Save Images are tested locally. Forty regressions are new; the complete 17-crate suite passes with 11,543 tests, zero failures and 90 ignored, plus all compatibility gates and inspected native RAW editor/sync/save captures. A synthetic 24 MP development→Display P3→16-bit PNG export measures 1,877.991 ms median and 2,097.468 ms max, process peak about 1.63 GiB. The scorecard records RAW support as partial and 19 of 180 unread preferences; estimated readiness is unchanged. No SDK/dependency migration or publishing. Full RAW adjustment parity, metadata removal, camera coverage, physical print validation remain open; the native CMS/Little CMS SDR discrepancy is resolved in the 2026-12-15 follow-up below. See `plan/verification/priority-backlog-followup-2026-12-13/raw-native-results.json`.
+
+
+### CMS independent accuracy follow-up — 2026-12-15
+
+Closed the documented native CMS discrepancy for the tested SDR scope: corrected Lab BToA
+interpolation, intent-specific source/destination BPC, v4 perceptual reference black mapping,
+signed XYZ handling and integer device-grid precision. Independent Little CMS 2.19 testing
+covers 672,240 conversions across eleven profiles, four intents, BPC on/off and three sample
+depths, with maximum error 2/255; the six original failing inputs are now within 1/255.
+19,152 portable reference cases protect these paths. Alpha and extra channels remain exact.
+
+The 24 MP RGB→CMYK8 benchmark costs approximately 555 ms versus 57 ms previously; original
+profile evaluation replaces a coarse resampled grid. HDR extensions, physical print matching,
+unsupported ICC elements and press certification remain separate limitations. Historical
+reports retain their original measurements; readiness estimates are unchanged. Current
+local evidence: `plan/verification/cms-lcms-accuracy-2026-12-15/`.
+
+| Date | Revision | Evidence |
+|---|---|---|
+| 2026-12-15 | minor | CMS SDR accuracy gap corrected; live Little CMS and portable regression evidence, explicit performance tradeoff |
+
+
+### CMS RGB→CMYK performance follow-up — 2026-12-15
+
+The accuracy-preserving RGB→CMYK path now compiles its separable RGB/XYZ/Lab prefix and retains
+the original CMYK CLUT. Exact integer tone tables/XYZ contributions, a shared CIE table and
+four-channel interpolation reduce the matched 24 MP repeating RGB8 fixture from 407.3 ms to
+101.3 ms (4.02×); random RGB16 improves from 419.7 ms to 128.1 ms (3.28×). GRACoL random RGB8
+improves from 496.6 ms to 227.9 ms (2.18×). These matched results replace the slow initial
+accuracy path; historical measurements remain intact.
+
+Both small and warmed-table Little CMS oracles pass 1,344,480 conversions with the existing
+2/255 SDR budget and stricter original-gap check unchanged. An exhaustive 16,777,216-color P3
+RGB8 gate stays within one code of precise evaluation. Precise float behavior, signed shadows,
+alpha and extra channels remain covered. Native print certification and unsupported ICC
+features remain separate; readiness estimates are unchanged. Evidence:
+`plan/verification/cms-rgb-cmyk-performance-2026-12-15/`.
+
+| Date | Revision | Evidence |
+|---|---|---|
+| 2026-12-15 | minor | Compiled RGB/CMYK prefix, matched 24 MP benchmarks, unchanged Little CMS accuracy budgets |
+
+
+### Exact CMS float32 performance follow-up — 2026-12-15
+
+Extended the RGB→CMYK optimization to precise float buffers, including in-place operations.
+The evaluator preserves analytic CIE math and checks float bits before reusing RGB8/16 tone
+results. Continuous/HDR values remain analytic; complex tails use the original evaluator when
+reuse cannot help. Integer kernels and the frozen accuracy budget retain their algorithms.
+
+Paired 24 MP Display P3→synthetic CMYK measurements: RGB16-derived float32 improves from
+318.0 to 132.6 ms (2.40×), RGB8-derived float32 from 314.5 to 137.1 ms (2.29×), continuous
+float32 from 321.0 to 255.9 ms (1.25×), and signed HDR from 329.4 to 237.2 ms (1.39×).
+GRACoL RGB16-derived float32 improves from 436.3 to 242.1 ms (1.80×); generic GRACoL HDR
+remains near baseline. Raw integer controls are retained rather than claiming new integer gains.
+
+Fourteen million pixels compare byte-identical before/after, including mixed domains and
+adjacent float values; 1,344,480 independent Little CMS comparisons retain the existing SDR
+limits. Physical calibration, unsupported ICC elements and readiness estimates are unchanged.
+Evidence: `plan/verification/cms-float32-performance-2026-12-15/`.
+
+| Date | Revision | Evidence |
+|---|---|---|
+| 2026-12-15 | minor | Exact float32 prefix, bit-checked tone reuse, paired 24 MP benchmarks, byte identity and unchanged LCMS limits |
+
+
+### GRACoL HDR float32 follow-up — 2026-12-16
+
+Compiled sampled-shaper tails around Lab-indexed CMYK CLUTs using the original table values
+and interpolation. GRACoL's HDR path now avoids generic stage dispatch while retaining exact
+RGB curves, f64 XYZ accumulation and analytic signed CIE behavior. Matched 24 MP HDR timing
+improves from 573.7 to 453.8 ms (1.26×); continuous float32 from 536.5 to 471.1 ms. The report
+retains all integer/synthetic controls and their timing variation.
+
+Sixteen million float pixels compare byte-identical before/after, including wide signed HDR
+and extras. Both Little CMS oracles pass the existing limits for 1,344,480 conversions; no
+golden values, profiles, dependencies or readiness estimates change. Physical calibration
+and unsupported ICC elements remain separate. Evidence:
+`plan/verification/gracol-hdr-performance-2026-12-16/`.
+
+| Date | Revision | Evidence |
+|---|---|---|
+| 2026-12-16 | minor | Exact sampled-tail compilation, paired GRACoL HDR benchmark and unchanged LCMS/signed-HDR precision |

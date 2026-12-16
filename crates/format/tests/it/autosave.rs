@@ -304,3 +304,87 @@ fn failed_cleanup_after_commit_does_not_fail_the_save() {
     assert_eq!(load_path(&dir).unwrap(), doc);
     std::fs::remove_dir_all(dir.parent().unwrap()).unwrap();
 }
+
+/// Autosaves are unsaved documents: on Unix the folders the autosaver makes are owner-only, and a
+/// recovery folder that already exists keeps its mode.
+#[cfg(unix)]
+#[test]
+fn the_autosaver_makes_owner_only_folders() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    let base = temp_dir("recovery-modes");
+    let doc = Arc::new(rich_doc(ColorMode::Rgb, SampleType::U8));
+    // A recovery folder that doesn't exist yet is made with the first autosave, owner-only like
+    // its bundle.
+    let new = base.join("new");
+    let saver = Autosaver::new(&new, "doc-1");
+    saver.request(doc.clone(), 1, None, SaveOptions::default());
+    saver.flush().expect("a save ran").unwrap();
+    assert_eq!(mode(&new), 0o700);
+    assert_eq!(mode(&new.join("doc-1.ignr")), 0o700);
+    // A folder that already exists keeps its mode; the bundle made inside it is owner-only.
+    let old = base.join("old");
+    std::fs::create_dir_all(&old).unwrap();
+    std::fs::set_permissions(&old, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let saver = Autosaver::new(&old, "doc-1");
+    saver.request(doc, 1, None, SaveOptions::default());
+    saver.flush().expect("a save ran").unwrap();
+    assert_eq!(mode(&old), 0o755);
+    assert_eq!(mode(&old.join("doc-1.ignr")), 0o700);
+    std::fs::remove_dir_all(base).unwrap();
+}
+
+/// #9034: while a document's autosave replaces its entry, a listing (another launch's recovery
+/// prompt, or the launch's own check after closing a second document) sees that entry exactly
+/// once. On Windows the sidecar used to be replaced through `ReplaceFileW`, which moves the old
+/// sidecar to a backup name before moving the new one in: a listing in between found the bundle
+/// without a sidecar and listed it a second time (or, the other way round, not at all).
+#[test]
+fn a_listing_during_an_autosave_sees_the_entry_exactly_once() {
+    let dir = temp_dir("listing-during-autosave");
+    let doc = Document::new("Busy", imagenor_doc::Size { width: 4, height: 4 }, ColorMode::Rgb, SampleType::U8);
+    let initial = Autosaver::new(&dir, "busy");
+    initial.request(Arc::new(doc.clone()), 1, None, SaveOptions::default());
+    assert!(initial.flush().is_some_and(|r| r.is_ok()));
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let writer = {
+        let (dir, done) = (dir.clone(), done.clone());
+        std::thread::spawn(move || {
+            // Sets `done` however the thread ends, so a failing writer stops the listing loop
+            // and `join` reports its panic instead of the test hanging.
+            struct SetOnDrop(Arc<std::sync::atomic::AtomicBool>);
+            impl Drop for SetOnDrop {
+                fn drop(&mut self) {
+                    self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+            }
+            let _done = SetOnDrop(done);
+            let saver = Autosaver::new(&dir, "busy");
+            for revision in 2..=200 {
+                saver.request(Arc::new(doc.clone()), revision, None, SaveOptions::default());
+                // Wait for this write, so every revision replaces the sidecar once.
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+                let completed = loop {
+                    assert!(std::time::Instant::now() < deadline, "autosave timed out");
+                    let completed = saver.take_completed();
+                    if !completed.is_empty() {
+                        break completed;
+                    }
+                    std::thread::yield_now();
+                };
+                assert!(completed.iter().all(|(_, result)| result.is_ok()), "revision {revision}: {completed:?}");
+            }
+            saver.flush()
+        })
+    };
+    let mut listings = 0u32;
+    while !done.load(std::sync::atomic::Ordering::SeqCst) {
+        let entries = list_recovery(&dir);
+        let keys: Vec<&str> = entries.iter().map(|e| e.info.key.as_str()).collect();
+        assert_eq!(keys, ["busy"], "listing {listings} during an autosave: {entries:?}");
+        listings += 1;
+    }
+    assert!(writer.join().unwrap().is_some_and(|r| r.is_ok()));
+    assert!(listings > 0);
+    std::fs::remove_dir_all(dir).unwrap();
+}

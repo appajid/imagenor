@@ -36,6 +36,7 @@ pub mod cutout_cmds;
 pub mod display_color;
 pub mod distort_cmds;
 pub mod doc_path;
+pub mod document_fonts;
 pub mod document_preset_cmds;
 pub mod edit_cmds;
 pub mod edit_menu_cmds;
@@ -80,6 +81,8 @@ pub mod lens_cmds;
 pub mod link_watch;
 pub mod magnetic_cmds;
 pub mod mask_view_cmds;
+/// Shared native physical-memory detection for CPU and GPU admission.
+pub mod memory;
 mod migrate_cmds;
 pub mod mode_cmds;
 pub mod multichannel_cmds;
@@ -128,6 +131,7 @@ mod trap_cmds;
 pub mod type_area_cmds;
 pub mod type_caret_cmds;
 pub mod type_cmds;
+pub mod type_edit_steps;
 pub mod type_extra_cmds;
 pub mod type_mask_cmds;
 pub mod type_spell_cmds;
@@ -226,6 +230,8 @@ pub struct DocState {
     pub last_damage: Option<imagenor_geom::Rect>,
     /// Coalescing key of the latest history step (see [`Session::execute`]'s `coalesce` param).
     pub coalesce: Option<String>,
+    /// Intermediate changes of the open type editor, inside its single history state.
+    pub type_steps: type_edit_steps::TypeSteps,
     /// Channels panel: targeted channel and eye toggles (view state, not history).
     pub channel_view: channel_cmds::ChannelView,
     /// Select › Isolate Layers: the Layers panel lists only these layers (empty = off; view state).
@@ -259,19 +265,32 @@ impl DocState {
     /// Trim the history to its budget, counting the tiles only History panel snapshots hold
     /// against it too (#4530). Returns how many states were dropped.
     pub fn trim_history(&mut self) -> usize {
-        let snaps: Vec<&Document> = self.snapshots.iter().map(|s| &*s.doc).collect();
-        self.history.trim_with(&self.doc, &snaps)
+        self.type_steps.limit(self.history.max_states);
+        let dropped = {
+            let pins: Vec<&Document> = self.snapshots.iter().map(|snap| &*snap.doc).chain(self.type_steps.documents()).collect();
+            self.history.trim_with(&self.doc, &pins)
+        };
+        if self.history.max_bytes != 0 {
+            while !self.type_steps.is_empty() && self.memory_bytes() > self.history.max_bytes {
+                self.type_steps.discard_oldest();
+            }
+        }
+        dropped
     }
 
     /// Pixel bytes of the document, the tiles only its history holds and the tiles only its
     /// History panel snapshots hold.
     pub fn memory_bytes(&self) -> usize {
-        let snaps: Vec<&Document> = self.snapshots.iter().map(|s| &*s.doc).collect();
+        let snaps: Vec<&Document> = self.snapshots.iter().map(|s| &*s.doc).chain(self.type_steps.documents()).collect();
         self.history.pixel_bytes(&self.doc).saturating_add(self.history.extra_bytes(&self.doc, &snaps))
     }
 
     pub fn new(doc: Document, path: Option<String>) -> Self {
         let active_layer = doc.top_layer();
+        let channel_view = channel_cmds::ChannelView {
+            alpha_visible: (0..doc.channels.len()).map(|i| imagenor_compose::multichannel::is_overprint_spot(&doc, i)).collect(),
+            ..Default::default()
+        };
         let mut history = History::default();
         history.set_current_layers(LayerTarget { active: active_layer, selected: active_layer.into_iter().collect() });
         Self {
@@ -288,7 +307,8 @@ impl DocState {
             view_revision: 0,
             last_damage: None,
             coalesce: None,
-            channel_view: Default::default(),
+            type_steps: Default::default(),
+            channel_view,
             isolated_layers: Vec::new(),
             symmetry: None,
             fx_collapsed: Vec::new(),
@@ -304,7 +324,9 @@ impl DocState {
     /// Robust against stale state: ids no longer in the document are skipped, and if the active
     /// layer was changed without updating the set, the selection is just the active layer.
     pub fn selected_layers(&self) -> Vec<LayerId> {
-        let Some(active) = self.active_layer else { return Vec::new() };
+        let Some(active) = self.active_layer else {
+            return Vec::new();
+        };
         let set: &[LayerId] = if self.selected_layers.contains(&active) { &self.selected_layers } else { std::slice::from_ref(&active) };
         self.doc.walk().into_iter().map(|(_, _, l)| l.id).filter(|id| set.contains(id)).collect()
     }
@@ -373,11 +395,24 @@ pub struct ToolState {
     /// the inks the person picked (#4196). Matched by colour, so it follows a swap, a reset or a
     /// mask pair without bookkeeping.
     pub cmyk_picks: Vec<([f32; 3], [f32; 4])>,
+    /// Native inks for the current and alternate foreground/background pairs.
+    pub cmyk_roles: CmykRoles,
 }
+
+/// Native CMYK association by pixel/mask pair and foreground/background role.
+pub type CmykRoles = [[Option<([f32; 3], [f32; 4])>; 2]; 2];
 
 impl ToolState {
     /// How many CMYK picks are remembered.
-    const CMYK_PICKS: usize = 8;
+    pub const CMYK_PICKS: usize = 8;
+
+    pub const PIXEL_COLORS: [[f32; 4]; 2] = [[0.0, 0.0, 0.0, 1.0], [1.0, 1.0, 1.0, 1.0]];
+
+    /// Legacy-compatible JSON swatches, in persistent pixel/mask order.
+    pub fn saved_colors(pairs: [[[f32; 4]; 2]; 2], picks: &[([f32; 3], [f32; 4])]) -> serde_json::Value {
+        let [[foreground, background], [mask_foreground, mask_background]] = pairs;
+        serde_json::json!({"foreground":foreground,"background":background,"maskForeground":mask_foreground,"maskBackground":mask_background,"cmykPicks":picks})
+    }
 
     /// Remember that sRGB colour `rgb` was picked as the inks `cmyk` (each 0..1).
     pub fn remember_cmyk(&mut self, rgb: [f32; 3], cmyk: [f32; 4]) {
@@ -392,6 +427,42 @@ impl ToolState {
         self.cmyk_picks.iter().rev().find(|(c, _)| *c == rgb).map(|(_, k)| *k)
     }
 
+    /// Store the native inks for the current foreground (0) or background (1).
+    pub fn remember_role_cmyk(&mut self, role: usize, inks: [f32; 4]) {
+        let color = if role == 0 { self.foreground } else { self.background };
+        self.cmyk_roles[0][role] = Some(([color[0], color[1], color[2]], inks));
+    }
+
+    /// Return native inks only while their associated RGB still matches.
+    pub fn picked_role_cmyk(&self, role: usize) -> Option<[f32; 4]> {
+        let color = if role == 0 { self.foreground } else { self.background };
+        let rgb = [color[0], color[1], color[2]];
+        self.cmyk_roles[0][role].filter(|(stored_rgb, _)| *stored_rgb == rgb).map(|(_, inks)| inks)
+    }
+
+    /// Clear an association when its colour is explicitly replaced.
+    pub fn clear_role_cmyk(&mut self, role: usize) {
+        self.cmyk_roles[0][role] = None;
+    }
+
+    /// Resolve an explicitly supplied RGB colour only when its native inks
+    /// are unambiguous. Never choose arbitrarily between two different
+    /// foreground/background separations with the same displayed RGB.
+    pub fn matching_cmyk(&self, rgb: [f32; 3]) -> Option<[f32; 4]> {
+        let foreground = [self.foreground[0], self.foreground[1], self.foreground[2]] == rgb;
+        let background = [self.background[0], self.background[1], self.background[2]] == rgb;
+
+        match (foreground, background) {
+            (true, true) => {
+                let a = self.picked_role_cmyk(0);
+                let b = self.picked_role_cmyk(1);
+                if a == b { a } else { None }
+            }
+            (true, false) => self.picked_role_cmyk(0),
+            (false, true) => self.picked_role_cmyk(1),
+            (false, false) => self.picked_cmyk(rgb),
+        }
+    }
     /// Photoshop's colour pair for a layer mask that has none yet: white foreground, black
     /// background (reveal-paint first).
     pub const MASK_COLORS: [[f32; 4]; 2] = [[1.0, 1.0, 1.0, 1.0], [0.0, 0.0, 0.0, 1.0]];
@@ -413,6 +484,7 @@ impl ToolState {
             return false;
         }
         self.mask_targeted = mask;
+        self.cmyk_roles.swap(0, 1);
         let [fg, bg] = std::mem::replace(&mut self.other_colors, [self.foreground, self.background]);
         self.foreground = fg;
         self.background = bg;
@@ -437,6 +509,7 @@ impl Default for ToolState {
             mask_targeted: false,
             other_colors: Self::MASK_COLORS,
             cmyk_picks: Vec::new(),
+            cmyk_roles: [[None; 2]; 2],
         }
     }
 }
@@ -473,6 +546,8 @@ pub struct Session {
     pub journal: Vec<(String, Value)>,
     /// Coalescing key of the command being executed.
     coalesce_request: Option<String>,
+    type_step_order: u64,
+    type_note: Option<(imagenor_doc::DocId, u64)>,
     /// Pixels copied with Edit › Copy / Cut (shared by all documents, like Photoshop).
     pub clipboard: Option<edit_cmds::Clip>,
     /// Layer › Layer Style › Copy Layer Style: the effects and the Blending Options
@@ -795,7 +870,9 @@ impl Session {
 
     /// [`Self::disabled_reason`] for a call with `params`.
     pub fn disabled_reason_with(&self, id: &str, params: &Value) -> Option<String> {
-        let Some(s) = commands::find(id) else { return Some(format!("unknown command `{id}`")) };
+        let Some(s) = commands::find(id) else {
+            return Some(format!("unknown command `{id}`"));
+        };
         self.precondition(s, &channel_cmds::inject_target(self, id, params.clone())).err().or_else(|| self.job_conflict(id, s.journal))
     }
 
@@ -814,8 +891,12 @@ impl Session {
     /// Whether `id` is a layer command whose `"layer"` param names an existing layer, so it needs no
     /// active layer (#2457). Matches how `layer_param` resolves the layer when the command runs.
     fn names_existing_layer(&self, id: &str, params: &Value) -> bool {
-        matches!(id, "layer.hideLayers" | "layer.showLayers" | "layer.renameLayer")
-            && params.get("layer").and_then(Value::as_u64).is_some_and(|l| self.active().is_some_and(|st| st.doc.layer(LayerId(l)).is_some()))
+        (matches!(id, "layer.hideLayers" | "layer.showLayers" | "layer.renameLayer")
+            && params.get("layer").and_then(Value::as_u64).is_some_and(|l| self.active().is_some_and(|st| st.doc.layer(LayerId(l)).is_some())))
+            || (id == "layer.renameLayer"
+                && params.get("layers").and_then(Value::as_array).is_some_and(|ids| {
+                    !ids.is_empty() && ids.iter().all(|id| id.as_u64().is_some_and(|id| self.active().is_some_and(|st| st.doc.layer(LayerId(id)).is_some())))
+                }))
     }
 
     /// The precondition of a command whose params document `"layer":id` (it acts on that layer),
@@ -894,18 +975,25 @@ impl Session {
         let damage = layer_multi_cmds::step_damage(&before, &st.doc);
         let keep_clean = st.keeps_clean(&before);
         let key = self.coalesce_request.clone();
+        let order = self.next_type_order();
         let st = self.active_mut().ok_or(EngineError::NoDocument)?;
         let layers = st.layer_target();
+        let coalesced = key.is_some() && st.coalesce == key && st.history.can_undo();
+        let noted = st.type_steps.note(key.as_deref(), coalesced, &before, prior.clone(), order, st.history.max_states);
+        let noted_document = st.doc.id;
         if key.is_none() || st.coalesce != key || !st.history.can_undo() {
             st.history.set_current_layers(prior);
             st.history.record(label, before, layers);
-            st.trim_history();
         } else {
             st.history.set_current_layers(layers);
         }
         st.coalesce = key;
+        st.trim_history();
         st.bump_revision(keep_clean);
         st.last_damage = damage;
+        if noted {
+            self.type_note = Some((noted_document, order));
+        }
         self.samplers_removed += samplers_removed;
         if damage.is_none_or(|d| !d.is_empty()) {
             // Free the mask early; a stale entry would only miss (it is keyed by pixels).
@@ -979,7 +1067,9 @@ impl Session {
                 busy.extend(mine);
                 continue;
             }
-            let Some(st) = self.docs.iter_mut().find(|st| st.doc.id == doc_id) else { continue };
+            let Some(st) = self.docs.iter_mut().find(|st| st.doc.id == doc_id) else {
+                continue;
+            };
             let snapshot = st.doc.clone();
             let mut doc = (*snapshot).clone();
             let mut changed = false;
@@ -1007,8 +1097,11 @@ impl Session {
         if self.active_job().is_some() {
             return false;
         }
-        let Some(st) = self.active_mut() else { return false };
+        let Some(st) = self.active_mut() else {
+            return false;
+        };
         st.coalesce = None;
+        st.type_steps = Default::default();
         match st.history.undo(st.doc.clone()) {
             // Undo Clear History: the list comes back, the document is the same one. Not an
             // edit: keep a clean document clean (the revision still moves for the panels).
@@ -1045,8 +1138,11 @@ impl Session {
         if self.active_job().is_some() {
             return false;
         }
-        let Some(st) = self.active_mut() else { return false };
+        let Some(st) = self.active_mut() else {
+            return false;
+        };
         st.coalesce = None;
+        st.type_steps = Default::default();
         match st.history.redo(st.doc.clone()) {
             Some((mut d, layers)) => {
                 if d.name != st.doc.name {
@@ -1120,3 +1216,86 @@ mod tests;
 
 #[cfg(test)]
 mod fx_mode_tests;
+
+#[cfg(test)]
+mod cmyk_same_rgb_diagnostic_tests {
+    use serde_json::json;
+
+    #[test]
+    fn foreground_and_background_keep_distinct_inks_with_same_rgb() {
+        let mut s = crate::Session::new();
+
+        let foreground = [0.0, 0.0, 0.0, 1.0];
+        let background = [0.5, 0.5, 0.5, 1.0];
+
+        s.execute(
+            "tools.setColors",
+            json!({
+                "foreground": "#000000",
+                "background": "#000000",
+                "foregroundCmyk": foreground,
+                "backgroundCmyk": background
+            }),
+        )
+        .unwrap();
+
+        assert_eq!(s.tools.picked_role_cmyk(0), Some(foreground));
+        assert_eq!(s.tools.picked_role_cmyk(1), Some(background));
+
+        // Swap exchanges both RGB and the native CMYK separations.
+        s.execute("tools.swapColors", json!({})).unwrap();
+
+        assert_eq!(s.tools.picked_role_cmyk(0), Some(background));
+        assert_eq!(s.tools.picked_role_cmyk(1), Some(foreground));
+
+        // Default colors must clear both native associations.
+        s.execute("tools.defaultColors", json!({})).unwrap();
+
+        assert_eq!(s.tools.picked_role_cmyk(0), None);
+        assert_eq!(s.tools.picked_role_cmyk(1), None);
+    }
+
+    #[test]
+    fn mask_target_keeps_its_own_cmyk_associations() {
+        let mut s = crate::Session::new();
+
+        let foreground = [0.0, 0.0, 0.0, 1.0];
+        let mask_inks = [0.5, 0.5, 0.5, 1.0];
+
+        s.execute(
+            "tools.setColors",
+            json!({
+                "foreground": "#000000",
+                "foregroundCmyk": foreground
+            }),
+        )
+        .unwrap();
+
+        assert!(s.tools.target_mask(true));
+        assert_eq!(s.tools.picked_role_cmyk(0), None);
+
+        s.execute(
+            "tools.setColors",
+            json!({
+                "foreground": "#000000",
+                "foregroundCmyk": mask_inks
+            }),
+        )
+        .unwrap();
+
+        assert_eq!(s.tools.picked_role_cmyk(0), Some(mask_inks));
+
+        assert!(s.tools.target_mask(false));
+        assert_eq!(s.tools.picked_role_cmyk(0), Some(foreground));
+
+        assert!(s.tools.target_mask(true));
+        assert_eq!(s.tools.picked_role_cmyk(0), Some(mask_inks));
+    }
+}
+
+mod pdf_options;
+
+#[cfg(test)]
+mod pdf_options_tests;
+
+pub mod raw_save_options;

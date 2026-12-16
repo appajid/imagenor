@@ -186,8 +186,13 @@ pub fn quick_export_selected_layers_png(app: &mut ImagenorApp) -> Result<Value, 
     }
     // Capture all sources before showing the dialog: changing selection or document while it
     // is open cannot change which layers get exported.
-    let docs: Vec<_> =
-        layers.into_iter().map(|id| imagenor_engine::layer_menu_cmds::layer_document(&st.doc, id).map_err(|e| e.to_string())).collect::<Result<_, _>>()?;
+    let docs: Vec<_> = layers
+        .into_iter()
+        .map(|id| {
+            let one = imagenor_engine::layer_menu_cmds::layer_document(&st.doc, id).map_err(|e| e.to_string())?;
+            working_export_source(&app.session, Arc::new(one)).map(|d| (*d).clone())
+        })
+        .collect::<Result<_, _>>()?;
     let suggested = format!("{}.png", export_name(&st.doc.name));
     app.pick_save(&suggested, move |app, path| {
         if !path.to_ascii_lowercase().ends_with(".png") {
@@ -255,8 +260,36 @@ fn source_document_from(doc: Arc<Document>, f: &Map<String, Value>) -> Result<Ar
     }
 }
 
+fn working_export_source(session: &imagenor_engine::Session, mut doc: Arc<Document>) -> Result<Arc<Document>, String> {
+    if doc.icc_profile.is_none() && matches!(doc.mode, imagenor_doc::ColorMode::Rgb | imagenor_doc::ColorMode::Grayscale) {
+        let profile = imagenor_engine::color_cmds::export_working_profile(session, doc.mode).map_err(|e| e.to_string())?;
+        Arc::make_mut(&mut doc).icc_profile = Some(profile.to_bytes());
+    }
+    Ok(doc)
+}
+
+fn preview_working_source(app: &ImagenorApp, ctx: &egui::Context, doc: Arc<Document>) -> Result<Arc<Document>, String> {
+    if doc.icc_profile.is_some() || !matches!(doc.mode, imagenor_doc::ColorMode::Rgb | imagenor_doc::ColorMode::Grayscale) {
+        return Ok(doc);
+    }
+    let revision = app.session.active().map_or(0, |s| s.revision);
+    let settings = &app.session.color.settings;
+    let signature = (revision, settings.working_rgb.clone(), settings.working_gray.clone(), settings.intent.clone());
+    let key = egui::Id::new(("export-source-profile", doc.id.0));
+    type Entry = ((u64, String, String, String), Arc<Document>);
+    if app.session.authorize.is_none()
+        && let Some((stored, source)) = ctx.data(|d| d.get_temp::<Entry>(key))
+        && stored == signature
+    {
+        return Ok(source);
+    }
+    let source = working_export_source(&app.session, doc)?;
+    ctx.data_mut(|d| d.insert_temp(key, (signature, source.clone())));
+    Ok(source)
+}
+
 fn source_document(app: &ImagenorApp, f: &Map<String, Value>) -> Result<Arc<Document>, String> {
-    source_document_from(app.session.active().ok_or("no document")?.doc.clone(), f)
+    source_document_from(working_export_source(&app.session, app.session.active().ok_or("no document")?.doc.clone())?, f)
 }
 
 fn s(f: &Map<String, Value>, k: &str) -> String {
@@ -427,6 +460,9 @@ fn settings(f: &Map<String, Value>) -> ExportSettings {
     let metadata = s(f, "metadata");
     ExportSettings {
         jpeg_quality: (fmt == "jpg").then_some(quality),
+        // Photoshop's 1-7 Export As presets measured 4:2:0 at 1-4 and 4:4:4 at 5-7.
+        // An exact mapping to 1-100 is unestablished; reuse Imagenor's Save for Web cutoff.
+        jpeg_chroma_subsampling: fmt == "jpg" && quality <= 50,
         webp_lossless: fmt != "webp" || lossless(f),
         webp_quality: (fmt == "webp" && !lossless(f)).then_some(quality),
         xmp_all: metadata == "all",
@@ -849,6 +885,13 @@ fn preset_fields(app: &mut ImagenorApp, ui: &mut egui::Ui, f: &mut Map<String, V
 pub fn body(app: &mut ImagenorApp, ui: &mut egui::Ui, f: &mut Map<String, Value>) {
     let t = Tokens::get(ui.ctx());
     let Some(doc) = app.session.active().map(|s| s.doc.clone()) else { return };
+    let doc = match preview_working_source(app, ui.ctx(), doc) {
+        Ok(doc) => doc,
+        Err(e) => {
+            ui.label(e);
+            return;
+        }
+    };
     ui.horizontal_top(|ui| {
         // Left: settings.
         ui.vertical(|ui| {
@@ -927,7 +970,15 @@ pub fn body(app: &mut ImagenorApp, ui: &mut egui::Ui, f: &mut Map<String, Value>
         // Right: preview + estimated size.
         ui.vertical(|ui| {
             let layer = f.get("__layer").and_then(Value::as_u64);
-            let key = egui::Id::new(("export-preview", doc.id.0, app.session.active().map_or(0, |s| s.revision), layer));
+            let key = egui::Id::new((
+                "export-preview",
+                doc.id.0,
+                app.session.active().map_or(0, |s| s.revision),
+                layer,
+                app.session.color.settings.working_rgb.clone(),
+                app.session.color.settings.working_gray.clone(),
+                app.session.color.settings.intent.clone(),
+            ));
             let sig = format!(
                 "{}{}{}{}{}{}{}{}{}{}{}{}{}",
                 s_fmt(f),
@@ -1016,7 +1067,8 @@ pub fn confirm(app: &mut ImagenorApp, f: &Map<String, Value>) -> Result<Value, S
 
 /// Exports `doc` to `path` with the dialog settings `f` (Export As, and its replayed action step).
 fn write_export(app: &mut ImagenorApp, doc: &Document, f: &Map<String, Value>, path: &str) -> Result<Value, String> {
-    let out = export_document(doc, f, None)?;
+    let source = working_export_source(&app.session, Arc::new(doc.clone()))?;
+    let out = export_document(&source, f, None)?;
     let export = app.services.export.as_ref().ok_or("no exporter configured")?;
     let (bytes, warnings) = export(&out, path, &settings(f))?;
     let write = app.services.write.as_mut().ok_or("no writer configured")?;
@@ -1052,8 +1104,13 @@ pub(crate) fn replay(app: &mut ImagenorApp, params: &Value) -> Result<Value, Str
 /// when asked, so changing the selection or document meanwhile can't change what is exported.
 fn confirm_layers(app: &mut ImagenorApp, f: &Map<String, Value>, ids: &[imagenor_doc::LayerId]) -> Result<Value, String> {
     let st = app.session.active().ok_or("no document")?;
-    let docs: Vec<Document> =
-        ids.iter().map(|id| imagenor_engine::layer_menu_cmds::layer_document(&st.doc, *id).map_err(|e| e.to_string())).collect::<Result<_, _>>()?;
+    let docs: Vec<Document> = ids
+        .iter()
+        .map(|id| {
+            let one = imagenor_engine::layer_menu_cmds::layer_document(&st.doc, *id).map_err(|e| e.to_string())?;
+            working_export_source(&app.session, Arc::new(one)).map(|d| (*d).clone())
+        })
+        .collect::<Result<_, _>>()?;
     if docs.is_empty() {
         return Err("no selected layers".into());
     }
@@ -1063,7 +1120,8 @@ fn confirm_layers(app: &mut ImagenorApp, f: &Map<String, Value>, ids: &[imagenor
     app.pick_save(&suggested, move |app, path| {
         let mut exported = Vec::new();
         for (doc, path) in docs.iter().zip(batch_paths(&path, &docs)) {
-            let out = export_document(doc, &f, None)?;
+            let source = working_export_source(&app.session, Arc::new(doc.clone()))?;
+            let out = export_document(&source, &f, None)?;
             let export = app.services.export.as_ref().ok_or("no exporter configured")?;
             let (bytes, warnings) = export(&out, &path, &settings)?;
             let write = app.services.write.as_mut().ok_or("no writer configured")?;
@@ -1523,6 +1581,109 @@ mod tests {
         assert_eq!(settings(&f).jpeg_quality, Some(85));
     }
 
+    /// Read the main JPEG frame, skipping complete segments rather than searching marker bytes:
+    /// APP metadata can contain a thumbnail JPEG with its own frame and different sampling.
+    fn jpeg_sampling_factors(bytes: &[u8]) -> [(u8, u8); 3] {
+        assert_eq!(bytes.get(..2), Some([0xff, 0xd8].as_slice()), "JPEG SOI");
+        let mut offset = 2;
+        loop {
+            assert_eq!(bytes.get(offset), Some(&0xff), "JPEG marker prefix");
+            while bytes.get(offset) == Some(&0xff) {
+                offset += 1;
+            }
+            let marker = *bytes.get(offset).expect("JPEG marker");
+            offset += 1;
+            match marker {
+                0x01 | 0xd0..=0xd8 => continue, // Standalone markers have no length.
+                0x00 | 0xd9 | 0xda => panic!("JPEG has no frame before scan/end"),
+                _ => {}
+            }
+            let length_bytes = bytes.get(offset..offset + 2).expect("JPEG segment length");
+            let length = usize::from(u16::from_be_bytes([length_bytes[0], length_bytes[1]]));
+            assert!(length >= 2, "JPEG segment length includes its two length bytes");
+            let end = offset.checked_add(length).expect("JPEG segment end");
+            let segment = bytes.get(offset + 2..end).expect("complete JPEG segment");
+            if matches!(marker, 0xc0..=0xc3 | 0xc5..=0xc7 | 0xc9..=0xcb | 0xcd..=0xcf) {
+                assert_eq!(segment.get(5), Some(&3), "JPEG frame must have three components");
+                assert_eq!(segment.len(), 6 + 3 * 3, "JPEG frame component descriptors");
+                return std::array::from_fn(|i| {
+                    let sampling = segment[6 + 3 * i + 1];
+                    (sampling >> 4, sampling & 0x0f)
+                });
+            }
+            offset = end;
+        }
+    }
+
+    #[test]
+    fn jpeg_export_sampling_skips_embedded_thumbnail() {
+        // An APP segment contains an entire 4:2:0 thumbnail; the main frame is 4:4:4.
+        let frame_420 = [0xff, 0xc0, 0, 17, 8, 0, 1, 0, 1, 3, 1, 0x22, 0, 2, 0x11, 1, 3, 0x11, 1];
+        let mut thumbnail = vec![0xff, 0xd8];
+        thumbnail.extend_from_slice(&frame_420);
+        thumbnail.extend_from_slice(&[0xff, 0xd9]);
+        assert_eq!(jpeg_sampling_factors(&thumbnail), [(2, 2), (1, 1), (1, 1)]);
+        let mut jpeg = vec![0xff, 0xd8, 0xff, 0xe1];
+        jpeg.extend_from_slice(&u16::try_from(thumbnail.len() + 2).unwrap().to_be_bytes());
+        jpeg.extend_from_slice(&thumbnail);
+        jpeg.push(0xff); // Marker fill byte before the main frame.
+        let mut frame_444 = frame_420;
+        frame_444[11] = 0x11;
+        jpeg.extend_from_slice(&frame_444);
+        assert_eq!(jpeg_sampling_factors(&jpeg), [(1, 1); 3]);
+    }
+
+    /// High-quality JPEG must keep the colour detail of a transparent graphic over its background;
+    /// lower qualities use chroma subsampling, including at the quality-50 boundary.
+    #[test]
+    fn jpeg_export_preserves_fine_colour_edges() {
+        use imagenor_doc::{Color, ColorMode, Layer, SampleType, Size};
+        use imagenor_geom::Rect;
+
+        for depth in [SampleType::U8, SampleType::U16, SampleType::F32] {
+            let mut doc = Document::with_background("colour detail", Size::new(32, 16), ColorMode::Rgb, depth, Color::WHITE);
+            let mut graphic = Layer::raster("transparent graphic", doc.pixel_format());
+            for x in (0..32).step_by(2) {
+                graphic.surface_mut().unwrap().fill_rect(Rect::from_xywh(x, 0, 1, 16), &[1.0, 0.0, 0.0, 1.0]);
+            }
+            doc.layers.push(graphic);
+            let before = doc.clone();
+            for quality in [1, 50, 51, 85, 100] {
+                let fields = json!({"format": "jpg", "quality": quality, "scale": 100}).as_object().unwrap().clone();
+                let out = export_document(&doc, &fields, None).unwrap();
+                let encoded = imagenor_io::export(&out, "detail.jpg", &settings(&fields).io_options()).unwrap();
+                let expected_sampling = if quality <= 50 { [(2, 2), (1, 1), (1, 1)] } else { [(1, 1); 3] };
+                assert_eq!(jpeg_sampling_factors(&encoded.bytes), expected_sampling, "{depth:?}, quality {quality}: JPEG sampling");
+                let decoded = imagenor_codecs::decode(&encoded.bytes).unwrap().convert(imagenor_codecs::ChannelLayout::Rgb, imagenor_codecs::SampleType::U8);
+                assert_eq!(decoded.dimensions(), (32, 16), "{depth:?}, quality {quality}");
+                // Lower qualities also lose detail to quantization, independently of chroma sampling.
+                if quality == 100 {
+                    let mut max_error = 0;
+                    for (i, pixel) in decoded.data().as_chunks::<3>().0.iter().enumerate() {
+                        let expected: [u8; 3] = if i % 32 % 2 == 0 { [255, 0, 0] } else { [255, 255, 255] };
+                        for (actual, expected) in pixel.iter().zip(expected) {
+                            max_error = max_error.max(actual.abs_diff(expected));
+                        }
+                    }
+                    assert!(max_error <= 8, "{depth:?}: JPEG at quality 100 loses colour detail by {max_error} levels");
+                }
+                assert_eq!(doc, before, "{depth:?}, quality {quality}: export leaves the layered source unchanged");
+            }
+        }
+    }
+
+    #[test]
+    fn jpeg_export_settings_follow_quality_sampling_cutoff() {
+        for quality in 1..=100 {
+            let fields = json!({"format": "jpg", "quality": quality}).as_object().unwrap().clone();
+            let options = settings(&fields).io_options();
+            assert_eq!(options.encode.jpeg_quality, quality);
+            assert_eq!(options.encode.jpeg_chroma_subsampling, quality <= 50, "quality {quality}");
+        }
+        // Save As retains the codec's existing sampling default.
+        assert!(ExportSettings::default().io_options().encode.jpeg_chroma_subsampling);
+    }
+
     /// #1353: a scale that changes only the height (the width rounds back to the original)
     /// used to be skipped, so the exported file kept the original size while the dialog
     /// labelled it as scaled.
@@ -1772,3 +1933,7 @@ mod tests {
         assert_eq!(f.get("sizing"), Some(&json!("scale")));
     }
 }
+
+#[cfg(test)]
+#[path = "export_working_profile_tests.rs"]
+mod export_working_profile_tests;

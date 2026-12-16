@@ -139,10 +139,12 @@ pub struct Stylus {
     peak: f32,
     /// The pen's touch contacts in the raw input, so a held pen is no press-and-hold right click.
     pub(crate) pen_contacts: PenContacts,
+    pub(crate) barrel: crate::pen_barrel::BarrelRightClick,
     /// The egui frame [`Self::update_for_frame`] last ran in.
     updated_frame: Option<u64>,
     /// Tilt X, tilt Y, rotation of each point of the current drag (parallel to its points).
     pub(crate) stroke: Vec<[f32; 3]>,
+    stroke_pen: Vec<bool>,
     /// Time in milliseconds of each point of the current drag (parallel to its points), from
     /// [`Stylus::clock_ms`]. Speed spacing, airbrush build-up and smoothing catch-up use it.
     pub(crate) times: Vec<f64>,
@@ -169,8 +171,10 @@ impl Default for Stylus {
             current: None,
             peak: 0.0,
             pen_contacts: PenContacts::default(),
+            barrel: Default::default(),
             updated_frame: None,
             stroke: Vec::new(),
+            stroke_pen: Vec::new(),
             times: Vec::new(),
             clock_ms: 0.0,
         }
@@ -373,13 +377,16 @@ impl Stylus {
         self.prev = None;
         self.peak = self.frame.iter().fold(0.0, |m, s| m.max(s.pressure));
         self.stroke.clear();
+        self.stroke_pen.clear();
         self.times.clear();
         self.record_point();
     }
 
     /// Record the tilt/rotation and time of a point just added to the drag.
     pub(crate) fn record_point(&mut self) {
-        let s = self.sample().unwrap_or_default();
+        let sample = self.sample();
+        self.stroke_pen.push(sample.is_some());
+        let s = sample.unwrap_or_default();
         self.stroke.push([s.tilt_x, s.tilt_y, s.rotation]);
         self.times.push(self.clock_ms);
     }
@@ -392,6 +399,22 @@ impl Stylus {
     /// Time of drag point `i` (the last known time past the end).
     pub(crate) fn point_ms(&self, i: usize) -> f64 {
         self.times.get(i).or(self.times.last()).copied().unwrap_or(0.0)
+    }
+
+    pub(crate) fn pen_at(&self, i: usize) -> bool {
+        self.stroke_pen.get(i).or(self.stroke_pen.last()).copied().unwrap_or(false)
+    }
+
+    /// Recorded input identity in the optional ninth numeric array field (1 pen, 0 mouse).
+    /// Keep the legacy public point formatter unchanged for clients that need only pose/time.
+    pub(crate) fn stroke_points_identified(&self, points: &[[f64; 3]]) -> Vec<Vec<f64>> {
+        let mut out = self.stroke_points(points);
+        for (i, p) in out.iter_mut().enumerate() {
+            p.resize(9, 0.0);
+            p[7] = 1.0;
+            p[8] = if self.pen_at(i) { 1.0 } else { 0.0 };
+        }
+        out
     }
 
     /// Stroke points for `paint.stroke`: `[x, y, pressure]`, extended with
@@ -778,15 +801,15 @@ mod tests {
         tool_event(&mut app, ToolEvent::Up { x: 100.0, y: 40.0 }, m);
         let (id, p) = app.session.journal.iter().rev().find(|(id, _)| id == "paint.stroke").cloned().unwrap();
         assert_eq!(id, "paint.stroke");
-        assert_eq!(p["points"][0], json!([10.0, 40.0, 0.2f32 as f64, 40.0, 0.0, 30.0]));
-        assert_eq!(p["points"][1], json!([100.0, 40.0, 0.9f32 as f64, 10.0, -5.0, 60.0]));
-        // A mouse stroke stays at full pressure with plain [x, y, p] points.
+        assert_eq!(p["points"][0], json!([10.0, 40.0, 0.2f32 as f64, 40.0, 0.0, 30.0, 0.0, 1.0, 1.0]));
+        assert_eq!(p["points"][1], json!([100.0, 40.0, 0.9f32 as f64, 10.0, -5.0, 60.0, 0.0, 1.0, 1.0]));
+        // A mouse stroke stays at full pressure and explicitly records mouse identity.
         app.stylus.feed.set(None);
         let pr = app.stylus.pressure();
         tool_event(&mut app, ToolEvent::Down { x: 10.0, y: 60.0, pressure: pr }, m);
         tool_event(&mut app, ToolEvent::Up { x: 90.0, y: 60.0 }, m);
         let (_, p) = app.session.journal.iter().rev().find(|(id, _)| id == "paint.stroke").cloned().unwrap();
-        assert_eq!(p["points"][0], json!([10.0, 60.0, 1.0]));
+        assert_eq!(p["points"][0], json!([10.0, 60.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0]));
     }
 
     #[test]

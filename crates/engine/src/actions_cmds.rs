@@ -329,6 +329,7 @@ fn record(s: &mut Session, p: &Value) -> Result<Value> {
         s.actions.touch();
         s.actions.list.len() - 1
     };
+    crate::type_edit_steps::forget(s);
     s.actions.recording = Some((s.journal.len(), idx));
     s.actions.take = s.actions.take.wrapping_add(1);
     let name = s.actions.list.get(idx).map(|a| a.name.clone()).unwrap_or_default();
@@ -347,6 +348,7 @@ pub(crate) fn flush_recording(s: &mut Session) -> Result<()> {
         return Err(bad("actions.stop", "the action being recorded no longer exists"));
     }
     let steps: Vec<_> = pending_steps(s, idx).cloned().collect();
+    crate::type_edit_steps::forget(s);
     s.actions.recording = Some((s.journal.len(), idx));
     if !steps.is_empty() {
         s.actions.list[idx].steps.extend(steps);
@@ -411,6 +413,7 @@ fn run_recorded(s: &mut Session, action: &Action, from: usize) -> (u64, Option<V
 /// for diagnostics, but record just the named call in the parent action.
 pub fn begin_playback(s: &mut Session, action: &Action) -> Result<Option<(usize, usize)>> {
     flush_recording(s)?;
+    crate::type_edit_steps::forget(s);
     if s.actions.playing == 0 {
         s.actions.playback_steps = 0;
     }
@@ -421,6 +424,7 @@ pub fn begin_playback(s: &mut Session, action: &Action) -> Result<Option<(usize,
 }
 
 pub fn finish_playback(s: &mut Session, recording: Option<(usize, usize)>, action: &Action, from: usize) {
+    crate::type_edit_steps::forget(s);
     s.actions.playback_stack.pop();
     s.actions.playing = s.actions.playing.saturating_sub(1);
     if let Some((_, idx)) = recording {
@@ -430,6 +434,7 @@ pub fn finish_playback(s: &mut Session, recording: Option<(usize, usize)>, actio
 
 /// Resume recording into action `idx` and journal the named call that suspended it.
 pub fn restore_recording(s: &mut Session, idx: usize, action: &str, from: usize) {
+    crate::type_edit_steps::forget(s);
     s.actions.recording = Some((s.journal.len(), idx));
     let mut params = json!({"action": action});
     if from > 0 {
@@ -1115,6 +1120,19 @@ mod tests {
             let px = |d: &imagenor_doc::Document| d.layers[0].surface().unwrap().read_region(r);
             assert_eq!(px(&replayed), px(&direct), "depth {depth}: same pixels as the direct run");
         }
+    }
+
+    #[test]
+    fn continued_brush_drag_is_recorded_after_recording_starts() {
+        let mut s = Session::new();
+        s.execute("tools.setBrush", json!({"brush": {"size": 60}, "coalesce": "drag"})).unwrap();
+        s.execute("actions.record", json!({"name": "Drag"})).unwrap();
+        s.execute("tools.setBrush", json!({"brush": {"size": 10}, "coalesce": "drag"})).unwrap();
+        s.execute("tools.setBrush", json!({"brush": {"size": 15}, "coalesce": "drag"})).unwrap();
+        s.execute("actions.stop", json!({})).unwrap();
+        let action = s.execute("actions.get", json!({"action": "Drag"})).unwrap();
+        assert_eq!(action["steps"].as_array().unwrap().len(), 1);
+        assert_eq!(action["steps"][0][1]["brush"]["size"].as_f64(), Some(15.0));
     }
 
     #[test]

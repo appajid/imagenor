@@ -21,6 +21,9 @@ use crate::commands::{CommandSpec, layer_param};
 use crate::{EngineError, Result, Session};
 
 mod batch_naming;
+mod raw_save_images;
+pub use crate::pdf_options::{PdfParams, PdfRequest, pdf_params, pdf_x1a_options};
+pub use raw_save_images::{RAW_SAVE_IMAGES, RawSaveInput, raw_save_formats, raw_save_problem, save_raw_images};
 
 // ---------- predicates ----------
 
@@ -85,6 +88,15 @@ pub(crate) fn read_file(path: &str) -> Result<Vec<u8>> {
 #[cfg(target_arch = "wasm32")]
 pub(crate) fn read_file(path: &str) -> Result<Vec<u8>> {
     Err(EngineError::Other(format!("cannot read {path}: no file system on the web")))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn read_file_limited(path: &str, max: u64) -> std::io::Result<Vec<u8>> {
+    imagenor_format::read_file_limited(std::path::Path::new(path), max)
+}
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn read_file_limited(path: &str, _max: u64) -> std::io::Result<Vec<u8>> {
+    Err(std::io::Error::new(std::io::ErrorKind::Unsupported, format!("cannot read {path}: no file system on the web")))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -341,8 +353,9 @@ fn import_result(name: &str, bytes: &[u8]) -> Result<imagenor_io::ImportResult> 
 
 /// What a headless save writes beyond the format: JPEG quality and format, TIFF layers, Targa
 /// bits, DPX bits, DDS compression and mipmaps, PSD previews and the PSD merged image.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(crate) struct SaveOpts {
+    pub embed_icc: Option<bool>,
     /// Photoshop's 0–12 JPEG scale.
     pub quality: Option<f64>,
     /// JPEG Options › Format Options (`"jpegFormat"`); unset, Baseline ("Standard").
@@ -352,6 +365,9 @@ pub(crate) struct SaveOpts {
     /// Targa: 24 or 32 bits per pixel (`"tgaBits"`); unset, 32 with an alpha channel or
     /// transparency, else 24.
     pub tga_bits: Option<imagenor_io::TgaBits>,
+    /// PDF Separation plates; enabled unless explicitly disabled.
+    pub pdf_spot_plates: bool,
+    pub pdf: Option<PdfRequest>,
     /// DPX: 8, 10, 12 or 16 bits per sample (`"dpxBits"`); unset, 8 for an 8-bit document, else 16.
     pub dpx_bits: Option<imagenor_io::DpxBits>,
     /// TIFF: the image compression (`"tiffCompression": "none" | "lzw" | "zip"`); unset, none.
@@ -369,10 +385,13 @@ pub(crate) struct SaveOpts {
 impl Default for SaveOpts {
     fn default() -> Self {
         SaveOpts {
+            embed_icc: None,
             quality: None,
             jpeg_format: None,
             tiff_layers: false,
             tga_bits: None,
+            pdf_spot_plates: true,
+            pdf: None,
             dpx_bits: None,
             tiff_compression: None,
             dds: imagenor_io::DdsOptions::default(),
@@ -391,10 +410,13 @@ impl SaveOpts {
     pub(crate) fn from_params(s: &Session, p: &Value, cmd: &str) -> Result<Self> {
         let file_handling = &s.prefs().file_handling;
         Ok(SaveOpts {
+            embed_icc: None,
             quality: f64_param(p, "quality"),
             jpeg_format: jpeg_format_param(p, cmd)?,
             tiff_layers: p.get("tiffLayers").and_then(Value::as_bool).unwrap_or(false),
             tga_bits: tga_bits_param(p, cmd)?,
+            pdf_spot_plates: pdf_spot_plates_param(p, cmd)?,
+            pdf: pdf_params(p, cmd)?.map(|p| PdfRequest::resolve_for_session(s, &p)).transpose()?,
             dpx_bits: dpx_bits_param(p, cmd)?,
             tiff_compression: tiff_compression_param(p, cmd)?,
             dds: dds_param(p, cmd)?.unwrap_or_default(),
@@ -412,6 +434,14 @@ impl SaveOpts {
 impl From<Option<f64>> for SaveOpts {
     fn from(quality: Option<f64>) -> Self {
         SaveOpts { quality, ..Default::default() }
+    }
+}
+
+/// Whether to save PDF Separation plates; absent or null enables them.
+pub fn pdf_spot_plates_param(p: &Value, cmd: &str) -> Result<bool> {
+    match p.get("pdfSpotPlates") {
+        None | Some(Value::Null) => Ok(true),
+        Some(v) => v.as_bool().ok_or_else(|| EngineError::BadParams { cmd: cmd.into(), msg: format!("`pdfSpotPlates` must be true or false, got {v}") }),
     }
 }
 
@@ -507,6 +537,7 @@ pub(crate) fn encode(doc: &Document, path: &str, save: impl Into<SaveOpts>) -> R
     let mut opts = imagenor_io::ExportOptions {
         tiff_layers: save.tiff_layers,
         tga_bits: save.tga_bits,
+        pdf_spot_plates: save.pdf_spot_plates,
         image_previews: save.image_previews,
         psd_maximize_compatibility: save.psd_maximize_compatibility,
         // Linked files a PSD embeds are resolved against the document being worked on.
@@ -518,11 +549,17 @@ pub(crate) fn encode(doc: &Document, path: &str, save: impl Into<SaveOpts>) -> R
     // No quality chosen: write the file the way it was opened (a JPEG at its own quality, a WebP
     // lossy or lossless as it was), as Photoshop's Save does.
     imagenor_io::apply_file_encoding(doc, &mut opts.encode);
+    if let Some(embed) = save.embed_icc {
+        opts.encode.embed_icc = embed;
+    }
     opts.encode.dpx_bits = save.dpx_bits;
     if let Some(c) = save.tiff_compression {
         opts.encode.tiff_compression = c;
     }
     opts.encode.dds = save.dds;
+    if let Some(pdf) = &save.pdf {
+        opts.pdf = pdf.options_for(doc);
+    }
     if let Some(q) = save.quality {
         let q = jpeg_quality(q);
         opts.encode.jpeg_quality = q;
@@ -717,7 +754,12 @@ fn open_as(s: &mut Session, p: &Value) -> Result<Value> {
     let path = str_param(p, "path", "file.openAs")?.to_string();
     let bytes = read_file(&path)?;
     let as_ext = p.get("as").or_else(|| p.get("format")).and_then(Value::as_str);
-    open_bytes_as(s, &path, &bytes, as_ext, Some(path.clone()))
+    let document_fonts = crate::document_fonts::activate(std::path::Path::new(&path));
+    let mut result = open_bytes_as(s, &path, &bytes, as_ext, Some(path.clone()))?;
+    if let Some(value) = result.as_object_mut() {
+        value.insert("documentFonts".into(), json!(document_fonts));
+    }
+    Ok(result)
 }
 
 // ---------- place ----------
@@ -1178,7 +1220,9 @@ fn conditional_mode_change(s: &mut Session, p: &Value) -> Result<Value> {
         "rgb" => "rgb",
         "cmyk" => "cmyk",
         "lab" => "lab",
-        other => return Err(EngineError::BadParams { cmd: cmd.into(), msg: format!("unsupported target mode \"{other}\" (rgb, grayscale, cmyk, lab)") }),
+        other => {
+            return Err(EngineError::BadParams { cmd: cmd.into(), msg: format!("unsupported target mode \"{other}\" (rgb, grayscale, cmyk, lab)") });
+        }
     };
     let cur = mode_name(s.active().ok_or(EngineError::NoDocument)?.doc.mode);
     // One spelling per source mode, for the array and the single-string forms alike (#7042).
@@ -1248,7 +1292,9 @@ pub(crate) fn batch_inputs_tree(p: &Value, cmd: &str, output: &str) -> Result<Ve
     let recurse = match p.get("includeSubfolders") {
         None | Some(Value::Null) => false,
         Some(Value::Bool(b)) => *b,
-        Some(_) => return Err(EngineError::BadParams { cmd: cmd.into(), msg: "\"includeSubfolders\" must be true or false".into() }),
+        Some(_) => {
+            return Err(EngineError::BadParams { cmd: cmd.into(), msg: "\"includeSubfolders\" must be true or false".into() });
+        }
     };
     match p.get("input").or_else(|| p.get("files")) {
         Some(Value::String(dir)) if recurse => list_images_tree(dir, output, cmd),
@@ -1287,7 +1333,9 @@ pub(crate) fn list_images_tree(dir: &str, skip: &str, cmd: &str) -> Result<Vec<B
         if depth >= MAX_SUBFOLDER_DEPTH {
             continue;
         }
-        let Ok(rd) = std::fs::read_dir(&folder) else { continue };
+        let Ok(rd) = std::fs::read_dir(&folder) else {
+            continue;
+        };
         let mut subs: Vec<(String, PathBuf)> = rd
             .filter_map(|e| e.ok())
             .map(|e| e.path())
@@ -1392,7 +1440,7 @@ fn process_outputs<'a>(
             scratch.add_document(doc, Some(path.to_string()));
             if !f(&mut scratch, &out)? {
                 let d = scratch.active().ok_or(EngineError::NoDocument)?;
-                save_doc(&d.doc, &out, save)?;
+                save_doc(&d.doc, &out, save.clone())?;
             }
             Ok(())
         })();
@@ -1493,6 +1541,7 @@ fn batch(s: &mut Session, p: &Value) -> Result<Value> {
     // one input to the next (failed or not) and back to this session, not restarted per input.
     let carried = std::cell::Cell::new(playback_steps);
     let carried = &carried;
+    let checkpoint_save = save.clone();
     let run = move |scratch: &mut Session, out: &str| {
         scratch.authorize = authorize;
         scratch.actions = actions.clone();
@@ -1517,7 +1566,7 @@ fn batch(s: &mut Session, p: &Value) -> Result<Value> {
             // document left active, it is written as the save found it.
             match saved {
                 Some(doc) if scratch.active().is_none_or(|d| d.doc.id != doc.id) => {
-                    save_doc(&doc, out, save)?;
+                    save_doc(&doc, out, checkpoint_save.clone())?;
                     Ok(true)
                 }
                 _ => Ok(false),
@@ -1563,7 +1612,9 @@ fn load_files_into_stack(s: &mut Session, p: &Value) -> Result<Value> {
     let paths: Vec<String> = match p.get("paths").or_else(|| p.get("input")) {
         Some(Value::Array(a)) => a.iter().filter_map(Value::as_str).map(str::to_string).collect(),
         Some(Value::String(dir)) => list_images(dir)?,
-        _ => return Err(EngineError::BadParams { cmd: cmd.into(), msg: "missing \"paths\"".into() }),
+        _ => {
+            return Err(EngineError::BadParams { cmd: cmd.into(), msg: "missing \"paths\"".into() });
+        }
     };
     if paths.is_empty() {
         return Err(EngineError::BadParams { cmd: cmd.into(), msg: "no files to load".into() });
@@ -1741,6 +1792,15 @@ pub struct LayerExportReport {
     pub skipped: Vec<SkippedExportLayer>,
 }
 
+/// Include ICC Profile: null/unset retains the legacy encoder choice.
+pub(crate) fn icc_profile_param(p: &Value, cmd: &str) -> Result<Option<bool>> {
+    match p.get("iccProfile") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(value)) => Ok(Some(*value)),
+        Some(_) => Err(EngineError::BadParams { cmd: cmd.into(), msg: "iccProfile must be a boolean".into() }),
+    }
+}
+
 /// The same export as [`export_layers_with`], with an explanation for every omitted top-level
 /// layer. Groups export merged, so their children are not separate exports or skips. Encoding
 /// and write failures remain errors, never successful skips. Existing numbering is preserved.
@@ -1751,10 +1811,22 @@ pub fn export_layers_report_with(s: &Session, p: &Value, mut write: impl FnMut(&
     // Callers outside `Session::execute` (headless workspace exports) carry the session's gate
     // into `encode`, so a PSD embeds no file a linked smart object names.
     let _authorization = crate::jobs::render_authorization_scope(s.authorize);
-    let save = SaveOpts::from_params(s, p, cmd)?;
+    let icc = icc_profile_param(p, cmd)?;
+    let mut save = SaveOpts::from_params(s, p, cmd)?;
+    save.embed_icc = icc;
     let d = s.active().ok_or(EngineError::NoDocument)?;
     let prefix = p.get("prefix").and_then(Value::as_str).map(str::to_string).unwrap_or_else(|| stem(&d.doc.name));
-    let doc = d.doc.clone();
+    let mut doc = d.doc.clone();
+    if icc == Some(true) {
+        if doc.mode == ColorMode::Cmyk && format == "png" {
+            // A CMYK layer is rendered to RGB for PNG. Include ICC leaves this export
+            // untagged (#16653); retain the source profile while rendering its colours.
+            save.embed_icc = Some(false);
+        } else if doc.icc_profile.is_none() && doc.mode != ColorMode::Multichannel {
+            let profile = crate::color_cmds::export_working_profile(s, doc.mode)?.to_bytes();
+            std::sync::Arc::make_mut(&mut doc).icc_profile = Some(profile);
+        }
+    }
     let mut report = LayerExportReport::default();
     // Hidden layers never consumed a filename index; adjustments that pass the visibility
     // filter did. Keep those filenames stable while reporting both kinds of omission.
@@ -1776,7 +1848,7 @@ pub fn export_layers_report_with(s: &Session, p: &Value, mut write: impl FnMut(&
         only.clipped = false;
         one.layers = vec![only];
         let name = format!("{}_{:04}_{}.{format}", sanitize(&prefix), index, sanitize(&l.name));
-        let (bytes, _warnings) = encode(&one, &name, save)?;
+        let (bytes, _warnings) = encode(&one, &name, save.clone())?;
         write(&name, &bytes)?;
         report.files.push(name);
     }
@@ -1798,7 +1870,9 @@ fn lut_layers<'a>(doc: &'a Document, ids: Option<&[LayerId]>) -> Result<Vec<&'a 
             if selected.contains(id) {
                 return Err(EngineError::BadParams { cmd: CMD.into(), msg: format!("duplicate layer id {}", id.0) });
             }
-            let Some(layer) = doc.layer(*id) else { return Err(EngineError::NoLayer(*id)) };
+            let Some(layer) = doc.layer(*id) else {
+                return Err(EngineError::NoLayer(*id));
+            };
             if !matches!(layer.content, LayerContent::Adjustment(_)) {
                 return Err(EngineError::BadParams { cmd: CMD.into(), msg: format!("layer {} is not an adjustment layer", id.0) });
             }
@@ -1891,7 +1965,9 @@ fn color_lookup_tables(s: &mut Session, p: &Value) -> Result<Value> {
     let scope = match p.get("scope") {
         None | Some(Value::Null) => "all",
         Some(Value::String(s)) => s.as_str(),
-        Some(_) => return Err(EngineError::BadParams { cmd: CMD.into(), msg: "scope must be all or selected".into() }),
+        Some(_) => {
+            return Err(EngineError::BadParams { cmd: CMD.into(), msg: "scope must be all or selected".into() });
+        }
     };
     if !matches!(scope, "all" | "selected") {
         return Err(EngineError::BadParams { cmd: CMD.into(), msg: "scope must be all or selected".into() });
@@ -1900,10 +1976,14 @@ fn color_lookup_tables(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(EngineError::BadParams { cmd: CMD.into(), msg: "use either layers or scope=selected, not both".into() });
     }
     let explicit: Option<Vec<LayerId>> = if let Some(v) = p.get("layers") {
-        let Some(a) = v.as_array() else { return Err(EngineError::BadParams { cmd: CMD.into(), msg: "layers must be an array of layer IDs".into() }) };
+        let Some(a) = v.as_array() else {
+            return Err(EngineError::BadParams { cmd: CMD.into(), msg: "layers must be an array of layer IDs".into() });
+        };
         let mut out = Vec::with_capacity(a.len());
         for id in a {
-            let Some(id) = id.as_u64() else { return Err(EngineError::BadParams { cmd: CMD.into(), msg: "layer IDs must be unsigned integers".into() }) };
+            let Some(id) = id.as_u64() else {
+                return Err(EngineError::BadParams { cmd: CMD.into(), msg: "layer IDs must be unsigned integers".into() });
+            };
             out.push(LayerId(id));
         }
         Some(out)
@@ -1941,7 +2021,9 @@ fn guides_from_shape(s: &mut Session, p: &Value) -> Result<Value> {
     let id = layer_param(s, p)?;
     let d = s.active().ok_or(EngineError::NoDocument)?;
     let l = d.doc.layer(id).ok_or(EngineError::NoLayer(id))?;
-    let LayerContent::Shape(sh) = &l.content else { return Err(EngineError::Other("the layer is not a shape layer".into())) };
+    let LayerContent::Shape(sh) = &l.content else {
+        return Err(EngineError::Other("the layer is not a shape layer".into()));
+    };
     let (x0, y0, x1, y1) = sh.path.control_bounds().ok_or(EngineError::Other("the shape has no path".into()))?;
     s.edit("New Guides From Shape", |doc, _| {
         for x in [x0, (x0 + x1) / 2.0, x1] {
@@ -2018,7 +2100,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Save a Copy…",
             &["File"],
             Some("Cmd+Alt+S"),
-            r##"{"path":str (format from the extension),"quality":0..12? (JPEG),"jpegFormat":"baseline|optimized|progressive"? (JPEG; default baseline),"layers":bool=true,"overwrite":bool=false (replace the document's own file),"tiffLayers":bool=false (TIFF: keep the layers; flat by default),"tiffCompression":"none|lzw|zip"? (TIFF: image compression; unset, none),"tgaBits":24|32? (TGA: 32 writes the alpha channel, or else the transparency, as the alpha; unset, 32 with an alpha channel or transparency, else 24),"dpxBits":8|10|12|16? (DPX: bits per sample; unset, 8 for an 8-bit document, else 16),"ddsCompression":"none|bc1|bc2|bc3"="none" (DDS: uncompressed, or block compression; BC1 keeps alpha on or off),"ddsMipmaps":bool=false (DDS: also write the full mip chain)}"##,
+            r##"{"path":str (format from the extension),"quality":0..12? (JPEG),"jpegFormat":"baseline|optimized|progressive"? (JPEG; default baseline),"layers":bool=true,"overwrite":bool=false (replace the document's own file),"tiffLayers":bool=false (TIFF: keep the layers; flat by default),"tiffCompression":"none|lzw|zip"? (TIFF: image compression; unset, none),"tgaBits":24|32? (TGA: 32 writes the alpha channel, or else the transparency, as the alpha; unset, 32 with an alpha channel or transparency, else 24),"dpxBits":8|10|12|16? (DPX: bits per sample; unset, 8 for an 8-bit document, else 16),"ddsCompression":"none|bc1|bc2|bc3"="none" (DDS: uncompressed, or block compression; BC1 keeps alpha on or off),"pdfSpotPlates":bool=true (PDF: named Separation plates),"ddsMipmaps":bool=false (DDS: also write the full mip chain)}"##,
             native_doc,
             save_a_copy
         ),
@@ -2081,7 +2163,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Batch…",
             &["File", "Automate"],
             None,
-            r##"{"steps":[[commandId,params]|{"command":id,"params":{}}…] (a recorded action; a Save, Save As or Save a Copy step marks the document written to output, in this command's format and options: as the save found it if it was closed or another document is active at the end, else as the action leaves it; with no such step, the active document at the end),"input":folder|[paths],"includeSubfolders":bool=false (a folder input also takes the images in its subfolders, up to 32 levels and 100000 files; each result keeps its subfolder under output),"output":folder,"format":"same|png|jpg|psd|tiff|…"="same","quality":0..12?,"jpegFormat":"baseline|optimized|progressive"?,"naming":string? (blank keeps source names; {name}, {serial} padded to 3 digits, {date} as YYYY-MM-DD UTC; extension added automatically),"startingSerial":1..4294967295=1 (input position, including failed inputs),"tiffLayers":bool=false,"tiffCompression":"none|lzw|zip"?,"tgaBits":24|32?,"dpxBits":8|10|12|16? (DPX: bits per sample; unset, 8 for an 8-bit document, else 16),"ddsCompression":"none|bc1|bc2|bc3"="none" (DDS: uncompressed, or block compression; BC1 keeps alpha on or off),"ddsMipmaps":bool=false (DDS: also write the full mip chain),"calledActions":[{"name","steps"}…]? (the actions Play Action steps call; default: the session's)} → {files, errors} (an input whose output name was already written in the run goes to errors)"##,
+            r##"{"steps":[[commandId,params]|{"command":id,"params":{}}…] (a recorded action; a Save, Save As or Save a Copy step marks the document written to output, in this command's format and options: as the save found it if it was closed or another document is active at the end, else as the action leaves it; with no such step, the active document at the end),"input":folder|[paths],"includeSubfolders":bool=false (a folder input also takes the images in its subfolders, up to 32 levels and 100000 files; each result keeps its subfolder under output),"output":folder,"format":"same|png|jpg|psd|tiff|…"="same","quality":0..12?,"jpegFormat":"baseline|optimized|progressive"?,"naming":string? (blank keeps source names; {name}, {serial} padded to 3 digits, {date} as YYYY-MM-DD UTC; extension added automatically),"startingSerial":1..4294967295=1 (input position, including failed inputs),"tiffLayers":bool=false,"tiffCompression":"none|lzw|zip"?,"tgaBits":24|32?,"dpxBits":8|10|12|16? (DPX: bits per sample; unset, 8 for an 8-bit document, else 16),"ddsCompression":"none|bc1|bc2|bc3"="none" (DDS: uncompressed, or block compression; BC1 keeps alpha on or off),"pdfSpotPlates":bool=true (PDF: named Separation plates),"ddsMipmaps":bool=false (DDS: also write the full mip chain),"calledActions":[{"name","steps"}…]? (the actions Play Action steps call; default: the session's)} → {files, errors} (an input whose output name was already written in the run goes to errors)"##,
             native,
             batch
         ),
@@ -2090,9 +2172,18 @@ pub fn specs() -> Vec<CommandSpec> {
             "Image Processor…",
             &["File", "Scripts"],
             None,
-            r##"{"input":folder|[paths],"includeSubfolders":bool=false (a folder input also takes the images in its subfolders, up to 32 levels and 100000 files; each result keeps its subfolder under output),"output":folder,"format":"jpg|png|psd|tiff|…"="jpg","quality":0..12=8,"jpegFormat":"baseline|optimized|progressive"?,"tiffLayers":bool=false,"tiffCompression":"none|lzw|zip"?,"tgaBits":24|32?,"dpxBits":8|10|12|16? (DPX: bits per sample; unset, 8 for an 8-bit document, else 16),"ddsCompression":"none|bc1|bc2|bc3"="none" (DDS: uncompressed, or block compression; BC1 keeps alpha on or off),"ddsMipmaps":bool=false (DDS: also write the full mip chain),"width":px?,"height":px? (fit, never enlarge),"convertToSrgb":bool=false} → {files, errors} (an input whose output name was already written in the run goes to errors)"##,
+            r##"{"input":folder|[paths],"includeSubfolders":bool=false (a folder input also takes the images in its subfolders, up to 32 levels and 100000 files; each result keeps its subfolder under output),"output":folder,"format":"jpg|png|psd|tiff|…"="jpg","quality":0..12=8,"jpegFormat":"baseline|optimized|progressive"?,"tiffLayers":bool=false,"tiffCompression":"none|lzw|zip"?,"tgaBits":24|32?,"dpxBits":8|10|12|16? (DPX: bits per sample; unset, 8 for an 8-bit document, else 16),"ddsCompression":"none|bc1|bc2|bc3"="none" (DDS: uncompressed, or block compression; BC1 keeps alpha on or off),"pdfSpotPlates":bool=true (PDF: named Separation plates),"ddsMipmaps":bool=false (DDS: also write the full mip chain),"width":px?,"height":px? (fit, never enlarge),"convertToSrgb":bool=false} → {files, errors} (an input whose output name was already written in the run goes to errors)"##,
             native,
             image_processor
+        ),
+        spec!(
+            RAW_SAVE_IMAGES,
+            "Save Images",
+            &[],
+            None,
+            r##"{"files":[{"path":str,"settings":json?,"demosaic":"ahd|mhc|bilinear"?}…],"options":json? (Save Images options: destination, folder, parts, begin, extension, format, quality, limitSize, limitKb, space, depth, intent, resize, fit, dimensions, resolution, sharpen, sharpenFor, amount) → {files, errors, warnings, nextBegin, stopped} (1–128 raw files, per-image development and ICC conversion; existing files are never replaced; unsupported options are errors)"##,
+            native,
+            raw_save_images::raw_save_images
         ),
         spec!(
             "file.scripts.loadFilesIntoStack",
@@ -2118,7 +2209,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Layers to Files…",
             &["File", "Export"],
             None,
-            r##"{"dir":folder,"format":"png|jpg|psd|tiff|…"="png","prefix":str=document name,"visibleOnly":bool=true,"quality":0..12?,"jpegFormat":"baseline|optimized|progressive"?,"tiffLayers":bool=false,"tiffCompression":"none|lzw|zip"?,"tgaBits":24|32?,"dpxBits":8|10|12|16? (DPX: bits per sample; unset, 8 for an 8-bit document, else 16),"ddsCompression":"none|bc1|bc2|bc3"="none" (DDS: uncompressed, or block compression; BC1 keeps alpha on or off),"ddsMipmaps":bool=false (DDS: also write the full mip chain)} → {files}"##,
+            r##"{"dir":folder,"format":"png|jpg|psd|tiff|…"="png","prefix":str=document name,"visibleOnly":bool=true,"iccProfile":bool? (explicit true embeds the document or session working profile, except CMYK PNG exports carry no ICC; false omits ICC without changing source colour interpretation; unset keeps the previous behaviour),"quality":0..12?,"jpegFormat":"baseline|optimized|progressive"?,"tiffLayers":bool=false,"tiffCompression":"none|lzw|zip"?,"tgaBits":24|32?,"dpxBits":8|10|12|16? (DPX: bits per sample; unset, 8 for an 8-bit document, else 16),"ddsCompression":"none|bc1|bc2|bc3"="none" (DDS: uncompressed, or block compression; BC1 keeps alpha on or off),"pdfSpotPlates":bool=true (PDF: named Separation plates),"ddsMipmaps":bool=false (DDS: also write the full mip chain)} → {files}"##,
             native_doc,
             layers_to_files
         ),
@@ -2219,3 +2310,7 @@ mod aces_exr_tests {
         }
     }
 }
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "working_layers_icc_tests.rs"]
+mod working_layers_icc_tests;

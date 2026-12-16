@@ -440,6 +440,7 @@ fn options_editor(app: &mut ImagenorApp, ui: &mut egui::Ui, paragraph: bool, s: 
         if paragraph {
             let rows: &[(&str, &str, &str)] = &[
                 (tl!("Align"), "align", "align"),
+                ("Composer", "composer", "composer"),
                 (tl!("Indent First"), "first_line_indent_pt", "pt"),
                 (tl!("Indent Left"), "start_indent_pt", "pt"),
                 (tl!("Indent Right"), "end_indent_pt", "pt"),
@@ -454,6 +455,13 @@ fn options_editor(app: &mut ImagenorApp, ui: &mut egui::Ui, paragraph: bool, s: 
                 ui.label(RichText::new(tl!(&label)).color(if on { t.text } else { t.text_faint }).size(11.5));
                 let v = if on { para_attrs[key].clone() } else { resolved_p[key].clone() };
                 ui.add_enabled_ui(on, |ui| match kind {
+                    "composer" => {
+                        let mut value = v.as_str().unwrap_or("singleLine").to_string();
+                        let opts = [("singleLine".to_string(), "Single-line"), ("worldReady".to_string(), "World-Ready Paragraph Composer")];
+                        if crate::widgets::dropdown(ui, &format!("style-composer-{id}"), &mut value, &opts, 150.0) {
+                            set = Some(json!({"composer": value}));
+                        }
+                    }
                     "align" => {
                         let mut a = v.as_str().unwrap_or("Left").to_string();
                         // English values for the engine; labels go through `dropdown`'s `tl!`.

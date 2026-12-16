@@ -373,7 +373,15 @@ impl Profile {
     pub fn pcs_to_device(&self, intent: Intent) -> Result<(Vec<Stage>, Pcs), CmsError> {
         if let Some(l) = Self::lut_for(&self.b2a, intent) {
             let mut st = vec![encode_pcs(self.pcs, l.kind)];
-            st.extend(l.stages.iter().cloned());
+            st.extend(l.stages.iter().cloned().map(|mut stage| {
+                // Match the Lab-indexed output-table interpolation used by Little CMS.
+                if self.pcs == Pcs::Lab
+                    && let Stage::Clut(clut) = &mut stage
+                {
+                    clut.trilinear = clut.inputs == 3;
+                }
+                stage
+            }));
             return Ok((st, self.pcs));
         }
         match self.color_space {

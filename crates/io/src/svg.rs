@@ -1020,7 +1020,7 @@ mod tests {
         }
     }
 
-    /// #4266: a group clipped by one path (the Imagenor icon's rounded square) stays editable
+    /// #4266: a group clipped by one rounded-square path stays editable
     /// shapes with the clip as its vector mask, and looks as resvg draws the drawing; a clip of
     /// two shapes is still rasterised, with the warning.
     #[test]
@@ -1056,10 +1056,22 @@ mod tests {
             .collect();
         let off = ours.chunks(4).zip(theirs.chunks(4)).filter(|(a, b)| a.iter().zip(*b).any(|(x, y)| x.abs_diff(*y) > 48)).count();
         assert!(off < 64, "{off} pixels differ");
-        // The report's file: Imagenor's own icon opens without the clip-path warning.
-        let icon = import_svg("imagenor.svg", include_bytes!("../../../assets/app-icon/imagenor.svg")).unwrap();
-        assert!(icon.warnings.iter().all(|w| !w.contains("clip-path")), "{:?}", icon.warnings);
-        assert!(icon.document.layers.iter().any(|l| l.vector_mask.is_some()), "its rounded square is a vector mask");
+        // A single child inherits the clip when the importer collapses its group. Keep
+        // this fixture independent of branding: the current app icon has no clip path.
+        let single = br##"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64">
+            <defs><clipPath id="c"><rect x="4" y="4" width="40" height="40" rx="10"/></clipPath></defs>
+            <g transform="translate(8 6)" clip-path="url(#c)">
+              <rect width="64" height="64" fill="#2f7bf5"/>
+            </g></svg>"##;
+        let r = import_svg("single-child", single).unwrap();
+        assert!(r.warnings.iter().all(|w| !w.contains("clip-path")), "{:?}", r.warnings);
+        let [child] = r.document.layers.as_slice() else { panic!("one collapsed child") };
+        assert!(matches!(child.content, LayerContent::Shape(_)), "the child stays editable");
+        assert!(child.vector_mask.is_some(), "the collapsed group retains its clip");
+        let rendered = imagenor_compose::flatten(&r.document);
+        assert_eq!(rendered.get(8, 6)[3], 0.0, "outside the transformed clip");
+        assert!(rendered.get(30, 30)[3] > 0.99, "inside the transformed clip");
+        assert_eq!(rendered.get(55, 30)[3], 0.0, "past the transformed clip's right edge");
         // Two shapes in the clip: rasterised, and said so.
         let two = br##"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64">
             <defs><clipPath id="c"><rect width="20" height="20"/><rect x="30" width="20" height="20"/></clipPath></defs>

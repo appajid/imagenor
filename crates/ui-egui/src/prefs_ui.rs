@@ -55,6 +55,9 @@ pub struct Runtime {
     pub(crate) selected_tool: Option<crate::state::Tool>,
     /// The tool owning the session brush and the other tools' brushes, as last remembered.
     pub(crate) tool_brushes: Option<crate::tool_memory::ToolBrushes>,
+    pub(crate) tool_colors: Option<crate::tool_memory::ColorPairs>,
+    pub(crate) tool_cmyk_picks: crate::tool_memory::CmykPicks,
+    pub(crate) tool_cmyk_roles: Option<crate::tool_memory::CmykRoles>,
 }
 
 /// The GPU canvas colours from Preferences › Transparency & Gamut.
@@ -142,7 +145,9 @@ pub(crate) fn step_brightness(app: &mut ImagenorApp, ctx: &egui::Context, lighte
     let current = app.ui.theme;
     let at = BRIGHTNESSES.iter().position(|k| *k == current).unwrap_or(if crate::theme::Tokens::for_kind(current).dark() { 1 } else { 2 });
     let next = if lighter { (at + 1).min(BRIGHTNESSES.len() - 1) } else { at.saturating_sub(1) };
-    let Some(&kind) = BRIGHTNESSES.get(next) else { return Ok(()) };
+    let Some(&kind) = BRIGHTNESSES.get(next) else {
+        return Ok(());
+    };
     if kind == current {
         return Ok(());
     }
@@ -337,7 +342,9 @@ fn recovery(app: &mut ImagenorApp) {
 
 fn start_next_recovery(app: &mut ImagenorApp) {
     while app.prefs_rt.recovery_pending.is_none() {
-        let Some(r) = app.prefs_rt.recovery_queue.pop_front() else { return };
+        let Some(r) = app.prefs_rt.recovery_queue.pop_front() else {
+            return;
+        };
         let label = format!("Recovering {}", r.name);
         let started = app.session.start_job(
             "file.recover",
@@ -402,7 +409,9 @@ pub(crate) fn on_recovery_event(app: &mut ImagenorApp, e: &JobEvent) -> bool {
     if !app.prefs_rt.recovery_pending.as_ref().is_some_and(|(job, _)| *job == e.id) {
         return false;
     }
-    let Some((_, key)) = app.prefs_rt.recovery_pending.take() else { return false };
+    let Some((_, key)) = app.prefs_rt.recovery_pending.take() else {
+        return false;
+    };
     match &e.outcome {
         JobOutcome::Done(v) => finish_recovery(app, &key, v),
         JobOutcome::Failed(err) => crate::notices::error(app, format!("{}: {err}", e.label)),
@@ -614,7 +623,9 @@ fn persist(app: &mut ImagenorApp, now: f64) -> Option<f64> {
 /// Write `ours` over the stored preferences, keeping what another instance (a second browser
 /// tab, another app window) changed there since this one last loaded or saved them.
 fn write_prefs(app: &mut ImagenorApp, ours: &Value) -> Result<(), String> {
-    let Some(save) = app.services.save_prefs.as_mut() else { return Ok(()) };
+    let Some(save) = app.services.save_prefs.as_mut() else {
+        return Ok(());
+    };
     let stored = app.services.load_prefs.as_mut().and_then(|load| load()).and_then(|t| serde_json::from_str::<Value>(&t).ok());
     let text = match (stored, &app.prefs_rt.saved_value) {
         (Some(mut theirs @ Value::Object(_)), Some(base)) => {
@@ -657,6 +668,7 @@ fn merge_changes(base: &Value, ours: &Value, theirs: &mut Value) {
         (Value::Object(b), Value::Object(o), Value::Object(t)) => {
             for (k, ov) in o {
                 match (b.get(k), t.get_mut(k)) {
+                    (Some(bv), Some(tv)) if k == "toolColors" => *tv = imagenor_engine::prefs::merge_tool_colors(bv, ov, tv),
                     (Some(bv), Some(tv)) => merge_changes(bv, ov, tv),
                     // Removed there, unchanged here: it stays removed.
                     (Some(bv), None) if bv == ov => {}
@@ -823,7 +835,9 @@ fn history_log(app: &mut ImagenorApp) {
     if !hl.enabled || hl.file_path.is_empty() || hl.destination == prefs::LogDestination::Metadata {
         return;
     }
-    let Some(append) = app.services.append_text.as_mut() else { return };
+    let Some(append) = app.services.append_text.as_mut() else {
+        return;
+    };
     let mut text = String::new();
     for (id, params) in &app.session.journal[start..] {
         let label = imagenor_engine::commands::find(id).map_or(id.as_str(), |c| c.label).trim_end_matches('…');
@@ -865,7 +879,9 @@ pub fn shortcut_items(app: &ImagenorApp) -> Vec<(String, String, Vec<String>, Op
     let mut tools = Vec::new();
     let mut layer = Vec::new();
     for c in imagenor_engine::command_specs() {
-        if seen.insert(c.id.to_string()) && c.shortcut.is_some() {
+        if seen.insert(c.id.to_string())
+            && (c.shortcut.is_some() || c.id.starts_with("channel.load.slot") || matches!(c.id, "channel.target.slot10" | "channel.target.slot11"))
+        {
             let item = (c.id.to_string(), c.label.to_string(), c.menu.iter().map(|s| s.to_string()).collect::<Vec<_>>(), c.shortcut.map(Into::into));
             if c.menu.is_empty() && tools_key(c.id) {
                 tools.push((item.0, item.1, vec!["Tools".to_string()], item.3));
@@ -1108,7 +1124,9 @@ fn preference_values(p: &prefs::Preferences) -> Map<String, Value> {
 
 /// Compare the editable sections, excluding settings managed outside Preferences.
 pub fn preferences_changed(app: &ImagenorApp, fields: &Map<String, Value>) -> bool {
-    is_preferences(fields) && fields.get("values").and_then(Value::as_object).is_some_and(|values| *values != preference_values(app.session.prefs()))
+    is_preferences(fields)
+        && (fields.get("__resetWarnings").and_then(Value::as_bool) == Some(true)
+            || fields.get("values").and_then(Value::as_object).is_some_and(|values| *values != preference_values(app.session.prefs())))
 }
 
 /// Commit the working copy and keep the current section open. Failure leaves the draft intact.
@@ -1123,6 +1141,7 @@ pub fn apply(app: &mut ImagenorApp, id: u64) -> Result<Value, String> {
     if let Some(d) = app.ui.dialog_mut(id) {
         // Use the validated values as the next draft, including any normalisation by prefs.set.
         d.fields.insert("values".into(), values);
+        d.fields.remove("__resetWarnings");
     }
     Ok(result)
 }
@@ -1162,7 +1181,9 @@ fn field_order(p: &prefs::Preferences, sections: &Map<String, Value>) -> Value {
     let text = serde_json::to_string(p).unwrap_or_default();
     let mut out = Map::new();
     for (id, v) in sections {
-        let Some(start) = text.find(&format!("\"{id}\":{{")) else { continue };
+        let Some(start) = text.find(&format!("\"{id}\":{{")) else {
+            continue;
+        };
         let body = &text[start..];
         let end = body.find('}').unwrap_or(body.len());
         let region = &body[..end];
@@ -1254,6 +1275,7 @@ fn gpu_memory_lines(app: &ImagenorApp) -> Vec<String> {
 /// split camelCase into words (`convertToSrgb` → "Convert to srgb").
 fn humanize(key: &str) -> String {
     match key {
+        "pngTransparency" => return "Transparency".into(),
         "appearanceMode" => return "Appearance Mode".into(),
         "exrAcesCg" => return "Open color-less EXR as ACEScg".into(),
         "darkTheme" => return "Dark Theme".into(),
@@ -1372,6 +1394,7 @@ fn preference_sections(values: &Value, search: &str) -> Vec<(&'static str, &'sta
         .copied()
         .filter(|(id, title)| {
             query.is_empty()
+                || (*id == "general" && "reset all warning dialogs".contains(&query))
                 || title.to_lowercase().contains(&query)
                 || tl!(title).to_lowercase().contains(&query)
                 || values
@@ -1466,6 +1489,14 @@ fn prefs_body(ui: &mut egui::Ui, f: &mut Map<String, Value>, system: Option<egui
                         gpu_status_rows(ui, f.get("__gpuInfo"), f.get("__gpuAdapters"), obj);
                     }
                     ui.add_space(8.0);
+                }
+                if section == "general" && (filter.is_empty() || "reset all warning dialogs".contains(&filter.to_lowercase())) {
+                    if crate::widgets::secondary_button(ui, "Reset All Warning Dialogs", 220.0).clicked() {
+                        f.insert("__resetWarnings".into(), json!(true));
+                    }
+                    if f.get("__resetWarnings").and_then(Value::as_bool) == Some(true) {
+                        ui.label("Warning dialogs will be shown again after Apply or OK.");
+                    }
                 }
                 if search.trim().is_empty()
                     && has_visible_fields(&values, &section)
@@ -1580,6 +1611,7 @@ fn export_field_visible(obj: &Map<String, Value>, key: &str) -> bool {
     match key {
         "convertToSrgb" | "metadata" => format != "exr",
         "jpegQuality" => format == "jpg",
+        "pngTransparency" => format == "png",
         "webpLossless" => format == "webp",
         "webpQuality" => format == "webp" && obj.get("webpLossless").and_then(Value::as_bool) != Some(true),
         _ => true,
@@ -1619,7 +1651,9 @@ fn theme_swatch(ui: &mut egui::Ui, kind: ThemeKind, id: &str, selected: &mut Str
     if resp.on_hover_text(&label).clicked() {
         *selected = id.to_string();
     }
-    let Some(theme) = SavedTheme::parse(id) else { return };
+    let Some(theme) = SavedTheme::parse(id) else {
+        return;
+    };
     let favorite = favorites.contains(&theme);
     let center = rect.right_top() + vec2(-3.0, 3.0);
     let badge = egui::Rect::from_center_size(center, vec2(BADGE * 2.0, BADGE * 2.0));
@@ -1992,6 +2026,10 @@ fn shortcuts_body(app: &mut ImagenorApp, ui: &mut egui::Ui, f: &mut Map<String, 
     // The Set row, then the search (the Menus tab searches too).
     if tab == 0 {
         set_row(app, ui, f, &mut overrides, &mut alt_overrides, &items, &mut message, &mut message_warning);
+        let mut legacy = f.get("legacyChannel").and_then(Value::as_bool).unwrap_or(app.session.prefs().use_legacy_channel_shortcuts);
+        if crate::widgets::checkbox(ui, &mut legacy, tl!("Use Legacy Channel Shortcuts")).clicked() {
+            f.insert("legacyChannel".into(), json!(legacy));
+        }
         ui.add_space(4.0);
     }
     let mut filter = f.get("filter").and_then(Value::as_str).unwrap_or("").to_string();
@@ -2131,7 +2169,9 @@ fn shortcuts_body(app: &mut ImagenorApp, ui: &mut egui::Ui, f: &mut Map<String, 
                     last_top = top;
                 }
                 let name = match shown_path.get(1..) {
-                    Some(rest) if !rest.is_empty() => format!("{} › {}", rest.join(" › "), shown_label),
+                    Some(rest) if !rest.is_empty() => {
+                        format!("{} › {}", rest.join(" › "), shown_label)
+                    }
                     _ => shown_label,
                 };
                 let sel = selected == *id;
@@ -2600,9 +2640,20 @@ pub fn confirm(app: &mut ImagenorApp, f: &Map<String, Value>) -> Result<Value, S
     match f.get("__prefsui").and_then(Value::as_str).unwrap_or("") {
         "prefs" => {
             let values = f.get("values").cloned().unwrap_or(Value::Null);
-            app.run("prefs.set", json!({"path": "", "value": values}))
+            let mut result = app.run("prefs.set", json!({"path": "", "value": values}))?;
+            if f.get("__resetWarnings").and_then(Value::as_bool) == Some(true) {
+                let reset = app.run(prefs::RESET_WARNING_DIALOGS, json!({}))?;
+                let current = app.run("prefs.get", json!({}))?;
+                result[""] = current;
+                result["warningsReset"] = reset["reset"].clone();
+            }
+            Ok(result)
         }
         "shortcuts" => {
+            let legacy = match f.get("legacyChannel") {
+                Some(value) => value.as_bool().ok_or("legacyChannel must be a boolean")?,
+                None => app.session.prefs().use_legacy_channel_shortcuts,
+            };
             let overrides = f.get("overrides").cloned().unwrap_or(json!({}));
             // Shortcuts moved to another command are taken from their old owner (shell
             // commands included, which the engine doesn't know).
@@ -2675,7 +2726,10 @@ pub fn confirm(app: &mut ImagenorApp, f: &Map<String, Value>) -> Result<Value, S
                 "edit.keyboardShortcuts",
                 json!({"reset": true, "set": ov, "alternates": alt, "allowUnknown": true, "removeConflicts": false, "sets": sets, "activeSet": active}),
             )?;
-            app.run("prefs.set", json!({"values": {"menus": {"hidden": hidden, "colors": colors}, "toolbar": {"hidden": toolbar}}}))
+            app.run(
+                "prefs.set",
+                json!({"values": {"menus": {"hidden": hidden, "colors": colors}, "toolbar": {"hidden": toolbar},"useLegacyChannelShortcuts":legacy}}),
+            )
         }
         "presets" => Ok(Value::Null),
         "presetsIO" => {
@@ -4106,11 +4160,11 @@ mod tests {
         assert!(!prefs::is_hidden("enhancedControls.zoomWithTrackpadPinch"));
         assert!(!prefs::is_hidden("enhancedControls.touchGestures"));
         assert!(prefs::is_hidden("enhancedControls.scrubbySliderAcceleration"));
-        // Camera Raw Defaults shows "Open in Camera Raw" and the demosaic method so far.
+        // Native Camera Raw defaults expose the open dialog, demosaic and automatic tone heuristic.
         assert!(has_visible_fields(&values, "rawDefaults"));
         assert!(!prefs::is_hidden("rawDefaults.openInCameraRaw"));
         assert!(!prefs::is_hidden("rawDefaults.demosaic"));
-        assert!(prefs::is_hidden("rawDefaults.applyAutoTone"));
+        assert!(!prefs::is_hidden("rawDefaults.applyAutoTone"));
         assert!(!prefs::is_hidden("general.autoShowHomeScreen"));
         assert!(!prefs::is_hidden("general.animatedZoom"));
         assert!(!prefs::is_hidden("general.zoomResizesWindows"));
@@ -4638,6 +4692,8 @@ mod tests {
         app.sync_views();
         let d = crate::menus::invoke(&mut app, &ctx, "edit.colorSettings", json!({})).unwrap()["dialog"].as_u64().unwrap();
         assert_eq!(app.ui.dialogs.iter().find(|x| x.id == d).unwrap().fields["workingRgb"], "srgb");
+        // Working Spaces › Spot, filled from the current setting like the others.
+        assert_eq!(app.ui.dialogs.iter().find(|x| x.id == d).unwrap().fields["spotDotGain"], json!(app.session.color.settings.spot_dot_gain));
         let note = app.ui.dialogs.iter().find(|x| x.id == d).unwrap().fields["__note"].as_str().unwrap().to_string();
         assert!(note.starts_with("Monitor profile in use: sRGB") && note.contains("fallback"), "{note}");
         assert!(crate::menus::invoke(&mut app, &ctx, "edit.fade", json!({})).is_err());
@@ -4654,3 +4710,7 @@ mod tests {
         assert!(crate::dialogs::confirm(&mut app, d).is_ok());
     }
 }
+
+#[cfg(test)]
+#[path = "reset_warning_dialogs_priority_tests.rs"]
+mod reset_warning_dialogs_priority_tests;

@@ -56,6 +56,34 @@ impl Tile {
         Ok(Tile { data: data.into_boxed_slice() })
     }
 
+    /// Tile-local half-open bounds of the pixels whose alpha (the last `alpha_bytes` bytes of each
+    /// `bpp`-byte pixel) is not all zero bytes, or `None` when every pixel is clear. Works on the
+    /// raw bytes. A negative-zero f32 alpha has a non-zero byte, so it counts as covered: that is
+    /// conservative, never too tight. A layout that cannot describe the tile's pixels gives the
+    /// whole tile, for the same reason.
+    fn alpha_bounds(&self, bpp: usize, alpha_bytes: usize) -> Option<(u16, u16, u16, u16)> {
+        let bytes = self.bytes();
+        let ts = TILE_SIZE as usize;
+        if bpp == 0 || alpha_bytes == 0 || alpha_bytes > bpp || ts.checked_mul(ts).and_then(|n| n.checked_mul(bpp)) != Some(bytes.len()) {
+            return Some((0, 0, ts as u16, ts as u16));
+        }
+        let covered = |px: &[u8]| px.get(bpp - alpha_bytes..).is_some_and(|a| a.iter().any(|&b| b != 0));
+        let (mut x0, mut y0, mut x1, mut y1) = (usize::MAX, usize::MAX, 0usize, 0usize);
+        for (y, row) in bytes.chunks_exact(ts * bpp).enumerate() {
+            // An untouched row of a clear tile is all zero bytes.
+            if row.iter().all(|&b| b == 0) {
+                continue;
+            }
+            let Some(first) = row.chunks_exact(bpp).position(covered) else { continue };
+            let Some(last) = row.chunks_exact(bpp).rposition(covered) else { continue };
+            x0 = x0.min(first);
+            x1 = x1.max(last + 1);
+            y0 = y0.min(y);
+            y1 = y + 1;
+        }
+        (x0 != usize::MAX).then_some((x0 as u16, y0 as u16, x1 as u16, y1 as u16))
+    }
+
     /// Clone this tile's pixel buffer with a fallible reservation.
     pub fn try_clone(&self) -> Result<Self, AllocationError> {
         let bytes = self.data.len();
@@ -390,6 +418,32 @@ impl Surface {
 
     /// Exact bounds of pixels that differ from the default pixel.
     pub fn content_bounds(&self) -> Rect {
+        self.scan_bounds(|t| t.content_bounds(&self.default_pixel))
+    }
+
+    /// Bounds of the pixels that are not clear. When the default pixel is clear (it has alpha 0), a
+    /// clear pixel is empty whatever its stored colour, so this can be tighter than
+    /// `content_bounds`. Otherwise it equals `content_bounds`.
+    pub fn covered_bounds(&self) -> Rect {
+        if !self.default_is_clear() {
+            return self.content_bounds();
+        }
+        let sample_bytes = self.format.sample.bytes();
+        let bpp = self.format.bytes_per_pixel();
+        self.scan_bounds(|t| t.alpha_bounds(bpp, sample_bytes))
+    }
+
+    /// Whether the default pixel is clear: the surface has alpha and the default's alpha bytes are all zero.
+    /// Then [`Surface::covered_bounds`] holds every pixel that is not clear; otherwise the default is content
+    /// everywhere and it falls back to [`Surface::content_bounds`].
+    fn default_is_clear(&self) -> bool {
+        let sample_bytes = self.format.sample.bytes();
+        self.format.alpha
+            && self.default_pixel.len().checked_sub(sample_bytes).and_then(|i| self.default_pixel.get(i..)).is_some_and(|a| a.iter().all(|&b| b == 0))
+    }
+
+    /// Union of the per-tile bounds `f` finds, in surface coordinates.
+    fn scan_bounds(&self, f: impl Fn(&Tile) -> Option<(u16, u16, u16, u16)>) -> Rect {
         if self.tiles.is_empty() {
             return Rect::EMPTY;
         }
@@ -408,7 +462,7 @@ impl Surface {
             if !out.is_empty() && out.contains_rect(&origin) {
                 continue;
             }
-            if let Some((x0, y0, x1, y1)) = t.content_bounds(&self.default_pixel) {
+            if let Some((x0, y0, x1, y1)) = f(t) {
                 out = out.union(&Rect::new(x0.into(), y0.into(), x1.into(), y1.into()).translate(origin.x0, origin.y0));
             }
         }
@@ -2065,6 +2119,63 @@ mod echelon_case {
                 let want = if content.contains(x - dx, y - dy) { s.pixel(x - dx, y - dy) } else { s.default_pixel() };
                 let got = t.pixel(x, y);
                 assert_eq!(got, want, "case {case} fmt {fmt:?} shift ({dx},{dy}) at ({x},{y})");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod coverage_backport_tests {
+    use super::*;
+    #[test]
+    fn covered_bounds_ignores_the_colour_of_clear_pixels() {
+        for fmt in [PixelFormat::RGBA8, PixelFormat::RGBA16, PixelFormat::RGBA32F] {
+            // Clear white over 3x3 tiles, with an opaque square in the middle tile.
+            let mut s = Surface::new(fmt);
+            let filled = Rect::new(0, 0, 3 * TILE_SIZE, 3 * TILE_SIZE);
+            s.fill_rect(filled, &[1.0, 1.0, 1.0, 0.0]);
+            let square = Rect::new(TILE_SIZE + 10, TILE_SIZE + 20, TILE_SIZE + 14, TILE_SIZE + 24);
+            s.fill_rect(square, &[0.0, 0.0, 0.0, 1.0]);
+            assert_eq!(s.covered_bounds(), square, "{fmt:?}");
+            assert_eq!(s.content_bounds(), filled, "{fmt:?}");
+        }
+    }
+
+    #[test]
+    fn covered_bounds_equals_content_bounds_without_a_clear_default() {
+        let mut rgb = Surface::new(PixelFormat::new(imagenor_color::ColorMode::Rgb, SampleType::U8, false));
+        rgb.fill_rect(Rect::new(5, 6, 300, 400), &[1.0, 0.5, 0.0]);
+        assert_eq!(rgb.covered_bounds(), rgb.content_bounds());
+        assert_eq!(rgb.covered_bounds(), Rect::new(5, 6, 300, 400));
+        let mut opaque = Surface::with_default(PixelFormat::RGBA8, &[0.0, 0.0, 0.0, 1.0]);
+        opaque.fill_rect(Rect::new(-40, 3, 70, 90), &[1.0, 1.0, 1.0, 0.0]);
+        assert_eq!(opaque.covered_bounds(), opaque.content_bounds());
+        assert_eq!(opaque.covered_bounds(), Rect::new(-40, 3, 70, 90));
+    }
+
+    #[test]
+    fn covered_bounds_skips_interior_tiles() {
+        // Interior content only; ring tiles present but all-default (unpruned).
+        let mut s = Surface::new(PixelFormat::RGBA8);
+        s.fill_rect(Rect::new(0, 0, 1024, 1024), &[0.0, 0.0, 0.0, 0.0]);
+        s.fill_rect(Rect::new(300, 310, 700, 720), &[1.0, 1.0, 1.0, 1.0]);
+        assert_eq!(s.covered_bounds(), Rect::new(300, 310, 700, 720));
+        // Full-canvas content plus a far-away speck.
+        let mut s = Surface::new(PixelFormat::RGBA8);
+        s.fill_rect(Rect::new(0, 0, 2000, 1500), &[1.0, 1.0, 1.0, 1.0]);
+        s.fill_rect(Rect::new(-700, 4000, -699, 4001), &[1.0, 1.0, 1.0, 0.5]);
+        assert_eq!(s.covered_bounds(), Rect::new(-700, 0, 2000, 4001));
+    }
+
+    #[test]
+    fn alpha_bounds_with_a_bad_layout_keeps_the_whole_tile() {
+        let mut s = Surface::new(PixelFormat::RGBA8);
+        s.fill_rect(Rect::new(0, 0, 4, 4), &[1.0, 1.0, 1.0, 0.0]);
+        let whole = Some((0, 0, TILE_SIZE as u16, TILE_SIZE as u16));
+        for (_, t) in s.tiles() {
+            assert_eq!(t.alpha_bounds(4, 1), None);
+            for (bpp, alpha) in [(0, 1), (4, 0), (4, 5), (3, 1), (usize::MAX, 1)] {
+                assert_eq!(t.alpha_bounds(bpp, alpha), whole, "{bpp} {alpha}");
             }
         }
     }

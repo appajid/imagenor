@@ -12,7 +12,7 @@ use imagenor_geom::Rect;
 use imagenor_raster::{Interrupt, Surface};
 use serde::{Deserialize, Serialize};
 
-use crate::resample::{Resample, resize_surface};
+use crate::resample::{Resample, resize_surface, resize_surface_in_canvas};
 
 /// 3×3 projective matrix, row-major: `[x', y', w'] = H · [x, y, 1]`.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -168,7 +168,7 @@ pub(crate) fn bicubic(t: f64) -> [f64; 4] {
 /// The result has the same format as `src`, with alpha added if `src` had none; pixels outside
 /// the warped quad are transparent.
 pub fn warp_surface(src: &Surface, src_rect: Rect, h: &Homography, interp: Interp) -> Result<Surface, imagenor_raster::AllocationError> {
-    warp(src, src_rect, h, interp, None, &Interrupt::NONE)
+    warp(src, src_rect, h, interp, WarpRegion::default(), &Interrupt::NONE)
 }
 
 /// [`warp_surface`] reporting progress per destination tile; `Ok(None)` once `ctl` is cancelled.
@@ -179,7 +179,7 @@ pub fn warp_surface_with(
     interp: Interp,
     ctl: &Interrupt,
 ) -> Result<Option<Surface>, imagenor_raster::AllocationError> {
-    let out = warp(src, src_rect, h, interp, None, ctl)?;
+    let out = warp(src, src_rect, h, interp, WarpRegion::default(), ctl)?;
     Ok((!ctl.cancelled()).then_some(out))
 }
 
@@ -187,7 +187,7 @@ pub fn warp_surface_with(
 /// `clip` even when part of the source lies at or beyond the map's horizon (a Perspective Crop of a
 /// layer that reaches far past the crop quad), which would make the full warped extent unbounded.
 pub fn warp_surface_clipped(src: &Surface, src_rect: Rect, h: &Homography, interp: Interp, clip: Rect) -> Result<Surface, imagenor_raster::AllocationError> {
-    warp(src, src_rect, h, interp, Some(clip), &Interrupt::NONE)
+    warp(src, src_rect, h, interp, WarpRegion { clip: Some(clip), canvas: None }, &Interrupt::NONE)
 }
 
 /// Is `q` (TL, TR, BR, BL) a usable Perspective Crop quad: finite, strictly convex with every
@@ -294,14 +294,21 @@ fn corner_bounds(corners: &[(f64, f64); 4]) -> Option<Rect> {
 }
 
 /// A cancelled `ctl` skips the remaining tiles; the caller discards the result.
+#[derive(Default)]
+struct WarpRegion {
+    clip: Option<Rect>,
+    canvas: Option<Rect>,
+}
+
 fn warp(
     src: &Surface,
     src_rect: Rect,
     h: &Homography,
     interp: Interp,
-    clip: Option<Rect>,
+    region: WarpRegion,
     ctl: &Interrupt,
 ) -> Result<Surface, imagenor_raster::AllocationError> {
+    let WarpRegion { clip, canvas } = region;
     let mut fmt = src.format();
     let converted;
     let mut src = if fmt.alpha {
@@ -331,7 +338,10 @@ fn warp(
     // Bilinear samples the source directly, as Photoshop's does (exact at 50 % without a prefilter).
     if interp == Interp::Bicubic && scale < 0.999 && scale > 0.0 {
         let f = scale.max(1.0 / 64.0);
-        reduced = resize_surface(src, f, f, Resample::Bicubic);
+        reduced = match canvas {
+            Some(canvas) => resize_surface_in_canvas(src, f, f, Resample::Bicubic, canvas),
+            None => resize_surface(src, f, f, Resample::Bicubic),
+        };
         src = &reduced;
         h = h.mul(&Homography([1.0 / f, 0.0, 0.0, 0.0, 1.0 / f, 0.0, 0.0, 0.0, 1.0]));
         src_rect = crate::resample::scaled_rect(src_rect, f, f);
@@ -548,6 +558,30 @@ fn warp(
     let mut out = out.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner);
     out.prune();
     Ok(out)
+}
+
+/// Warp placed content whose canvas edge repeats during bicubic pre-reduction.
+pub fn warp_surface_in_canvas(
+    src: &Surface,
+    src_rect: Rect,
+    h: &Homography,
+    interp: Interp,
+    canvas: Rect,
+) -> Result<Surface, imagenor_raster::AllocationError> {
+    warp(src, src_rect, h, interp, WarpRegion { clip: None, canvas: Some(canvas) }, &Interrupt::NONE)
+}
+
+/// The canvas-aware warp with tile progress and cancellation.
+pub fn warp_surface_in_canvas_with(
+    src: &Surface,
+    src_rect: Rect,
+    h: &Homography,
+    interp: Interp,
+    canvas: Rect,
+    ctl: &Interrupt,
+) -> Result<Option<Surface>, imagenor_raster::AllocationError> {
+    let out = warp(src, src_rect, h, interp, WarpRegion { clip: None, canvas: Some(canvas) }, ctl)?;
+    Ok((!ctl.cancelled()).then_some(out))
 }
 
 #[cfg(test)]

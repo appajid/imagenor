@@ -46,6 +46,7 @@ fn identity_app() -> (ImagenorApp, RawOpen, Control) {
     let imported = imagenor_io::import("synthetic.dng", &bytes).unwrap();
     let (index, _) = session.open_document(imported.document, None);
     let raw = RawOpen {
+        revision: session.documents()[index].revision,
         document: session.documents()[index].doc.id,
         name: "synthetic.dng".into(),
         path: None,

@@ -1,6 +1,6 @@
 //! Layer › Duplicate Layer… dialog (#3348): the copy's name and its destination document, as in
 //! Photoshop. Only the menu, palette and Layers panel menu open it; ⌘J, Alt-drag and dragging onto
-//! the New Layer button still duplicate at once.
+//! the New Layer button duplicate at once unless Alt is held on that footer drop.
 use crate::{ImagenorApp, state::DialogKind};
 use serde_json::{Map, Value, json};
 const MARK: &str = "__duplicateLayer";

@@ -68,8 +68,8 @@ fn hdr_adjustments_preserve_range_and_cpu_parity() {
         // 32-bit Photoshop rules: unclipped, legacy pivot 127, the mixer's 1/1024 steps and halved constant.
         Adjustment::BrightnessContrast { brightness: 25.0, contrast: 30.0, legacy: true },
         Adjustment::BrightnessContrast { brightness: -20.0, contrast: -30.0, legacy: true },
-        Adjustment::ChannelMixer { matrix: [[0.8, 0.3, -0.1, 0.0], [0.1, 0.9, 0.0, 0.05], [0.0, 0.2, 0.7, 0.0]], monochrome: false },
-        Adjustment::ChannelMixer { matrix: [[0.4, 0.4, 0.2, 0.1], [0.0; 4], [0.0; 4]], monochrome: true },
+        Adjustment::ChannelMixer { matrix: [[0.8, 0.3, -0.1, 0.0], [0.1, 0.9, 0.0, 0.05], [0.0, 0.2, 0.7, 0.0]], monochrome: false, cmyk: None },
+        Adjustment::ChannelMixer { matrix: [[0.4, 0.4, 0.2, 0.1], [0.0; 4], [0.0; 4]], monochrome: true, cmyk: None },
         Adjustment::PhotoFilter { color: [0.97, 0.76, 0.0], density: 0.4, preserve_luminosity: true },
         Adjustment::PhotoFilter { color: [0.2, 0.6, 0.9], density: 0.3, preserve_luminosity: false },
         Adjustment::BlackWhite { weights: [70.0, 20.0, 50.0, 10.0, 90.0, 30.0], tint: Some([0.9, 0.7, 0.5]) },
@@ -682,8 +682,8 @@ fn adjustments() -> Vec<Adjustment> {
         Adjustment::Vibrance { vibrance: 50.0, saturation: -20.0 },
         Adjustment::Vibrance { vibrance: -60.0, saturation: 0.0 },
         Adjustment::Vibrance { vibrance: 0.0, saturation: -100.0 },
-        Adjustment::ChannelMixer { matrix: [[0.5, 0.3, 0.2, 0.0], [0.1, 0.8, 0.1, 0.05], [0.0, 0.2, 0.9, -0.05]], monochrome: false },
-        Adjustment::ChannelMixer { matrix: [[0.4, 0.4, 0.2, 0.0], [0.0; 4], [0.0; 4]], monochrome: true },
+        Adjustment::ChannelMixer { matrix: [[0.5, 0.3, 0.2, 0.0], [0.1, 0.8, 0.1, 0.05], [0.0, 0.2, 0.9, -0.05]], monochrome: false, cmyk: None },
+        Adjustment::ChannelMixer { matrix: [[0.4, 0.4, 0.2, 0.0], [0.0; 4], [0.0; 4]], monochrome: true, cmyk: None },
         Adjustment::PhotoFilter { color: [0.9, 0.6, 0.2], density: 0.4, preserve_luminosity: true },
         Adjustment::PhotoFilter { color: [0.2, 0.6, 0.9], density: 0.3, preserve_luminosity: false },
         Adjustment::BlackWhite { weights: [40.0, 60.0, 40.0, 60.0, 20.0, 80.0], tint: None },
@@ -2054,6 +2054,106 @@ fn layer_effects_move_with_a_layer_overhanging_the_canvas() {
 }
 
 #[test]
+fn group_effects_move_with_the_group() {
+    // A group with a stack of effects dragged with the Move tool (#8334): each whole-pixel move
+    // reuses the group's maps instead of rebuilding every effect, and the result still matches
+    // the CPU. A move that also changes the group's shape rebuilds.
+    let Some(mut g) = gpu() else { return };
+    let mut d = fx_doc(200, 160, SampleType::U8);
+    let a = blob("a", d.pixel_format(), 70.0, 70.0, 26.0, [0.9, 0.4, 0.2]);
+    let b = noise_layer("b", PixelFormat::RGBA8, Rect::new(90, 60, 140, 110), 7, 0.5);
+    let mut grp = Layer::group("g", vec![a, b]);
+    grp.effects.items = vec![
+        Effect::DropShadow(shadow(BlendMode::Multiply, 0.8, 120.0, 6.0, 5.0, 0.0)),
+        Effect::OuterGlow(glow(FxPaint::Color(Color::rgb(1.0, 0.9, 0.2)), GlowTechnique::Softer, 10.0, 0.3, GlowSource::Edge)),
+        Effect::InnerGlow(glow(FxPaint::Gradient(gradient()), GlowTechnique::Softer, 7.0, 0.1, GlowSource::Edge)),
+        Effect::GradientOverlay { common: FxCommon::new(BlendMode::Normal, 0.6), gradient: gradient(), dither: false, interpolation: None },
+        Effect::Stroke(stroke(3.0, StrokePosition::Outside, FxPaint::Color(Color::rgb(0.0, 0.0, 0.0)))),
+    ];
+    d.layers.push(grp);
+    let move_children = |d: &mut Document, dx: i32, dy: i32| {
+        for child in d.layers[1].children_mut().unwrap() {
+            let s = child.surface().unwrap();
+            let moved = s.translated(dx, dy, s.content_bounds());
+            *child.surface_mut().unwrap() = moved;
+        }
+    };
+    let first = fx_check(&mut g, &d, "initial");
+    assert!(first.fx_programs > 0);
+    for (dx, dy) in [(3, 2), (5, -4), (-9, 7)] {
+        move_children(&mut d, dx, dy);
+        let s = fx_check(&mut g, &d, &format!("group moved by ({dx}, {dy})"));
+        assert_eq!(s.fx_programs, 0, "group moved by ({dx}, {dy}): {s:?}");
+    }
+    move_children(&mut d, 4, 4);
+    d.layers[1].children_mut().unwrap()[0].surface_mut().unwrap().fill_rect(Rect::new(70, 70, 80, 80), &[0.0, 0.0, 0.0, 0.0]);
+    let s = fx_check(&mut g, &d, "group moved and erased");
+    assert!(s.fx_programs > 0, "{s:?}");
+}
+
+#[test]
+fn group_bevel_texture_stays_in_place_when_the_group_moves() {
+    // An unlinked bevel texture is placed in document space: moving the group slides the bevel
+    // over it, so kept maps must not carry the old texture along with the shape.
+    let Some(mut g) = gpu() else { return };
+    let mut d = fx_doc(160, 120, SampleType::U8);
+    d.patterns.push(checker_pattern());
+    let a = blob("a", d.pixel_format(), 60.0, 60.0, 26.0, [0.9, 0.4, 0.2]);
+    let mut grp = Layer::group("g", vec![a]);
+    grp.effects.items = vec![Effect::BevelEmboss(Bevel {
+        texture: Some(imagenor_doc::BevelTexture {
+            name: "checker".into(),
+            id: String::new(),
+            scale: 1.4,
+            depth: -1.5,
+            invert: false,
+            link: false,
+            phase: (0.0, 0.0),
+        }),
+        ..bevel(BevelStyle::InnerBevel, true, 7.0, 1.0)
+    })];
+    d.layers.push(grp);
+    fx_check(&mut g, &d, "initial");
+    for (dx, dy) in [(3, 2), (5, -1)] {
+        let child = &mut d.layers[1].children_mut().unwrap()[0];
+        let s = child.surface().unwrap();
+        let moved = s.translated(dx, dy, s.content_bounds());
+        *child.surface_mut().unwrap() = moved;
+        fx_check(&mut g, &d, &format!("group with unlinked texture moved by ({dx}, {dy})"));
+    }
+}
+
+#[test]
+fn layer_bevel_texture_stays_in_place_when_the_layer_moves() {
+    // The same for a single layer: an unlinked bevel texture is placed in document space, so the
+    // kept maps of a moved layer must rerun the program that samples it.
+    let Some(mut g) = gpu() else { return };
+    let mut d = fx_doc(160, 120, SampleType::U8);
+    d.patterns.push(checker_pattern());
+    let mut l = blob("a", d.pixel_format(), 60.0, 60.0, 26.0, [0.9, 0.4, 0.2]);
+    l.effects.items = vec![Effect::BevelEmboss(Bevel {
+        texture: Some(imagenor_doc::BevelTexture {
+            name: "checker".into(),
+            id: String::new(),
+            scale: 1.4,
+            depth: -1.5,
+            invert: false,
+            link: false,
+            phase: (0.0, 0.0),
+        }),
+        ..bevel(BevelStyle::InnerBevel, true, 7.0, 1.0)
+    })];
+    d.layers.push(l);
+    fx_check(&mut g, &d, "initial");
+    for (dx, dy) in [(3, 2), (5, -1)] {
+        let s = d.layers[1].surface().unwrap();
+        let moved = s.translated(dx, dy, s.content_bounds());
+        *d.layers[1].surface_mut().unwrap() = moved;
+        fx_check(&mut g, &d, &format!("layer with unlinked texture moved by ({dx}, {dy})"));
+    }
+}
+
+#[test]
 fn layer_effects_on_shape_layers() {
     let Some(mut g) = gpu() else { return };
     use imagenor_doc::vector::{Path, ShapeLayer, Subpath};
@@ -3090,4 +3190,76 @@ fn dissolve_clipped_adjustment_matches_cpu() {
         check(&mut g, &d, &format!("clipped Dissolve adjustment {fmt:?}"));
         diff_rect(&mut g, &d, Rect::new(250, 1, 270, 20), "clipped adjustment offset region").unwrap_or_else(|e| panic!("{e}"));
     }
+}
+
+/// A premerged (Multiply, Blend Interior Effects as Group off) shape layer's vector stroke takes
+/// the layer's mode against the backdrop and covers the interior effects, as on the CPU (#21901).
+#[test]
+fn premerged_vector_stroke_takes_the_layer_blend_mode() {
+    let Some(mut g) = gpu() else { return };
+    use imagenor_doc::vector::{Path, ShapeLayer, ShapeStroke, StrokeAlign, Subpath};
+    use imagenor_doc::{Effect, FxCommon};
+
+    let mut d = Document::with_background("t", Size::new(64, 64), ColorMode::Rgb, SampleType::U8, Color::rgb(0.5, 0.5, 0.5));
+    let path = Path::new(vec![Subpath::polygon(&[(10.0, 10.0), (40.0, 10.0), (40.0, 40.0), (10.0, 40.0)])]);
+    let stroke = ShapeStroke { width: 4.0, align: StrokeAlign::Center, paint: Fill::Solid(Color::rgb(0.5, 1.0, 0.8)), ..ShapeStroke::default() };
+    let mut shape = ShapeLayer { path, fill: Some(Fill::Solid(Color::WHITE)), stroke: Some(stroke), ..ShapeLayer::default() };
+    shape.cache = Some(imagenor_vector::render_shape(&shape, d.pixel_format(), d.bounds()));
+    let mut layer = Layer::new("shape", LayerContent::Shape(shape));
+    layer.blend = BlendMode::Multiply;
+    layer.effects.items = vec![
+        Effect::ColorOverlay { common: FxCommon::new(BlendMode::Normal, 1.0), color: Color::rgb(0.0, 0.0, 1.0) },
+        Effect::DropShadow(shadow(BlendMode::Multiply, 0.8, 180.0, 6.0, 2.0, 0.0)),
+    ];
+    d.layers.push(layer);
+
+    check(&mut g, &d, "premerged vector stroke");
+    d.layers[1].fill_opacity = 0.5;
+    check(&mut g, &d, "premerged vector stroke at partial Fill");
+    d.layers[1].opacity = 0.6;
+    d.layers[1].blend = BlendMode::Screen;
+    check(&mut g, &d, "premerged Screen vector stroke at partial Opacity");
+}
+
+/// #14901: a dithered Gradient Overlay gets the CPU's noise on the GPU. The noise is under a level,
+/// within the parity tolerance either way, so the GPU's own dithered render must also differ from
+/// its undithered one.
+#[test]
+fn gradient_overlay_dither() {
+    let Some(mut g) = gpu() else { return };
+    let mut d = Document::with_background("dither", Size::new(64, 48), ColorMode::Rgb, SampleType::U8, Color::WHITE);
+    let mut layer = Layer::raster("orange", d.pixel_format());
+    layer.surface_mut().unwrap().fill_rect(Rect::from_xywh(8, 6, 48, 36), &[1.0, 128.0 / 255.0, 0.0, 1.0]);
+    let gradient = Gradient { stops: vec![(0.0, Color::BLACK), (1.0, Color::WHITE)], angle: 90.0, ..Gradient::default() };
+    let overlay = |dither| Effect::GradientOverlay { common: FxCommon::new(BlendMode::Normal, 1.0), gradient: gradient.clone(), dither, interpolation: None };
+    layer.effects.items = vec![overlay(false)];
+    d.layers.push(layer);
+    check(&mut g, &d, "gradient overlay");
+    let plain = render_to_vec(&mut g.comp, &g.device, &g.queue, &d, d.bounds()).unwrap();
+    d.layers[1].effects.items = vec![overlay(true)];
+    check(&mut g, &d, "dithered gradient overlay");
+    let dithered = render_to_vec(&mut g.comp, &g.device, &g.queue, &d, d.bounds()).unwrap();
+    let level = |v: f32| (v * 255.0).round() as i32;
+    let changed = plain.iter().zip(&dithered).filter(|(p, q)| (0..3).any(|c| level(p[c]) != level(q[c]))).count();
+    assert!(changed > 0, "the GPU's dithered overlay differs from its plain one");
+}
+
+/// #14901: on an integer document the overlay's dither is rounded to the depth's levels on the GPU
+/// as on the CPU. A 247/255 Color Dodge layer above a dithered black overlay amplifies a noise left
+/// in float to some 16 levels of speckle, far past the parity tolerance.
+#[test]
+fn gradient_overlay_dither_rounds_under_color_dodge() {
+    let Some(mut g) = gpu() else { return };
+    let mut d = Document::with_background("dither dodge", Size::new(64, 48), ColorMode::Rgb, SampleType::U8, Color::WHITE);
+    let mut layer = Layer::raster("black", d.pixel_format());
+    layer.surface_mut().unwrap().fill_rect(Rect::from_xywh(0, 0, 64, 48), &[0.0, 0.0, 0.0, 1.0]);
+    let gradient = Gradient { stops: vec![(0.0, Color::BLACK), (1.0, Color::BLACK)], ..Gradient::default() };
+    layer.effects.items = vec![Effect::GradientOverlay { common: FxCommon::new(BlendMode::Normal, 1.0), gradient, dither: true, interpolation: None }];
+    d.layers.push(layer);
+    let mut dodge = Layer::raster("dodge", d.pixel_format());
+    let v = 247.0 / 255.0;
+    dodge.surface_mut().unwrap().fill_rect(Rect::from_xywh(0, 0, 64, 48), &[v, v, v, 1.0]);
+    dodge.blend = BlendMode::ColorDodge;
+    d.layers.push(dodge);
+    check(&mut g, &d, "dithered gradient overlay under color dodge");
 }

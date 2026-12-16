@@ -1746,21 +1746,21 @@ fn live_dodge_matches_the_commit_across_cells() {
     let mut live = LiveDab::begin(&s, "paint.dodge", &opts(&all[..1])).unwrap();
     live.push(&pts(&all[1..3])).unwrap();
     live.push(&pts(&all[3..])).unwrap();
-    let shown = live.doc.clone();
+    // Finalise the live renderer before comparing its whole result. A curved tail can
+    // span the preceding leg; Dodge's stateful exposure accumulator cannot be previewed
+    // through the scratch-tail helper used by idempotent Color Replacement.
+    let shown = live.into_commit(&s).unwrap().surface;
     s.execute("paint.dodge", opts(&all)).unwrap();
     let id = s.active().unwrap().active_layer.unwrap();
-    let (a, b) = (shown.layer(id).unwrap().surface().unwrap(), s.active().unwrap().doc.layer(id).unwrap().surface().unwrap());
+    let (a, b) = (&shown, s.active().unwrap().doc.layer(id).unwrap().surface().unwrap());
     let (mut changed, mut worst) = (false, 0.0f32);
     for y in 0..90 {
         for x in 0..200 {
             let (got, want) = (a.rgba(x, y), b.rgba(x, y));
             changed |= (want[0] - texture(x, y)[0]).abs() > 0.02;
-            // The commit also lays the stroke's last dab, which the live stroke shows on release
-            // (a soft tip reaches past its 20 px radius).
-            let reach = imagenor_paint::tip_reach(20.0, 0.3).ceil() as i32 + 2;
-            if (x - 150).pow(2) + (y - 70).pow(2) > reach * reach {
-                worst = (0..4).map(|c| (got[c] - want[c]).abs()).fold(worst, f32::max);
-            }
+            // Compare the complete finishing preview, including the curved tail into the
+            // final sample. Corner rounding can affect the preceding leg, not just one dab.
+            worst = (0..4).map(|c| (got[c] - want[c]).abs()).fold(worst, f32::max);
         }
     }
     assert!(changed);

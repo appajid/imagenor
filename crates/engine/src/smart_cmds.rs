@@ -115,7 +115,9 @@ fn authorized_source_bytes(s: &Session, cmd: &str, meta: &Metadata, src: &SmartS
     if let Some(source) = embedded_source_bytes(meta, src) {
         return Ok(Some(source));
     }
-    let SmartSource::Linked { path } = src else { return Ok(None) };
+    let SmartSource::Linked { path } = src else {
+        return Ok(None);
+    };
     if let Some(gate) = s.authorize {
         gate(cmd, &json!({"path": path}))?;
     }
@@ -168,7 +170,9 @@ fn cache_get(key: &CacheKey) -> Option<SourceImage> {
 }
 
 fn cache_put(key: CacheKey, image: SourceImage) {
-    let Ok(mut c) = SOURCE_CACHE.lock() else { return };
+    let Ok(mut c) = SOURCE_CACHE.lock() else {
+        return;
+    };
     let decodes = match c.iter().position(|e| e.key == key) {
         Some(i) => c.remove(i).decodes + 1,
         None => 1,
@@ -241,7 +245,7 @@ fn source_surface(src: &Document, buf: &imagenor_compose::Buffer, fmt: PixelForm
         crate::color_cmds::convert_document(&mut doc, &gray_profile, imagenor_cms::Intent::RelativeColorimetric, true)?;
     }
     if linear {
-        crate::image_cmds::change_depth(&mut doc, SampleType::F32);
+        crate::image_cmds::change_depth(&mut doc, SampleType::F32)?;
     }
     let surface = doc.layers.pop().and_then(|l| match l.content {
         LayerContent::Raster(s) => Some(s),
@@ -498,7 +502,9 @@ fn render_in(doc: &Document, sm: &SmartObject, ctx: &JobCtx) -> Result<Option<Su
     for filter in sm.smart_filters.iter().filter(|f| sm.filters_enabled && f.visible) {
         crate::jobs::authorize_render_command(&filter.command, &filter.params)?;
     }
-    let Some((name, bytes)) = source_bytes(&doc.metadata, &sm.source) else { return Ok(None) };
+    let Some((name, bytes)) = source_bytes(&doc.metadata, &sm.source) else {
+        return Ok(None);
+    };
     let (fmt, canvas) = (doc.pixel_format(), doc.bounds());
     let placed_key = stack_cache::placed_key(&bytes, fmt, sm, canvas);
     let placed = || -> Result<Stage> {
@@ -587,7 +593,9 @@ fn unapplied_filters(sm: &SmartObject) -> Vec<String> {
 }
 
 fn refresh_layer_in(doc: &Document, l: &mut Layer, ctx: &JobCtx) -> Result<bool> {
-    let LayerContent::Smart(sm) = &mut l.content else { return Ok(false) };
+    let LayerContent::Smart(sm) = &mut l.content else {
+        return Ok(false);
+    };
     match render_in(doc, sm, ctx)? {
         Some(px) => {
             sm.cache = Some(px);
@@ -898,7 +906,9 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn retarget_layer_refs(doc: &mut Document, from: LayerId, to: LayerId) {
-    let Some((fill_opacity, effects)) = doc.layer(to).map(|l| (l.fill_opacity, l.effects.clone())) else { return };
+    let Some((fill_opacity, effects)) = doc.layer(to).map(|l| (l.fill_opacity, l.effects.clone())) else {
+        return;
+    };
     for comp in doc.layer_comps.iter_mut().chain(doc.last_document_state.as_mut()) {
         for state in comp.states.iter_mut().filter(|state| state.layer == from) {
             state.layer = to;
@@ -1061,9 +1071,13 @@ fn edit_contents(s: &mut Session, p: &Value) -> Result<Value> {
 /// Writes an Edit Contents document back into all its parent instances (one undoable step in the
 /// parent) and marks it saved. Returns false if `index` isn't an Edit Contents document.
 pub fn commit_child(s: &mut Session, index: usize) -> Result<bool> {
-    let Some(st) = s.docs.get(index) else { return Ok(false) };
+    let Some(st) = s.docs.get(index) else {
+        return Ok(false);
+    };
     let child = st.doc.clone();
-    let Some(link) = s.smart_links.iter().find(|l| l.child == child.id).copied() else { return Ok(false) };
+    let Some(link) = s.smart_links.iter().find(|l| l.child == child.id).copied() else {
+        return Ok(false);
+    };
     let parent = s.docs.iter().position(|d| d.doc.id == link.parent).ok_or_else(|| other("the smart object's document was closed"))?;
     let bytes = Arc::new(encode_source(&child)?);
     let prev = s.active;
@@ -1471,7 +1485,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "layer.smartObjects.convertToLayers",
             "Convert to Layers",
             SO,
-            r##"{"layer":id?} (contents unpacked at the placement: one layer, or a group named after the smart object; smart filters are discarded)"##,
+            r##"{"layer":id?,"retainFilters":bool?} (unpack at placement; default drops smart filters; true bakes visible filters for a single non-group source layer, otherwise reports discardedSmartFilters)"##,
             has_smart,
             unpack::convert_to_layers
         ),

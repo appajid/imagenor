@@ -1,0 +1,118 @@
+{
+  "schema": 1,
+  "date": "2026-12-12",
+  "status": "implemented locally",
+  "upload": false,
+  "composer_id": "worldReady",
+  "source_base": "999fd03d7d3c644eae6d4083f3b23bac80c4ad3e",
+  "native_extension": ".ignr",
+  "interface_language": "English",
+  "new_font_assets": false,
+  "commercial_algorithm_parity_claimed": false,
+  "verification": {
+    "initial_document_engine_format_text_suite": {
+      "passed": 2950,
+      "ignored": 24
+    },
+    "final_text_suite": {
+      "passed": 231,
+      "ignored": 5
+    },
+    "final_type_canvas_suite": {
+      "passed": 85,
+      "ignored": 2
+    },
+    "world_ready_core_regressions": 5,
+    "paragraph_combo_click_and_undo": "passed",
+    "native_format_and_named_style_roundtrip": "passed",
+    "lint": "five touched crates, all targets, warnings denied",
+    "layers": "31 crates passed",
+    "wasm": "24 crates plus codecs/heif passed",
+    "adversarial_commands": "passed in 9.87s; identical test binary copied to SSD to avoid cold external-drive paging",
+    "actual_main_checkout": "UI crate compiled with existing colour work; Paragraph control and Indic/RTL text visually inspected",
+    "broader_downloaded_corpus": "not included; original synthetic and installed-font tests used"
+  },
+  "behaviour": [
+    "persisted paragraph composer and named style attribute; legacy single-line default",
+    "bounded ten-pass balancing for rectangular paragraphs, preserving line count",
+    "safe automatic leading; explicit leading retained",
+    "Indic syllable tracking, justification and caret slots remain intact",
+    "extra justification gaps do not separate Arabic cursive joins",
+    "invalid composer values rejected before mutation"
+  ],
+  "performance_smoke": {
+    "mode": "quick, type_bench only",
+    "validation_profile": {
+      "opt_level": 1,
+      "lto": "off",
+      "codegen_units": 16
+    },
+    "result": "passed",
+    "regression_comparison": "baseline is from machine class `macos-aarch64-apple-m4-pro-apple-m4-pro`, this is `macos-aarch64-apple-m2-max-cpu-canvas`: regression check skipped",
+    "bench": {
+      "args": [
+        "--size",
+        "2000x1500",
+        "--layers",
+        "20",
+        "--steps",
+        "15"
+      ],
+      "context": {
+        "effects": false,
+        "height": 1500,
+        "layers": 20,
+        "steps": 15,
+        "width": 2000
+      },
+      "error": null,
+      "load_avg_after": [
+        8.22,
+        8.59,
+        7.97
+      ],
+      "load_avg_before": [
+        8.92,
+        8.74,
+        8.01
+      ],
+      "note": "font-size drag on 50 type layers",
+      "process_peak_rss_bytes": 149946368,
+      "rows": [
+        {
+          "gpu_bytes": null,
+          "max_ms": 1.752083,
+          "n": 15,
+          "name": "font size step: command",
+          "p50_ms": 1.389583,
+          "p95_ms": 1.752083,
+          "peak_rss_bytes": 149946368
+        },
+        {
+          "gpu_bytes": null,
+          "max_ms": 1.3901670000000002,
+          "n": 15,
+          "name": "font size step: canvas refresh",
+          "p50_ms": 1.324667,
+          "p95_ms": 1.3901670000000002,
+          "peak_rss_bytes": 149946368
+        },
+        {
+          "gpu_bytes": null,
+          "max_ms": 3.0140840000000004,
+          "n": 15,
+          "name": "font size step: total",
+          "p50_ms": 2.7008330000000003,
+          "p95_ms": 3.0140840000000004,
+          "peak_rss_bytes": 149946368
+        }
+      ],
+      "seconds": 19.436397583,
+      "status": "ok"
+    }
+  },
+  "limitations": [
+    "point text, tabs, very long paragraphs and nonrectangular areas keep their existing flow",
+    "no new kashida insertion; native composer policy is not newly mapped to PSD metadata"
+  ]
+}

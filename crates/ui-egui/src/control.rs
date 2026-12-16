@@ -133,7 +133,7 @@ pub enum Outcome {
 /// field's value is validated before the first one is applied, so a typo, an unknown field, a
 /// bad value or a bad nested key can't reply with success while nothing — or only half of it —
 /// changed (#412).
-pub const UI_SET_FIELDS: [&str; 39] = [
+pub const UI_SET_FIELDS: [&str; 40] = [
     "updatesOpen",
     "tool",
     "strokeTrace",
@@ -161,6 +161,7 @@ pub const UI_SET_FIELDS: [&str; 39] = [
     "brushSize",
     "gradientBlendMode",
     "gradientClassic",
+    "pathSelectLayers",
     "eyedropperSampleSize",
     "eyedropperSample",
     "eyedropperRing",
@@ -510,6 +511,12 @@ fn dispatch(app: &mut ImagenorApp, ctx: &egui::Context, req: &ControlRequest) ->
                     None => None,
                 };
                 let gradient_classic = bool_field(p, "gradientClassic")?;
+                let path_select_layers = match p.get("pathSelectLayers") {
+                    None => None,
+                    Some(Value::String(value)) if value == "all" => Some(true),
+                    Some(Value::String(value)) if value == "active" => Some(false),
+                    Some(_) => return Err("pathSelectLayers must be active|all".into()),
+                };
                 // The stroke latency trace (`stroke_trace`), at runtime: on (stderr) or off. A CSV
                 // file is only for the user's own launch (`--stroke-trace <path>`): a path over the
                 // control channel would write outside the automation write root.
@@ -700,6 +707,9 @@ fn dispatch(app: &mut ImagenorApp, ctx: &egui::Context, req: &ControlRequest) ->
                 }
                 if let Some(v) = &stroke_trace {
                     app.stroke_trace.set(v);
+                }
+                if let Some(all) = path_select_layers {
+                    app.ui.tool_options.path_select_all_layers = all;
                 }
                 if let Some(classic) = gradient_classic {
                     app.ui.tool_options.gradient_classic = classic;
@@ -1047,7 +1057,8 @@ fn dispatch(app: &mut ImagenorApp, ctx: &egui::Context, req: &ControlRequest) ->
                     };
                     let tilt = |k: &str, range| num(k, Some(range)).map(|v| v.map(|v| v as f32));
                     let pen = (tilt("tiltX", (-90.0, 90.0))?, tilt("tiltY", (-90.0, 90.0))?, tilt("rotation", (0.0, 360.0))?);
-                    parsed.push((ev, x, y, pr, pen));
+                    let pen_input = e.get("pressure").is_some_and(|v| !v.is_null()) || pen != (None, None, None);
+                    parsed.push((ev, x, y, pr, pen, pen_input));
                 }
                 Ok((tool, button, m, parsed))
             })();
@@ -1065,7 +1076,7 @@ fn dispatch(app: &mut ImagenorApp, ctx: &egui::Context, req: &ControlRequest) ->
             // top-level or grouped under "modifiers".
             let space = p.get("modifiers").unwrap_or(p).get("space").and_then(Value::as_bool).unwrap_or(false);
             crate::crop_ui::set_space(app, space);
-            for (ev, x, y, pr, pen) in events {
+            for (ev, x, y, pr, pen, pen_input) in events {
                 // With the Color Picker on top the image is its eyedropper, as for the mouse.
                 if crate::color_picker_ui::top(app).is_some() {
                     if !matches!(ev, ToolEvent::Up { .. }) {
@@ -1152,7 +1163,7 @@ fn dispatch(app: &mut ImagenorApp, ctx: &egui::Context, req: &ControlRequest) ->
                     }
                 }
                 // A simulated pen: tilt/rotation reach the stroke like a real stylus's (see `stylus`).
-                if pen != (None, None, None) {
+                if pen_input {
                     let (tilt_x, tilt_y, rotation) = (pen.0.unwrap_or(0.0), pen.1.unwrap_or(0.0), pen.2.unwrap_or(0.0));
                     app.stylus.feed.set(Some(crate::stylus::PenSample { pressure: pr, tilt_x, tilt_y, rotation, eraser: false }));
                 }
@@ -3327,5 +3338,23 @@ mod tests {
         assert_eq!(plain, egui::Modifiers::default(), "{plain:?}");
         let shift_alt = key_modifiers(&mut app, &ctx, json!({"key":"N","shift":true,"alt":true}));
         assert!(shift_alt.shift && shift_alt.alt && !shift_alt.command && !shift_alt.ctrl, "{shift_alt:?}");
+    }
+    #[test]
+    fn smoothing_pressure_only_control_samples_keep_pen_identity_at_full_pressure() {
+        let mut app = ImagenorApp::new(imagenor_engine::Session::new(), crate::Services::default());
+        app.run("file.new", json!({"width":120,"height":80})).unwrap();
+        let ctx = egui::Context::default();
+        for pen in [true, false] {
+            let mut down = json!({"kind":"down","x":10,"y":20});
+            let mut next = json!({"kind":"move","x":90,"y":50});
+            if pen {
+                down["pressure"] = json!(1.0);
+                next["pressure"] = json!(1.0);
+            }
+            let result = call(&mut app, &ctx, "ui.pointer", json!({"tool":"brush","events":[down,next,{"kind":"up","x":90,"y":50}]}));
+            assert_eq!(result["ok"], true, "{result}");
+            let (_, p) = app.session.journal.iter().rev().find(|(id, _)| id == "paint.stroke").unwrap();
+            assert!(p["points"].as_array().unwrap().iter().all(|p| p[8].as_f64() == Some(if pen { 1. } else { 0. })), "{p}");
+        }
     }
 }

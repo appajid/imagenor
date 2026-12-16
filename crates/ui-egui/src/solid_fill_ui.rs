@@ -22,12 +22,21 @@ pub(crate) struct Preview {
     key: u64,
 }
 
+fn picked(fields: &Map<String, Value>, original: Color, mode: imagenor_color::ColorMode) -> Option<Color> {
+    color_picker_ui::native_picker_color(fields, original, mode).map(|color| color.in_mode(mode))
+}
+
 pub(crate) fn open(app: &mut ImagenorApp) -> Option<u64> {
     let st = app.session.active()?;
     let layer = st.active_layer?;
     let LayerContent::Fill(Fill::Solid(color)) = st.doc.layer(layer)?.content else { return None };
     let params = json!({"layer": layer.0, "document": st.doc.id.0});
-    Some(color_picker_ui::open_for_command(app, "Color Picker (Solid Color)", color.to_rgb(), cmds::SET, params))
+    let rgb = color_picker_ui::document_color_rgb(app, color);
+    let id = color_picker_ui::open_for_command(app, "Color Picker (Solid Color)", rgb, cmds::SET, params);
+    if color.mode == imagenor_color::ColorMode::Cmyk {
+        color_picker_ui::seed_native(&mut app.ui.dialog_mut(id)?.fields, color.c, rgb);
+    }
+    Some(id)
 }
 
 /// Creating a Solid Color fill is transactional: the document is unchanged until OK.
@@ -35,13 +44,13 @@ pub(crate) fn open(app: &mut ImagenorApp) -> Option<u64> {
 pub(crate) fn open_new(app: &mut ImagenorApp) -> Option<u64> {
     let document = app.session.active()?.doc.id.0;
     let foreground = app.session.tools.foreground;
-    Some(color_picker_ui::open_for_command(
-        app,
-        "Color Picker (Solid Color)",
-        [foreground[0], foreground[1], foreground[2]],
-        "layer.newFillLayer.solidColor",
-        json!({"document": document}),
-    ))
+    let inks = app.session.active().filter(|st| st.doc.mode == imagenor_color::ColorMode::Cmyk).and_then(|_| app.session.tools.picked_role_cmyk(0));
+    let rgb = [foreground[0], foreground[1], foreground[2]];
+    let id = color_picker_ui::open_for_command(app, "Color Picker (Solid Color)", rgb, "layer.newFillLayer.solidColor", json!({"document": document}));
+    if let Some(inks) = inks {
+        color_picker_ui::seed_native(&mut app.ui.dialog_mut(id)?.fields, inks, rgb);
+    }
+    Some(id)
 }
 
 /// A creation picker is distinct from the editor opened by a fill layer's thumbnail.
@@ -56,7 +65,7 @@ pub(crate) fn confirm_new(app: &mut ImagenorApp, f: &Map<String, Value>) -> Resu
     if st.doc.id.0 != expected {
         return Err("the target document is no longer active".into());
     }
-    let color = f.get("color").and_then(Value::as_str).ok_or("missing Solid Color colour")?;
+    let color = picked(f, Color::BLACK, st.doc.mode).ok_or("missing Solid Color colour")?;
     app.run("layer.newFillLayer.solidColor", json!({"color": color}))
 }
 
@@ -72,10 +81,10 @@ pub(crate) fn thumbnail_color(app: &ImagenorApp, document: DocId, layer: LayerId
         .filter(|d| owns(&d.fields))
         .find_map(|d| {
             let params = d.fields.get("__params")?;
-            if params.get("document")?.as_u64()? != document.0 || params.get("layer")?.as_u64()? != layer.0 || d.fields.get("color") == d.fields.get("__orig") {
+            if params.get("document")?.as_u64()? != document.0 || params.get("layer")?.as_u64()? != layer.0 || color_picker_ui::color_unchanged(&d.fields) {
                 return None;
             }
-            cmds::color_param(d.fields.get("color")?, original, app.session.documents().iter().find(|st| st.doc.id == document)?.doc.mode).ok()
+            picked(&d.fields, original, app.session.documents().iter().find(|st| st.doc.id == document)?.doc.mode)
         })
         .unwrap_or(original)
 }
@@ -92,10 +101,11 @@ pub(crate) fn confirm(app: &mut ImagenorApp, f: &Map<String, Value>) -> Result<V
     if !st.doc.layer(layer).is_some_and(|l| matches!(l.content, LayerContent::Fill(Fill::Solid(_)))) {
         return Err("the target Solid Color Fill layer no longer exists".into());
     }
-    if f.get("color") == f.get("__orig") {
+    if color_picker_ui::color_unchanged(f) {
         return Ok(json!({"layer": layer.0, "unchanged": true}));
     }
-    let color = f.get("color").cloned().ok_or("missing color")?;
+    let LayerContent::Fill(Fill::Solid(original)) = st.doc.layer(layer).ok_or("missing layer")?.content else { return Err("not a solid fill".into()) };
+    let color = json!(picked(f, original, st.doc.mode).ok_or("missing color")?);
     let object = params.as_object_mut().ok_or("invalid Solid Color target")?;
     object.insert("color".into(), color);
     app.run(cmds::SET, params)
@@ -109,12 +119,12 @@ pub(crate) fn display_doc(app: &mut ImagenorApp, idx: usize) -> Option<(Arc<Docu
     };
     let st = app.session.documents().get(idx)?;
     let params = d.fields.get("__params")?;
-    if params.get("document")?.as_u64()? != st.doc.id.0 || d.fields.get("color") == d.fields.get("__orig") {
+    if params.get("document")?.as_u64()? != st.doc.id.0 || color_picker_ui::color_unchanged(&d.fields) {
         return None;
     }
     let layer = LayerId(params.get("layer")?.as_u64()?);
     let LayerContent::Fill(Fill::Solid(original)) = st.doc.layer(layer)?.content else { return None };
-    let color = cmds::color_param(d.fields.get("color")?, original, st.doc.mode).ok()?;
+    let color = picked(&d.fields, original, st.doc.mode)?;
     if let Some(p) = &app.solid_fill_preview
         && p.document == st.doc.id
         && p.revision == st.revision

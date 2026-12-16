@@ -3,8 +3,9 @@
 //! Colors / Gamut Warning) and the display transform the canvas applies.
 //!
 //! Document space: `Document::icc_profile` holds the document's ICC bytes (kept byte-exact
-//! from PSD resource 1039 / PNG iCCP / JPEG APP2 / TIFF). `None` means untagged: the working
-//! profile of the mode is assumed (sRGB, sGray, the built-in coated CMYK, Lab D50).
+//! from PSD resource 1039 / PNG iCCP / JPEG APP2 / TIFF). Untagged RGB and Gray use the
+//! session's selected working space for display and conversion. Other modes retain their
+//! built-in interpretation; standalone exports keep their existing defaults.
 //!
 //! Compositing stays in document space for RGB and gray documents. CMYK and Lab documents are
 //! composited in sRGB after a per-layer conversion with the built-in profiles (see
@@ -123,6 +124,10 @@ pub struct ColorSettings {
     /// Advanced › "Blend Text Colors Using Gamma" (1 = off; Photoshop's default 1.45): type
     /// layers mix anti-aliased edges in this gamma (`imagenor_compose::psblend::set_text_gamma`).
     pub blend_text_gamma: f32,
+    /// Working Spaces › Spot: the dot gain, in percent at a 50 % dot, that previews of spot
+    /// channels add (Photoshop's default Dot Gain 20 %; its menu offers 10–30 % and custom
+    /// values). Lives in the compositor too (`imagenor_compose::multichannel::set_spot_dot_gain`).
+    pub spot_dot_gain: f32,
     /// Monitor profile the canvas is displayed in: `auto` (the main display's profile when the
     /// platform supplies it, else sRGB), a built-in RGB profile id or an `.icc` path.
     pub monitor_profile: String,
@@ -145,6 +150,7 @@ impl Default for ColorSettings {
             bpc: true,
             dither: true,
             blend_text_gamma: imagenor_compose::psblend::TEXT_GAMMA,
+            spot_dot_gain: imagenor_compose::multichannel::SPOT_DOT_GAIN,
             monitor_profile: "auto".into(),
         }
     }
@@ -196,6 +202,9 @@ pub fn validate_settings(c: &ColorSettings) -> std::result::Result<(), String> {
     if Intent::parse(&c.intent).is_none() {
         return Err(format!("unknown intent `{}` (perceptual|relative|saturation|absolute)", c.intent));
     }
+    if !(c.spot_dot_gain.is_finite() && (0.0..=imagenor_compose::multichannel::MAX_SPOT_DOT_GAIN).contains(&c.spot_dot_gain)) {
+        return Err(format!("spot dot gain must be 0..{} %", imagenor_compose::multichannel::MAX_SPOT_DOT_GAIN));
+    }
     Ok(())
 }
 
@@ -234,10 +243,47 @@ impl ColorState {
             .unwrap_or_else(|| working_profile(mode))
     }
 
+    /// Untagged RGB and Gray samples use the session's selected working space.
+    /// Other modes retain their existing built-in interpretation.
+    pub fn untagged_profile(&self, doc: &Document) -> Arc<Profile> {
+        match doc.mode {
+            ColorMode::Rgb | ColorMode::Grayscale => self.working(doc.mode),
+            _ => working_profile(doc.mode),
+        }
+    }
+
+    pub fn document_profile(&self, doc: &Document) -> Arc<Profile> {
+        embedded_profile(doc).unwrap_or_else(|| self.untagged_profile(doc))
+    }
+
+    /// Profile describing the composite in the space this session displays it in.
+    pub fn composite_profile(&self, doc: &Document) -> Arc<Profile> {
+        match mode_space(doc.mode) {
+            ColorSpace::Rgb => self.document_profile(doc),
+            ColorSpace::Gray => self
+                .document_profile(doc)
+                .gray_as_rgb()
+                .or_else(|| Builtin::SGray.profile().gray_as_rgb())
+                .map(Arc::new)
+                .unwrap_or_else(|| Arc::new(Builtin::Srgb.profile().clone())),
+            _ => Arc::new(Builtin::Srgb.profile().clone()),
+        }
+    }
+
+    /// Cheap cache identity; resolving a working ICC file on every frame is unnecessary.
+    pub fn working_space_spec(&self, mode: ColorMode) -> Option<&str> {
+        self.settings.working_spec(mode_space(mode))
+    }
+
+    pub fn gamut_mask(&self, doc: &Document, setup: &ProofSetup, threshold: f32) -> Result<(Vec<u8>, usize)> {
+        gamut_mask_against(doc, &self.composite_profile(doc), setup, threshold)
+    }
+
     /// Resolve a profile spec, reading "working…" specs from Color Settings.
     pub fn resolve(&self, spec: &str, doc: Option<&Document>, mode: Option<ColorMode>) -> Result<Arc<Profile>> {
         match spec {
             "working" | "default" => Ok(self.working(mode.or(doc.map(|d| d.mode)).unwrap_or(ColorMode::Rgb))),
+            "document" => doc.map(|d| self.document_profile(d)).ok_or(EngineError::NoDocument),
             "working-cmyk" | "workingCmyk" => Ok(self.working(ColorMode::Cmyk)),
             "working-rgb" | "workingRgb" => Ok(self.working(ColorMode::Rgb)),
             "working-gray" | "workingGray" => Ok(self.working(ColorMode::Grayscale)),
@@ -356,7 +402,10 @@ impl ColorState {
     pub fn resolve_open(&self, doc: &mut Document, action: &str) -> Result<()> {
         match action {
             "preserve" | "useEmbedded" => Ok(()),
-            "convert" | "convertToWorking" => convert_document(doc, &self.working(doc.mode), self.settings.intent(), self.settings.bpc),
+            "convert" | "convertToWorking" => {
+                let untagged = self.untagged_profile(doc);
+                convert_document_from(doc, &untagged, &self.working(doc.mode), self.settings.intent(), self.settings.bpc)
+            }
             "discard" | "off" => {
                 doc.icc_profile = None;
                 Ok(())
@@ -395,16 +444,16 @@ impl ColorState {
     pub fn display_transform_for(&self, doc: &Document, display: Option<u32>) -> Result<Arc<Transform>> {
         let src = self.canvas_display_for(doc, display)?.source.clone();
         let dst = self.monitor_for(display);
-        let pv = self.proof(doc.id);
-        let proof = pv.enabled.then(|| (pv.setup.profile.content_hash(), pv.setup.intent, pv.setup.bpc, pv.setup.simulate_paper));
+        // Borrowed: the canvas asks per frame, and the default proof state allocates a profile.
+        let pv = self.proof_ref(doc.id).filter(|pv| pv.enabled);
+        let proof = pv.map(|pv| (pv.setup.profile.content_hash(), pv.setup.intent, pv.setup.bpc, pv.setup.simulate_paper));
         let key = (src.content_hash(), dst.content_hash(), proof);
         if let Some(t) = self.display_cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
             return Ok(t.clone());
         }
-        let t = if pv.enabled {
-            Transform::proof(&src, &pv.setup.profile, &dst, pv.setup.intent, pv.setup.bpc, pv.setup.simulate_paper)
-        } else {
-            Transform::new(&src, &dst, crate::display_color::DISPLAY_INTENT, crate::display_color::DISPLAY_BPC)
+        let t = match pv {
+            Some(pv) => Transform::proof(&src, &pv.setup.profile, &dst, pv.setup.intent, pv.setup.bpc, pv.setup.simulate_paper),
+            None => Transform::new(&src, &dst, crate::display_color::DISPLAY_INTENT, crate::display_color::DISPLAY_BPC),
         }
         .map_err(cms_err)?;
         let t = Arc::new(t);
@@ -531,6 +580,76 @@ pub fn working_profile(mode: ColorMode) -> Arc<Profile> {
     Arc::new(imagenor_cms::builtin::default_for(mode_space(mode)).unwrap_or(Builtin::Srgb.profile()).clone())
 }
 
+/// Resolve an export copy's working profile under the session's existing profile-read gate.
+/// The actual spec is authorized so an implicit working space cannot hide an ICC path.
+pub fn export_working_profile(s: &Session, mode: ColorMode) -> Result<Arc<Profile>> {
+    let _authorization = crate::jobs::render_authorization_scope(s.authorize);
+    if let Some(spec) = s.color.settings.working_spec(mode_space(mode)) {
+        crate::jobs::authorize_render_command("edit.profileInfo", &json!({"profile": spec}))?;
+    }
+    Ok(s.color.working(mode))
+}
+
+/// Only formats supported by this fork's Artboards writer may trigger a working ICC read.
+/// Reject filename-like strings: the codec extension helper also accepts complete paths.
+pub(crate) fn artboard_export_embeds_working_icc(p: &Value) -> bool {
+    if p.get("iccProfile").and_then(Value::as_bool) != Some(true) {
+        return false;
+    }
+    let format = p.get("format").and_then(Value::as_str).unwrap_or("png").trim_start_matches('.').to_ascii_lowercase();
+    match format.as_str() {
+        "psd" | "psb" => true,
+        ext if !ext.is_empty() && ext.bytes().all(|b| b.is_ascii_alphanumeric()) => imagenor_codecs::from_extension(ext).is_some_and(|format| {
+            let caps = imagenor_codecs::caps(format);
+            caps.write && caps.icc
+        }),
+        _ => false,
+    }
+}
+
+/// Refuse an export's implicit profile read before dispatch drops a floating selection.
+pub(crate) fn check_export_working_profile(s: &Session, id: &str, p: &Value) -> Result<()> {
+    if !matches!(id, "file.export.layersToFiles" | "file.export.artboardsToFiles" | "file.export.saveForWebLegacy" | "file.export.quickExport") {
+        return Ok(());
+    }
+    // Validate before before_command can commit a floating move, even for tagged sources.
+    let include_icc =
+        if matches!(id, "file.export.layersToFiles" | "file.export.artboardsToFiles") { crate::file_cmds::icc_profile_param(p, id)? } else { None };
+    let Some(st) = s.active() else { return Ok(()) };
+    let doc = &st.doc;
+    if doc.icc_profile.is_some() {
+        return Ok(());
+    }
+    let rgb_or_gray = matches!(doc.mode, ColorMode::Rgb | ColorMode::Grayscale);
+    let needed = match id {
+        "file.export.layersToFiles" => {
+            let format = p.get("format").and_then(Value::as_str).unwrap_or("png").trim_start_matches('.').to_ascii_lowercase();
+            include_icc == Some(true) && doc.mode != ColorMode::Multichannel && !(doc.mode == ColorMode::Cmyk && format == "png")
+        }
+        "file.export.artboardsToFiles" => rgb_or_gray && artboard_export_embeds_working_icc(p),
+        "file.export.saveForWebLegacy" if doc.mode == ColorMode::Rgb => {
+            let settings = crate::web_cmds::WebSettings::from_params(p, id)?;
+            settings.embed_icc && !settings.convert_to_srgb
+        }
+        "file.export.quickExport" if doc.mode == ColorMode::Rgb => {
+            let prefs = s.prefs().export.clone();
+            let path =
+                p.get("path").and_then(Value::as_str).filter(|path| !path.is_empty()).map(str::to_owned).or_else(|| crate::web_cmds::quick_export_target(s));
+            let format = path.map(|path| {
+                crate::file_cmds::extension(&path).unwrap_or_else(|| {
+                    serde_json::to_value(prefs.quick_export_format).ok().and_then(|value| value.as_str().map(str::to_owned)).unwrap_or_default()
+                })
+            });
+            !prefs.convert_to_srgb && format.as_deref() == Some("webp")
+        }
+        _ => false,
+    };
+    if needed {
+        export_working_profile(s, doc.mode)?;
+    }
+    Ok(())
+}
+
 /// Parses ICC bytes, caching by allocation so repeated lookups for the same document are free.
 pub fn profile_from_bytes(bytes: &Arc<Vec<u8>>) -> std::result::Result<Arc<Profile>, imagenor_cms::CmsError> {
     type Cache = Mutex<Vec<(Weak<Vec<u8>>, Arc<Profile>)>>;
@@ -548,14 +667,15 @@ pub fn profile_from_bytes(bytes: &Arc<Vec<u8>>) -> std::result::Result<Arc<Profi
     Ok(p)
 }
 
+/// An embedded profile that parses and matches the document's sample model.
+pub(crate) fn embedded_profile(doc: &Document) -> Option<Arc<Profile>> {
+    doc.icc_profile.as_ref().and_then(|b| profile_from_bytes(b).ok()).filter(|p| p.color_space == mode_space(doc.mode))
+}
+
 /// The document's profile: its embedded profile when it parses and matches the mode,
 /// otherwise the mode's working profile.
 pub fn document_profile(doc: &Document) -> Arc<Profile> {
-    doc.icc_profile
-        .as_ref()
-        .and_then(|b| profile_from_bytes(b).ok())
-        .filter(|p| p.color_space == mode_space(doc.mode))
-        .unwrap_or_else(|| working_profile(doc.mode))
+    embedded_profile(doc).unwrap_or_else(|| working_profile(doc.mode))
 }
 
 /// Profile describing the compositor's RGB output for this document (see the module docs).
@@ -773,13 +893,25 @@ fn paint_colors(p: &mut FxPaint, cc: &mut dyn FnMut(&mut Color)) {
 /// converted. A Duotone document going to a colour space starts from its ink colours
 /// ([`ink_duotone`]). The document is tagged with `dst`.
 pub fn convert_document(doc: &mut Document, dst: &Profile, intent: Intent, bpc: bool) -> Result<()> {
+    let untagged = working_profile(doc.mode);
+    convert_document_from(doc, &untagged, dst, intent, bpc)
+}
+
+/// Convert using an explicit untagged source interpretation; embedded profiles still win.
+pub fn convert_document_from(doc: &mut Document, untagged: &Profile, dst: &Profile, intent: Intent, bpc: bool) -> Result<()> {
     let to_mode = space_mode(dst.color_space).ok_or_else(|| EngineError::Other(format!("cannot convert to a {:?} profile", dst.color_space)))?;
     if to_mode != ColorMode::Grayscale {
         ink_duotone(doc);
     }
-    let src = document_profile(doc);
+    let embedded = embedded_profile(doc);
+    let src = embedded.as_deref().unwrap_or(untagged);
+    // Assigning the exact space already used by these samples must retain HDR values too.
+    if doc.mode == to_mode && src.to_bytes() == dst.to_bytes() {
+        doc.icc_profile = Some(dst.to_bytes());
+        return Ok(());
+    }
     let from_mode = doc.pixel_format().mode;
-    let t = Transform::new(&src, dst, intent, bpc).map_err(cms_err)?;
+    let t = Transform::new(src, dst, intent, bpc).map_err(cms_err)?;
     let fmt = PixelFormat::new(to_mode, doc.depth, true);
     crate::image_cmds::for_each_surface(&mut doc.layers, false, &mut |surf, _| {
         let f = PixelFormat { alpha: surf.format().alpha, ..fmt };
@@ -892,7 +1024,33 @@ pub fn convert_mode(s: &mut Session, mode: ColorMode, p: &Value) -> Result<Value
     }
     let intent = intent_or(p, s.color.settings.intent())?;
     let bpc = bool_param(p, "bpc", s.color.settings.bpc);
-    s.edit("Mode Change", |doc, _| convert_document(doc, &dst, intent, bpc))?;
+    let untagged = s.color.untagged_profile(doc);
+    let flatten = if mode == ColorMode::Grayscale {
+        match p.get("flatten") {
+            None => false,
+            Some(Value::Bool(value)) => *value,
+            Some(_) => return Err(EngineError::BadParams { cmd: "image.mode.grayscale".into(), msg: "flatten must be a boolean".into() }),
+        }
+    } else {
+        false
+    };
+    s.edit("Mode Change", |doc, active| {
+        if flatten {
+            let area = u64::from(doc.size.width) * u64::from(doc.size.height);
+            if area > imagenor_compose::MAX_RENDER_PIXELS {
+                return Err(EngineError::BadParams { cmd: "image.mode.grayscale".into(), msg: "the canvas is too large to flatten".into() });
+            }
+            let fmt = doc.pixel_format();
+            let surface = imagenor_compose::flatten_to_surface(doc, fmt, Some([1.0, 1.0, 1.0]));
+            let mut layer = Layer::raster("Background", fmt);
+            *layer.surface_mut().ok_or_else(|| EngineError::Other("missing raster surface".into()))? = surface;
+            layer.locks.transparency = true;
+            layer.locks.position = true;
+            *active = Some(layer.id);
+            doc.layers = vec![layer];
+        }
+        convert_document_from(doc, &untagged, &dst, intent, bpc)
+    })?;
     Ok(json!({ "profile": dst.description, "intent": intent.id(), "bpc": bpc }))
 }
 
@@ -901,7 +1059,11 @@ pub fn convert_mode(s: &mut Session, mode: ColorMode, p: &Value) -> Result<Value
 /// Out-of-gamut mask of the document composite against `setup`'s profile: one byte per
 /// canvas pixel (255 = out of gamut, transparent pixels never are), plus the count.
 pub fn gamut_mask(doc: &Document, setup: &ProofSetup, threshold: f32) -> Result<(Vec<u8>, usize)> {
-    let check = GamutCheck::new(&composite_profile(doc), &setup.profile, threshold).map_err(cms_err)?;
+    gamut_mask_against(doc, &composite_profile(doc), setup, threshold)
+}
+
+fn gamut_mask_against(doc: &Document, source: &Profile, setup: &ProofSetup, threshold: f32) -> Result<(Vec<u8>, usize)> {
+    let check = GamutCheck::new(source, &setup.profile, threshold).map_err(cms_err)?;
     let buf = imagenor_compose::flatten(doc);
     let mut count = 0;
     let mask = buf
@@ -962,7 +1124,8 @@ fn convert_to_profile(s: &mut Session, p: &Value) -> Result<Value> {
     let dst = s.color.resolve(spec, Some(doc), None)?;
     let intent = intent_or(p, s.color.settings.intent())?;
     let bpc = bool_param(p, "bpc", s.color.settings.bpc);
-    s.edit("Convert to Profile", |doc, _| convert_document(doc, &dst, intent, bpc))?;
+    let untagged = s.color.untagged_profile(doc);
+    s.edit("Convert to Profile", |doc, _| convert_document_from(doc, &untagged, &dst, intent, bpc))?;
     let d = &s.active().ok_or(EngineError::NoDocument)?.doc;
     Ok(json!({ "profile": dst.description, "mode": format!("{:?}", d.mode), "intent": intent.id(), "bpc": bpc }))
 }
@@ -977,11 +1140,11 @@ fn profile_info(s: &mut Session, p: &Value) -> Result<Value> {
     let doc = s.active().map(|d| d.doc.clone());
     let info = match p.get("profile").and_then(Value::as_str) {
         Some(spec) => {
-            let prof = resolve_profile(spec, doc.as_deref(), None)?;
+            let prof = s.color.resolve(spec, doc.as_deref(), None)?;
             Some(profile_json(&prof))
         }
         None => doc.as_deref().map(|d| {
-            let mut j = profile_json(&document_profile(d));
+            let mut j = profile_json(&s.color.document_profile(d));
             j["embedded"] = json!(d.icc_profile.is_some());
             j
         }),
@@ -1030,7 +1193,7 @@ fn gamut_warning(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(spec) = p.get("profile").and_then(Value::as_str) {
         setup.profile = resolve_profile(spec, Some(&doc), Some(ColorMode::Cmyk))?;
     }
-    let (_, count) = gamut_mask(&doc, &setup, threshold)?;
+    let (_, count) = s.color.gamut_mask(&doc, &setup, threshold)?;
     let total = doc.size.width as usize * doc.size.height as usize;
     Ok(json!({ "on": on, "profile": setup.profile.description, "threshold": threshold, "outOfGamut": count, "fraction": count as f64 / total.max(1) as f64 }))
 }
@@ -1086,9 +1249,18 @@ fn color_settings(s: &mut Session, p: &Value) -> Result<Value> {
         }
         None => {}
     }
+    if let Some(v) = p.get("spotDotGain") {
+        let max = f64::from(imagenor_compose::multichannel::MAX_SPOT_DOT_GAIN);
+        let g = v
+            .as_f64()
+            .filter(|g| (0.0..=max).contains(g))
+            .ok_or_else(|| EngineError::BadParams { cmd: cmd.into(), msg: format!("`spotDotGain` must be a dot gain of 0..{max} %") })?;
+        next.spot_dot_gain = g as f32;
+    }
     validate_settings(&next).map_err(|msg| EngineError::BadParams { cmd: cmd.into(), msg })?;
     if next != s.color.settings {
         imagenor_compose::psblend::set_text_gamma(next.blend_text_gamma);
+        imagenor_compose::multichannel::set_spot_dot_gain(next.spot_dot_gain);
         s.color.settings = next;
         // Persisted with the preferences.
         s.prefs.edit(|_| ());
@@ -1115,7 +1287,8 @@ fn profile_mismatch(s: &mut Session, p: &Value) -> Result<Value> {
         "convert" | "convertToWorking" => {
             let dst = s.color.working(mode);
             let (intent, bpc) = (s.color.settings.intent(), s.color.settings.bpc);
-            s.edit("Convert to Working RGB", |doc, _| convert_document(doc, &dst, intent, bpc))?;
+            let untagged = s.color.untagged_profile(&s.active().ok_or(EngineError::NoDocument)?.doc);
+            s.edit("Convert to Working RGB", |doc, _| convert_document_from(doc, &untagged, &dst, intent, bpc))?;
             Ok(json!({"action": "converted", "profile": dst.description}))
         }
         "discard" | "off" => {
@@ -1184,7 +1357,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "edit.colorSettings",
             "Color Settings…",
             ["Edit"],
-            r##"{"workingRgb":"srgb|display-p3|adobe-rgb-compat|prophoto-compat|linear-srgb|rec2020|icc-srgb-2014","workingCmyk":"coated-cmyk|gracol-2013-crpc6|swop-2013-c3-crpc5","workingGray":"dot-gain-20-compat|sgray|gray-gamma-2.2","policyRgb":"preserve|convert|off","policyCmyk":"preserve|convert|off","policyGray":"preserve|convert|off","askOnMismatch":bool=true,"askOnPaste":bool=true,"askOnMissing":bool=false,"intent":"relative|perceptual|saturation|absolute","blendTextGamma":1.0..2.2|bool=1.45,"bpc":bool=true,"dither":bool=true,"monitorProfile":"auto|srgb|display-p3|adobe-rgb-compat|prophoto-compat|rec2020","reset":bool=false} (working spaces and the monitor profile also accept .icc paths; monitor `auto` = the main display's profile when the platform provides it, else sRGB; the reply's `monitorStatus` says which profile is in use and why: source auto|manual|fallback, reason)"##,
+            r##"{"workingRgb":"srgb|display-p3|adobe-rgb-compat|prophoto-compat|linear-srgb|rec2020|icc-srgb-2014","workingCmyk":"coated-cmyk|gracol-2013-crpc6|swop-2013-c3-crpc5","workingGray":"dot-gain-20-compat|sgray|gray-gamma-2.2","policyRgb":"preserve|convert|off","policyCmyk":"preserve|convert|off","policyGray":"preserve|convert|off","askOnMismatch":bool=true,"askOnPaste":bool=true,"askOnMissing":bool=false,"intent":"relative|perceptual|saturation|absolute","blendTextGamma":1.0..2.2|bool=1.45,"spotDotGain":0.0..49.0=20.0,"bpc":bool=true,"dither":bool=true,"monitorProfile":"auto|srgb|display-p3|adobe-rgb-compat|prophoto-compat|rec2020","reset":bool=false} (working spaces and the monitor profile also accept .icc paths; monitor `auto` = the main display's profile when the platform provides it, else sRGB; the reply's `monitorStatus` says which profile is in use and why: source auto|manual|fallback, reason)"##,
             always,
             color_settings,
             true,
@@ -1775,3 +1948,15 @@ mod bundled_profile_tests {
         }
     }
 }
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "next_colour_batch_tests.rs"]
+mod next_colour_batch_tests;
+
+#[cfg(test)]
+#[path = "working_space_backport_tests.rs"]
+mod working_space_backport_tests;
+
+#[cfg(test)]
+#[path = "grayscale_priority_engine_tests.rs"]
+mod grayscale_priority_tests;

@@ -47,7 +47,7 @@ fn coverage(doc: &Document, t: &TextLayer) -> (Vec<f32>, Rect) {
         r.style.color.alpha = 1.0;
     }
     let mut eng = imagenor_text::shared().lock().unwrap_or_else(|e| e.into_inner());
-    let surface = eng.render(&t, doc.resolution_dpi, doc.pixel_format()).1.surface;
+    let surface = eng.render_with_icc(&t, doc.resolution_dpi, doc.pixel_format(), doc.icc_profile.as_deref().map(Vec::as_slice)).1.surface;
     let area = surface.content_bounds().intersect(&doc.bounds());
     if area.is_empty() {
         return (Vec::new(), Rect::EMPTY);

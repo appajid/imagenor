@@ -26,3 +26,6 @@ ship with the package as OFL-<family>.txt.
 Imagenor local fork (2026-10-25): owner-supplied branding and local-only asset rights are documented in ATTRIBUTION.md and assets/brand/LICENSE.txt. Upstream notices above are unchanged.
 
 Bundled ICC profiles (unchanged): sRGB2014.icc — International Color Consortium, 2015; GRACoL2013_CRPC6.icc and SWOP2013C3_CRPC5.icc — X-Rite, Inc., provided by IDEAlliance. Redistribution/embedding terms: crates/cms/profiles/LICENSE-ICC.txt and LICENSE-IDEAlliance.txt. Sources and hashes: crates/cms/profiles/sources.json. These profile licences are separate from the source-code licences.
+
+
+Measured camera fallback matrices: see licenses/raw-measured-camera/NOTICE for source revisions, attribution, licences and local adaptations.

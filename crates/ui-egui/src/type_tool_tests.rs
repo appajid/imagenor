@@ -1306,6 +1306,15 @@ fn temporary_type_transform_scales_without_reflow_or_leaving_type() {
                 h.run_steps(1);
                 assert_eq!(selection(&h), (3, 3));
                 assert_eq!(h.state().session.active().unwrap().history.entries().len(), count + 1, "one edit session");
+                let typed = text(h.state(), id);
+                h.state_mut().run("edit.undo", json!({})).unwrap();
+                assert_affine(text(h.state(), id).transform, after.transform);
+                assert_eq!(text(h.state(), id).text, before.text, "local Undo removes only the last typed character");
+                h.state_mut().run("edit.redo", json!({})).unwrap();
+                assert_eq!(text(h.state(), id).text, typed.text);
+                assert_affine(text(h.state(), id).transform, after.transform);
+                crate::type_tool::commit(h.state_mut());
+                assert!(h.state().ui.text_edit.is_none());
                 h.state_mut().run("edit.undo", json!({})).unwrap();
                 assert_affine(text(h.state(), id).transform, before.transform);
                 assert_eq!(text(h.state(), id).text, before.text);
@@ -3090,4 +3099,31 @@ fn alt_mirrors_side_and_corner_drags_and_clamps_at_the_minimum() {
     app.ui.extras.snap = false;
     drag(&mut app, [540.0, 480.0], [590.0, 530.0], Modifiers::ALT);
     assert_eq!(box_doc_rect(&app, id), [250.0, 250.0, 340.0, 280.0]);
+}
+
+#[test]
+fn paragraph_panel_changes_world_ready_composer_through_the_command() {
+    use imagenor_doc::text::Composer;
+    let mut app = new_app();
+    let id = LayerId(app.run("type.create", json!({"text":"తెలుగు క్షి", "size":24,"box":[0,0,240,180]})).unwrap()["layer"].as_u64().unwrap());
+    let mut h = Harness::builder().with_size(vec2(360.0, 700.0)).build_ui_state(
+        |ui, app: &mut ImagenorApp| {
+            if ui.ctx().fonts(|f| f.families().contains(&egui::FontFamily::Name("medium".into()))) {
+                crate::type_tool::character_panel(app, ui, true);
+            }
+        },
+        app,
+    );
+    ImagenorApp::setup_context(&h.ctx, crate::theme::ThemeKind::ALL[0]);
+    h.run_steps(4);
+    use egui_kittest::kittest::NodeT;
+    h.get_all_by_role(egui::accesskit::Role::ComboBox).find(|node| node.accesskit_node().value().as_deref() == Some("Single-line Composer")).unwrap().click();
+    h.run();
+    h.get_by_label("World-Ready Paragraph Composer").click();
+    h.run();
+    let t = text_layer(&h.state().session.active().unwrap().doc, id).unwrap();
+    assert_eq!(t.paragraphs[0].style.composer, Composer::WorldReady);
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    let t = text_layer(&h.state().session.active().unwrap().doc, id).unwrap();
+    assert!(t.paragraphs.iter().all(|p| p.style.composer == Composer::SingleLine));
 }

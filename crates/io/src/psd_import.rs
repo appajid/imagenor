@@ -415,6 +415,13 @@ impl Ctx<'_> {
                     if light { "Light" } else { adjust_map::label(k) }
                 ));
             }
+            // Photoshop's CMYK Channel Mixer is checked against its own files, but not yet with
+            // Monochrome on (#8047): say so. Unedited, its block is saved back as it was read.
+            if matches!(adj, imagenor_doc::Adjustment::ChannelMixer { cmyk: Some(_), monochrome: true, .. }) {
+                self.warn(format!(
+                    "layer \"{name}\": a monochrome CMYK Channel Mixer may not render as in Photoshop yet; unless edited, it is saved back unchanged"
+                ));
+            }
             LayerContent::Adjustment(adj)
         } else if let Some(block) = rec.block(b"TySh") {
             // Only canonical type data with a safe transform can become a text layer. A retained
@@ -720,22 +727,6 @@ fn be_to_ne_plane(plane: &[u8], s: SampleType, n: usize) -> Vec<u8> {
     interleave(&[Some(plane)], &[zero_sample(s)], n, s, &[false])
 }
 
-fn unicode_names(data: &[u8]) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut at = 0;
-    while at + 4 <= data.len() {
-        let n = u32::from_be_bytes([data[at], data[at + 1], data[at + 2], data[at + 3]]) as usize;
-        at += 4;
-        // Checked: `n * 2` overflows a 32-bit `usize` for a hostile length.
-        let Some(end) = n.checked_mul(2).and_then(|len| at.checked_add(len)) else { break };
-        let Some(b) = data.get(at..end) else { break };
-        let units: Vec<u16> = b.as_chunks::<2>().0.iter().map(|c| u16::from_be_bytes([c[0], c[1]])).collect();
-        out.push(String::from_utf16_lossy(&units).trim_end_matches('\0').to_string());
-        at = end;
-    }
-    out
-}
-
 /// Plane `i` of a decoded merged image whose planes are `plane` bytes each, or `None` when it is
 /// short or the offsets overflow.
 fn merged_plane(all: &[u8], i: usize, plane: usize) -> Option<&[u8]> {
@@ -872,6 +863,56 @@ pub fn psd_to_document_with(file: &PsdFile, ctl: &imagenor_raster::Interrupt) ->
     psd_to_document_decoded(file, ctl, None)
 }
 
+/// Recognise the exact historical straight-spot convention only when no channel IDs
+/// exist, a spot is declared, and VersionInfo exactly matches a known earlier writer.
+pub(crate) fn earlier_straight_spot_planes(file: &PsdFile) -> bool {
+    use imagenor_psd::descriptor::UnicodeString;
+    use imagenor_psd::resources::VersionInfo;
+
+    let marks_spot = file.resource(crate::channel_map::DISPLAY_INFO).is_some_and(|r| crate::channel_map::display_info_marks_spot(&r.data));
+    if !marks_spot || file.resource(crate::channel_map::ALPHA_IDENTIFIERS).is_some() {
+        return false;
+    }
+    let Some(r) = file.resource(ids::VERSION_INFO) else { return false };
+    // Byte for byte: a resource with anything after the fields is someone else's.
+    let Ok(v) = VersionInfo::from_bytes(&r.data) else { return false };
+    if v.to_bytes() != r.data {
+        return false;
+    }
+    let writers = [
+        (UnicodeString::new_nul("Adobe Photoshop"), UnicodeString::new_nul("Adobe Photoshop CS6")),
+        (UnicodeString::new("Adobe Photoshop"), UnicodeString::new("Adobe Photoshop 2026")),
+    ];
+    v.version == 1 && v.file_version == 1 && writers.iter().any(|(writer, reader)| v.writer == *writer && v.reader == *reader)
+}
+
+pub(crate) fn alternate_spot_inks(file: &PsdFile, ids_from: usize, skip: usize, channels: &mut [AlphaChannel]) {
+    alternate_spot_inks_resources(&file.resources, ids_from, skip, channels);
+}
+
+pub(crate) fn alternate_spot_inks_resources(resources: &[imagenor_psd::ImageResource], ids_from: usize, skip: usize, channels: &mut [AlphaChannel]) {
+    let resource = |id| resources.iter().find(|r| r.id == id);
+    let (Some(alt), Some(info), Some(ids)) = (
+        resource(crate::channel_map::ALTERNATE_SPOT_COLORS),
+        resource(crate::channel_map::DISPLAY_INFO).map(|r| (r, true)).or_else(|| resource(crate::channel_map::DISPLAY_INFO_OLD).map(|r| (r, false))),
+        resource(crate::channel_map::ALPHA_IDENTIFIERS),
+    ) else {
+        return;
+    };
+    let alt = crate::channel_map::alternate_spot_colors(&alt.data);
+    let spaces = crate::channel_map::display_spaces(&info.0.data, info.1, skip);
+    let ids: Vec<u32> = ids.data.as_chunks::<4>().0.iter().map(|c| u32::from_be_bytes(*c)).skip(ids_from).take(channels.len()).collect();
+    for ((ch, space), id) in channels.iter_mut().zip(spaces).zip(ids) {
+        let Some((_, solidity)) = ch.spot else { continue };
+        if crate::channel_map::decode_known_color(space, [0; 4]).is_some() {
+            continue;
+        }
+        if let Some((_, ink)) = alt.iter().find(|(alt_id, _)| *alt_id == id) {
+            ch.spot = Some((*ink, solidity));
+        }
+    }
+}
+
 /// Whether the import reads the merged composite: for a flattened or multichannel file (it *is*
 /// the image), a file without layers, or extra alpha/spot channels behind the colour ones.
 pub(crate) fn merged_needed(file: &PsdFile) -> bool {
@@ -905,6 +946,20 @@ pub(crate) fn psd_to_document_decoded_integrity(
     file: &PsdFile,
     ctl: &imagenor_raster::Interrupt,
     decoded: Option<imagenor_psd::Result<Vec<u8>>>,
+) -> Option<(Document, Vec<String>, bool)> {
+    psd_to_document_decoded_integrity_inner(file, ctl, decoded, true)
+}
+
+/// TIFF spots have always used zero for solid ink; the legacy straight-PSD heuristic does not apply.
+pub(crate) fn tiff_to_document(file: &PsdFile) -> Option<(Document, Vec<String>)> {
+    psd_to_document_decoded_integrity_inner(file, &imagenor_raster::Interrupt::NONE, None, false).map(|(document, warnings, _)| (document, warnings))
+}
+
+fn psd_to_document_decoded_integrity_inner(
+    file: &PsdFile,
+    ctl: &imagenor_raster::Interrupt,
+    decoded: Option<imagenor_psd::Result<Vec<u8>>>,
+    legacy_spots: bool,
 ) -> Option<(Document, Vec<String>, bool)> {
     let h = &file.header;
     let mut warnings = Vec::new();
@@ -961,6 +1016,7 @@ pub(crate) fn psd_to_document_decoded_integrity(
                 doc.clipping_path = Some(imagenor_doc::ClippingPath { name, flatness: 0.0 });
                 doc.metadata.psd_resources.push((r.id, String::from_utf8_lossy(&r.name).into_owned(), Arc::new(r.data.clone())));
             }
+            crate::channel_map::ALPHA_IDENTIFIERS if !multichannel => {}
             id if MAPPED_RESOURCES.contains(&id) => {}
             id => doc.metadata.psd_resources.push((id, String::from_utf8_lossy(&r.name).into_owned(), Arc::new(r.data.clone()))),
         }
@@ -1058,7 +1114,7 @@ pub(crate) fn psd_to_document_decoded_integrity(
     if multichannel {
         // Ink channels only (no layers); see `multichannel_map`.
         if let Some(Ok(all)) = &merged {
-            let names = file.resource(1045).map(|r| unicode_names(&r.data)).unwrap_or_default();
+            let names = file.alpha_channel_names();
             crate::multichannel_map::import(file, all, &mut doc, &names, &mut cx.warnings);
         }
         if !file.layers().is_empty() {
@@ -1189,27 +1245,47 @@ pub(crate) fn psd_to_document_decoded_integrity(
         && let Some((n, plane)) = sizes
     {
         let first = cc + usize::from(file.merged_has_alpha());
-        let names = file.resource(1045).map(|r| unicode_names(&r.data)).unwrap_or_default();
+        let names = file.alpha_channel_names();
         // Photoshop lists every extra channel, the merged transparency first when there is one.
         let skip = usize::from(file.merged_has_alpha() && names.len() == usize::from(h.channels).saturating_sub(cc));
         let names = names.get(skip..).unwrap_or_default();
+        let photoshop_spots = if legacy_spots && earlier_straight_spot_planes(file) {
+            Vec::new()
+        } else if let Some(r) = file.resource(crate::channel_map::DISPLAY_INFO) {
+            crate::channel_map::spot_flags(&r.data, true, skip)
+        } else if let Some(r) = file.resource(crate::channel_map::DISPLAY_INFO_OLD) {
+            crate::channel_map::spot_flags(&r.data, false, skip)
+        } else {
+            Vec::new()
+        };
         for (k, idx) in (first..usize::from(h.channels)).enumerate() {
             let Some(p) = merged_plane(all, idx, plane) else {
                 cx.warn_unreadable_data(format!("merged extra channel {idx} is incomplete and was not imported"));
                 break;
             };
+            let mut raw = be_to_ne_plane(p, depth, n);
+            if photoshop_spots.get(k).copied().unwrap_or(false) {
+                crate::channel_map::photoshop_spot_plane(&mut raw, depth);
+            }
             let mut s = Surface::new(cx.mask_fmt);
-            s.write_interleaved(canvas, &be_to_ne_plane(p, depth, n));
+            s.write_interleaved(canvas, &raw);
             s.prune();
             let name = names.get(k).cloned().unwrap_or_else(|| format!("Alpha {}", k + 1));
             doc.channels.push(AlphaChannel::new(name, s));
         }
-        // Channel options (overlay colour, opacity, colour indicates) and spot inks.
-        if let Some(r) = file.resource(crate::channel_map::DISPLAY_INFO) {
-            crate::channel_map::apply_display_info(&r.data, true, skip, &mut doc.channels);
-        } else if let Some(r) = file.resource(crate::channel_map::DISPLAY_INFO_OLD) {
-            crate::channel_map::apply_display_info(&r.data, false, skip, &mut doc.channels);
-        }
+        // Device CMYK colours in both DisplayInfo and alternate records use the
+        // document's own profile. Lab alternates remain native Lab.
+        let space = imagenor_compose::cmyk_space(&doc);
+        imagenor_color::convert::with_cmyk_space(space.as_ref(), || {
+            if let Some(r) = file.resource(crate::channel_map::DISPLAY_INFO) {
+                crate::channel_map::apply_display_info(&r.data, true, skip, &mut doc.channels);
+            } else if let Some(r) = file.resource(crate::channel_map::DISPLAY_INFO_OLD) {
+                crate::channel_map::apply_display_info(&r.data, false, skip, &mut doc.channels);
+            }
+            let ids_from =
+                if legacy_spots { first.saturating_sub(cc) } else { crate::channel_map::tiff_identifier_skip(&file.resources, file.merged_has_alpha()) };
+            alternate_spot_inks(file, ids_from, skip, &mut doc.channels);
+        });
         // Saved in Quick Mask mode: that channel becomes the document's Quick Mask again.
         if let Some(r) = file.resource(crate::channel_map::QUICK_MASK_INFO)
             && r.data.len() >= 2
@@ -1277,7 +1353,10 @@ mod tests {
         data.extend([0, b'A']);
         data.extend(u32::MAX.to_be_bytes());
         data.extend([0, b'B']);
-        assert_eq!(unicode_names(&data), ["A"]);
+        let mut file = testgen::small(Version::Psd, Compression::Raw);
+        file.resources.retain(|r| !matches!(r.id, 1006 | 1045));
+        file.resources.push(imagenor_psd::ImageResource::new(1045, data));
+        assert_eq!(file.alpha_channel_names(), ["A"]);
     }
 
     /// Verifies an unreadable layer channel sets the structured damage indicator.
@@ -1346,3 +1425,7 @@ mod tests {
         assert_eq!(merged_plane(&all, usize::MAX, 2), None);
     }
 }
+
+#[cfg(test)]
+#[path = "spot_migration_backport_tests.rs"]
+mod spot_migration_backport_tests;

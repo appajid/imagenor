@@ -91,13 +91,19 @@ impl Headless {
     /// Open a file and make it the active document.
     pub fn open(&mut self, path: &Path) -> Result<Value, AutomationError> {
         let requested = path.to_str().ok_or_else(|| AutomationError::BadRequest("automation paths must be valid UTF-8".into()))?;
-        let mut o = match &self.filesystem {
-            Filesystem::Denied => return Err(AutomationError::BadRequest("automation filesystem access is not granted: read authority is absent".into())),
-            Filesystem::TrustedLocal => files::open(path)?,
+        let (mut o, document_fonts) = match &self.filesystem {
+            Filesystem::Denied => {
+                return Err(AutomationError::BadRequest("automation filesystem access is not granted: read authority is absent".into()));
+            }
+            Filesystem::TrustedLocal => {
+                let fonts = imagenor_engine::document_fonts::activate(path);
+                (files::open(path)?, fonts)
+            }
             Filesystem::Workspace(workspace) => {
                 let bytes = workspace.read(requested)?;
+                let fonts = workspace.activate_document_fonts(requested);
                 let name = path.file_name().and_then(|name| name.to_str()).unwrap_or(requested);
-                files::open_bytes(name, &bytes)?
+                (files::open_bytes(name, &bytes)?, fonts)
             }
         };
         // Preferences › Raw Defaults › Resolution, as the app's File › Open applies it.
@@ -123,6 +129,7 @@ impl Headless {
             "height": d.doc.size.height,
             "layers": d.doc.layer_count(),
             "warnings": warnings,
+            "documentFonts": document_fonts,
         }))
     }
 
@@ -246,7 +253,9 @@ impl Headless {
                     let bytes = workspace.read(path)?;
                     String::from_utf8(bytes).map_err(|e| AutomationError::BadRequest(format!("automation read `{path}` is not valid UTF-8: {e}")))?
                 }
-                _ => return Err(AutomationError::BadRequest("automation filesystem access is not granted: read authority is absent".into())),
+                _ => {
+                    return Err(AutomationError::BadRequest("automation filesystem access is not granted: read authority is absent".into()));
+                }
             };
             this.sync_jobs();
             Ok(imagenor_engine::import_data_sets_text(&mut this.session, &text, params)?)
@@ -283,7 +292,9 @@ impl Headless {
         };
         let target_text = target.to_str().ok_or_else(|| AutomationError::BadRequest("automation paths must be valid UTF-8".into()))?;
         let mut warnings = match &self.filesystem {
-            Filesystem::Denied => return Err(AutomationError::BadRequest("automation filesystem access is not granted: write authority is absent".into())),
+            Filesystem::Denied => {
+                return Err(AutomationError::BadRequest("automation filesystem access is not granted: write authority is absent".into()));
+            }
             Filesystem::TrustedLocal => {
                 let writer = self.writers.entry(doc.id.0).or_default();
                 files::save(&doc, &target, format, opts, Some(writer))?

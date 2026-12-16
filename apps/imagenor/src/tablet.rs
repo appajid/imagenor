@@ -35,8 +35,9 @@ pub fn sink(feed: StylusFeed) -> impl Fn(Option<Sample>) + Send + 'static {
 /// Install the Windows pointer message hook (main thread; keep the result until the event loop
 /// returns). On failure this logs why: the pen barrel button is then missed.
 #[cfg(target_os = "windows")]
-pub fn install_windows() -> Option<imagenor_tablet::windows::Monitor> {
-    imagenor_tablet::windows::Monitor::install().map_err(|e| log::warn!("{e}")).ok()
+pub fn install_windows(ctx: &eframe::egui::Context) -> Option<imagenor_tablet::windows::Monitor> {
+    let ctx = ctx.clone();
+    imagenor_tablet::windows::Monitor::install_with_repaint(move || ctx.request_repaint()).map_err(|e| log::warn!("{e}")).ok()
 }
 
 /// Stylus barrel button down check (Windows). The right mouse button is left to egui, which
@@ -150,6 +151,19 @@ impl DisplayKind {
             _ => DisplayKind::Other,
         })
     }
+}
+
+/// Native Windows Ink side-button report; other platforms keep their existing input path.
+#[cfg(target_os = "windows")]
+pub fn pen_barrel_service() -> Option<imagenor_ui_egui::PenBarrelFn> {
+    Some(Box::new(|| {
+        let b = imagenor_tablet::windows::take_barrel();
+        imagenor_ui_egui::pen_barrel::BarrelInput { held: b.held || b.at_contact, pressed: b.pressed, clicked: b.clicked, tipless: b.tipless }
+    }))
+}
+#[cfg(not(target_os = "windows"))]
+pub fn pen_barrel_service() -> Option<imagenor_ui_egui::PenBarrelFn> {
+    None
 }
 
 #[cfg(test)]

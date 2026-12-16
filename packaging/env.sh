@@ -54,6 +54,9 @@ copy_docs() {
     /bin/cp "$ROOT/crates/cms/profiles/$f" "$dest/$f"
   done
   copy_font_licences "$dest"
+  if [[ -d "$ROOT/licenses/raw-measured-camera" ]]; then
+    /bin/cp -R "$ROOT/licenses/raw-measured-camera" "$dest/raw-measured-camera"
+  fi
 }
 
 # Builds made with craft-fonts (CRAFT_FONTS_DIR, all official releases) embed its fonts, which

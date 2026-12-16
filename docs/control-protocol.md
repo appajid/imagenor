@@ -695,3 +695,103 @@ dock target. The panel menu and icon rail remain
 available in custom workspaces. `window.panel.<id> {show:true}` always reveals, selects
 and expands the panel, including when another tab is selected. Workspace snapshots
 retain custom collapse settings and Timeline visibility.
+
+
+### PDF spot-plate save control (local, 2026-12-13)
+
+`file.saveACopy` and saves using the engine's shared save options accept `"pdfSpotPlates": true|false` (absent/null defaults to true). A PDF exports its spot channels as named Separation plates; a Multichannel document exports plates alone. False omits the plates and is refused for Multichannel. Invalid types fail before writing.
+
+Headless JSON `doc.save` and the typed MCP save tool expose the same option. Bridge mode rejects an explicitly supplied plate option because it cannot forward it to the existing GUI save interface. The CLI's normal PDF conversion uses the default inclusion; engine-command JSON can select false. Example: `file.saveACopy {"path":"/output/separations.pdf","pdfSpotPlates":true}`.
+
+Plate names must be distinct (empty becomes Spot), cannot be All/None, and must be valid XML text within 16 KiB. At most 56 ink planes and 1 GiB retained image/plane bytes are accepted. Process colourant names use process plates. Use an overprint-aware viewer/RIP; a plain viewer can show the final ink opaque. PDF import, PDF/X and vector/multipage export are separate work.
+
+
+### Priority backlog progress — 2026-12-13
+
+Export preferences: file.export.exportPreferences accepts pngTransparency (boolean, defaults true when older preferences omit it). Quick Export resolves the selected format first; for PNG, false exports RGB over white. RGB32f matte blending occurs in linear light before sRGB encoding. Non-PNG behavior is unchanged. Shared Export As settings preserve full JPEG chroma above quality 50.
+
+### Native CMYK paint and sampling values
+
+`tools.setColors` accepts `foregroundCmyk` and `backgroundCmyk` as four normalized ink values associated with their respective RGB swatches. Identical RGB swatches can retain different separations. `edit.fill` accepts `colorCmyk` for an opaque explicit color; foreground/background fills use their own stored inks.
+
+`shape.create` and `shape.edit` fills and stroke colors accept stored Color objects, for example `{"mode":"Cmyk","c":[0.95,0.1,0,0],"alpha":0.75}`. Solid Color creation/edit commands accept the same representation. Native CMYK documents retain these separations instead of round-tripping through RGB. The model tag uses canonical stored Color casing.
+
+`document.sampleColor` accepts an optional positive finite `zoom`. Point Sample remains one pixel. At 100% and below, a 3 by 3 Average reads a 4 by 4 screen-pixel box (8 by 8 document pixels at 50%); above 100%, or with no zoom supplied, it uses the centered 3 by 3 document-pixel box. Zoomed boxes are capped at 4096 document pixels per side and averaged in row bands.
+
+
+### Native styled text clipboard
+
+Copy and Cut during canvas type editing retain resolved character runs in this app instance. A subsequent Paste with matching plain text restores those runs. CRLF and lone CR paste as LF. Typed text and unmatched external text inherit the destination formatting. This plain-text matching side channel does not export rich HTML and cannot identify a different app copying identical plain text. It is transient and excluded from saved UI state.
+
+`type.edit.runs[]` accepts optional `characterStyle`, the complete native `imagenor_doc::text::CharStyle` JSON representation. Full styles replace resolved attributes before ordinary character keys in that run apply. All styles and metrics validate before the replacement or document mutation; source document style-sheet ids are cleared. Native Color values keep their model, four components and alpha, including CMYK. Empty feature/variation lists and null language explicitly clear the destination values. Imported copied metrics outside command limits use the destination metric while retaining other valid copied attributes. A Paste with explicit parameters continues to the engine; focused panel text fields retain their clipboard commands.
+
+
+### Document Fonts on open
+
+Native path opens and local byte opens with a source path activate regular TTF/OTF/TTC/OTC files immediately inside the sibling `Document Fonts` folder before decoding. Families remain available for the app session; font files are neither installed into the OS nor embedded into the document. An unchanged file is registered once and a replaced file can load on the next open. Byte-only engine opens and control imports do not turn display names into ambient filesystem paths.
+
+Headless and desktop automation load these fonts through their existing read authority, confined to the document's own folder. A denied read grants no font access. Headless open and engine open results report `documentFonts`, a sorted family list; absent or unreadable folders give an empty list. Native inspection is bounded to 4,096 directory entries, 512 font files, 256 MiB per file, and 512 MiB of admitted font data per open. Files and folders outside the document's folder, recursive subfolders, and nonregular or unreadable entries are skipped. These are admission limits, not a total process-memory estimate.
+
+
+### Convert to Layers and remembered warnings
+
+`layer.smartObjects.convertToLayers` accepts optional `retainFilters` (boolean; absent/null defaults to false). True bakes currently rendered filters when the source has a single non-group layer. Native cache channels and alpha stay in the document model; multi-layer/group sources and unavailable compatible caches fall back to unpacking and report `discardedSmartFilters`. Disabled/hidden filters are counted as discarded when baking. Conversion remains one undoable edit, and the existing source authorization, ICC/depth conversion and canvas-aware placement apply to the unpack path.
+
+A bare menu click on a filtered smart object asks Yes/No/Cancel. Explicit engine calls or nonempty params stay direct. The question captures document, layer and revision; a stale or failed confirmation stays open without remembering its answer. `retainFilters` and `skip` are boolean dialog fields. A remembered answer lives under `dialogs["layer.smartObjects.convertToLayers.smartFilters"]`. A preference save failure after conversion is reported separately, while conversion succeeds.
+
+`prefs.resetWarningDialogs {}` clears only skip flags for registered warning families and preserves answers and other dialog choices. General Preferences has a searchable Reset All Warning Dialogs control that changes its draft until Apply/OK. It does not reset general preferences, filter values or document history.
+
+### Intermediate typing Undo/Redo
+
+During an open native Type edit, Undo and Redo step through intermediate text and style changes before falling back to whole-document history. The completed typing session remains one document-history step. Headless clients can call `type.editStep` with the matching `type-...` coalesce session and `direction: "back"` or `"forward"`; it reports `stepped`, `back`, and `forward`. Intermediate states use the configured history-state limit and count toward the pixel-memory budget, are released on commit/cancel and purge, and preserve native text colors. Original Undo/Redo authorization still applies to the UI route.
+
+### Native pen side-button input
+
+On Windows, the native Windows Ink hook reports pen side-button presses, short hover clicks and contact starts to the UI before egui handles pointer input. Side-button contacts use the existing right-click tool behavior, including brush pickers and right drags. The hook retains short transitions between frames, reads bounded coalesced history in time order, and wakes the window for driver clicks. Other platform input services retain their existing routes. The portable mapping and real native raw-input-hook consumers are covered by regression tests; Windows device behavior still requires physical-device validation.
+
+### Clone Stamp Behind mode
+
+`paint.cloneStamp` accepts `mode: "behind"`. The sampled pixels composite beneath the target’s native channels; existing opaque pixels, targets without alpha and locked transparency receive no ink. Source alpha, stroke opacity, selection coverage, live previews and Pattern Preview edge wrapping participate in the same compositing path. The Clone Stamp options bar offers Behind after Dissolve; Shift+plus/minus cycles its own mode. The choice persists with tool options and Reset Tool restores Normal. Recorded strokes carry the selected mode.
+
+### Native RAW multi-image workflow
+
+Interactive RAW imports retain their order in a filmstrip (at most 128 images, 512 MiB
+of encoded inputs, and additional advisory physical-memory admission). Plain-click
+shows one image; Cmd/Ctrl-click or Shift-click changes selection while retaining the
+shown image. The shown image stays selected. Shared edits propagate only the fields
+that changed; Undo/Redo span the filmstrip. The editor keeps one large proxy and small,
+lazily rendered thumbnails. This is native behavior, without a reference-editor SDK.
+
+`filter.cameraRaw` takes these fields inside `ui`:
+
+- `set: {show: 2, select: [0, 2], exposure: 1.0}`: focus, selection and native settings.
+- `copy: ["light", "whiteBalance"]`, `paste: true`, or `sync: {groups: ["light"],
+  fields: ["exposure"], modified: false}`: supported settings subsets. Unknown or
+  unsupported groups are errors. The native picker disables unavailable categories.
+- `resetToOpen: true`, `resetToDefault: true`, `applyPrevious: true`: each image's
+  opening/default values, or the last successfully opened shown image's settings.
+- `commit: true`: Open selected images, serializing native redevelopment/filter jobs.
+  `batchStatus: true` alone reads progress and the final per-image result. A successful
+  single-image open also retains its previous top-level control reply fields.
+- `done: true`: write settings beside **all** reviewed images and close unchanged owned
+  imports only when every write succeeds. Existing unsupported XMP fields, crops,
+  masks and unrelated metadata are retained. These unsupported adjustments are listed,
+  not rendered. Partial failures keep the editor and documents available for retry.
+- `saveImages: {destination: "newLocation", folder: "/chosen/output", format: "png",
+  space: "displayP3", depth: "bits16", resolution: 300}`: save the selected images
+  while the editor remains open. `saveStatus: true` alone reads completion/progress.
+
+`file.rawSaveImages` also works headlessly, taking `files: [{path, settings?, demosaic?}]`
+and the same `options`. Supported installed writers must preserve ICC profiles and
+integer depth (JPEG always 8-bit; PNG, TIFF and PSD can preserve 16-bit). DNG/EXR and
+metadata-removal choices are refused. Options include four-part naming and serials,
+RGB output spaces, rendering intent, six resize modes, DPI and native output sharpening.
+Files publish through same-directory temporary files without replacing an existing
+file; per-file failures continue. Stop Saving returns paths of already completed files
+and reserves serial positions across the original selection. Untrusted automation
+continues to reject ambient filesystem commands through its existing authority gate.
+
+Camera Raw auto tone and output sharpening use native approximations, without
+reference-editor pixel parity. The Auto Tone preference initializes RAW Develop filmstrip
+review; direct/headless imports retain their existing default policy. Full crop/mask/calibration/lens development, universal
+camera support, metadata selection and physical print matching remain open.

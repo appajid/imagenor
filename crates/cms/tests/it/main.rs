@@ -4,3 +4,5 @@ mod bench;
 mod cms;
 mod gpu_matrix_shaper;
 mod regen;
+
+mod lcms;

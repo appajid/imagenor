@@ -29,7 +29,7 @@ pub const CONTENTS: [(&str, &str); 9] = [
 ];
 
 /// Params the dialog edits and remembers.
-const KEYS: [&str; 7] = ["contents", "color", "pattern", "colorAdaptation", "mode", "opacity", "preserveTransparency"];
+const KEYS: [&str; 8] = ["contents", "color", "colorCmyk", "pattern", "colorAdaptation", "mode", "opacity", "preserveTransparency"];
 
 /// Is this dialog the Fill dialog?
 pub fn owns(fields: &Map<String, Value>) -> bool {
@@ -49,6 +49,7 @@ fn valid(app: &ImagenorApp, key: &str, v: &Value) -> bool {
         "color" => v.as_str().is_some_and(|h| h.len() == 7 && h.starts_with('#') && h.get(1..).is_some_and(|d| d.chars().all(|c| c.is_ascii_hexdigit()))),
         "pattern" => v.as_str().is_some_and(|p| app.session.patterns.items.iter().any(|q| q.id == p)),
         "colorAdaptation" => v.is_boolean(),
+        "colorCmyk" => imagenor_engine::commands::cmyk_param(COMMAND, &json!({"colorCmyk": v}), "colorCmyk").is_ok_and(|value| value.is_some()),
         _ => false,
     }
 }
@@ -61,6 +62,10 @@ pub fn default_fields(app: &ImagenorApp) -> Map<String, Value> {
     f.insert("__label".into(), json!("Fill"));
     f.insert("contents".into(), json!("foreground"));
     f.insert("color".into(), json!(hex(app.session.tools.foreground)));
+    if let Some(inks) = app.session.tools.picked_role_cmyk(0) {
+        f.insert("colorCmyk".into(), json!(inks));
+        f.insert("__colorCmykRgb".into(), json!(hex(app.session.tools.foreground)));
+    }
     if let Some(p) = app.session.patterns.items.first() {
         f.insert("pattern".into(), json!(p.id));
     }
@@ -75,11 +80,20 @@ pub fn default_fields(app: &ImagenorApp) -> Map<String, Value> {
 pub fn fields(app: &ImagenorApp) -> Map<String, Value> {
     let mut f = default_fields(app);
     if let Some(Value::Object(saved)) = app.session.prefs().dialogs.get(COMMAND) {
+        if saved.contains_key("color") {
+            f.remove("colorCmyk");
+            f.remove("__colorCmykRgb");
+        }
         for k in KEYS {
             if let Some(v) = saved.get(k).filter(|v| valid(app, k, v)) {
                 f.insert(k.into(), v.clone());
             }
         }
+    }
+    if f.contains_key("colorCmyk")
+        && let Some(color) = f.get("color").cloned()
+    {
+        f.insert("__colorCmykRgb".into(), color);
     }
     f
 }
@@ -90,6 +104,11 @@ pub fn reset(app: &ImagenorApp, fields: &mut Map<String, Value>) {
         return;
     }
     let defaults = default_fields(app);
+    fields.remove("colorCmyk");
+    fields.remove("__colorCmykRgb");
+    if let Some(value) = defaults.get("__colorCmykRgb") {
+        fields.insert("__colorCmykRgb".into(), value.clone());
+    }
     for k in KEYS {
         if let Some(v) = defaults.get(k) {
             fields.insert(k.into(), v.clone());
@@ -101,6 +120,14 @@ pub fn reset(app: &ImagenorApp, fields: &mut Map<String, Value>) {
 pub fn open(app: &mut ImagenorApp) -> u64 {
     let f = fields(app);
     app.ui.open_dialog(crate::state::DialogKind::Command, f)
+}
+
+/// Native ink association retained only while the displayed Color value still matches it.
+pub(crate) fn stored_cmyk(fields: &Map<String, Value>) -> Option<[f32; 4]> {
+    if fields.get("__colorCmykRgb").is_some_and(|saved| Some(saved) != fields.get("color")) {
+        return None;
+    }
+    imagenor_engine::commands::cmyk_param(COMMAND, &Value::Object(fields.clone()), "colorCmyk").ok().flatten()
 }
 
 /// The `edit.fill` params of the dialog's fields: only the options of the chosen contents.
@@ -123,14 +150,27 @@ pub fn params(f: &Map<String, Value>) -> Value {
     {
         p[k] = v.clone();
     }
+    if contents == "color"
+        && let Some(inks) = stored_cmyk(f)
+    {
+        p["colorCmyk"] = json!(inks);
+    }
     p
 }
 
 /// OK: remember the choices, then fill.
 pub fn confirm(app: &mut ImagenorApp, f: &Map<String, Value>) -> Result<Value, String> {
-    let remembered: Map<String, Value> = KEYS.iter().filter_map(|k| f.get(*k).map(|v| (k.to_string(), v.clone()))).collect();
-    app.session.prefs.edit(|p| p.dialogs.insert(COMMAND.into(), Value::Object(remembered)));
-    app.run(COMMAND, params(f))
+    if f.get("contents").and_then(Value::as_str) == Some("color") && f.get("__colorCmykRgb").is_none_or(|saved| Some(saved) == f.get("color")) {
+        imagenor_engine::commands::cmyk_param(COMMAND, &Value::Object(f.clone()), "colorCmyk").map_err(|error| error.to_string())?;
+    }
+    let params = params(f);
+    let result = app.run(COMMAND, params.clone())?;
+    let mut remembered: Map<String, Value> = KEYS.iter().filter_map(|key| f.get(*key).map(|value| (key.to_string(), value.clone()))).collect();
+    if params.get("colorCmyk").is_none() {
+        remembered.remove("colorCmyk");
+    }
+    app.session.prefs.edit(|prefs| prefs.dialogs.insert(COMMAND.into(), Value::Object(remembered)));
+    Ok(result)
 }
 
 fn label(ui: &mut egui::Ui, text: &str) {

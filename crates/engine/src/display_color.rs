@@ -2,7 +2,7 @@
 //! monitor profile, on the GPU canvas (matrix/shaper or display 3D LUT) and the CPU canvas
 //! (an 8-bit transform of the composite).
 //!
-//! * The composite is in [`composite_profile`] (the document profile for RGB, its gray curve as
+//! * The composite is in `ColorState::composite_profile` (the document profile for RGB, its gray curve as
 //!   RGB for gray documents, sRGB for CMYK — read through the document's CMYK profile, see
 //!   `imagenor_color::convert::CmykSpace` — and Lab).
 //! * Linear composites (EXR/HDR, linear profiles) are stored in the 8-bit canvas texture
@@ -26,7 +26,7 @@ use imagenor_compose::Buffer;
 use imagenor_doc::Document;
 use imagenor_raster::Rgba8Image;
 
-use crate::color_cmds::{ColorState, composite_profile, mode_space, profile_from_bytes, resolve_profile};
+use crate::color_cmds::{ColorState, mode_space, profile_from_bytes, resolve_profile};
 use crate::{EngineError, Result};
 
 /// Display intent and black point compensation of the monitor transform.
@@ -263,11 +263,13 @@ struct MonitorEntry {
     status: MonitorStatus,
 }
 
+type CanvasKey = (ColorSpace, u64, u64, Option<u64>);
+
 /// Caches of [`ColorState`] for the display (monitor profiles per display, per-document displays).
 #[derive(Default)]
 pub struct DisplayCaches {
     monitor: Mutex<HashMap<Option<u32>, MonitorEntry>>,
-    canvas: Mutex<HashMap<(ColorSpace, u64, u64), Arc<CanvasDisplay>>>,
+    canvas: Mutex<HashMap<CanvasKey, Arc<CanvasDisplay>>>,
 }
 
 impl ColorState {
@@ -412,13 +414,19 @@ impl ColorState {
     /// profile).
     pub fn canvas_display_for(&self, doc: &Document, display: Option<u32>) -> Result<Arc<CanvasDisplay>> {
         let space = mode_space(doc.mode);
-        let doc_hash = doc.icc_profile.as_ref().and_then(|b| profile_from_bytes(b).ok()).filter(|p| p.color_space == space).map_or(0, |p| p.content_hash());
+        let embedded = crate::color_cmds::embedded_profile(doc);
+        let working = if embedded.is_none() && matches!(doc.mode, imagenor_doc::ColorMode::Rgb | imagenor_doc::ColorMode::Grayscale) {
+            Some(hash_of((self.working_space_spec(doc.mode), self.settings.intent().id())))
+        } else {
+            None
+        };
+        let doc_hash = embedded.map_or(0, |p| p.content_hash());
         let monitor = self.monitor_for(display);
-        let key = (space, doc_hash, monitor.content_hash());
+        let key: CanvasKey = (space, doc_hash, monitor.content_hash(), working);
         if let Some(d) = self.display.canvas.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
             return Ok(d.clone());
         }
-        let composite = composite_profile(doc);
+        let composite = self.composite_profile(doc);
         let encode_srgb = is_linear_rgb(&composite);
         let source = if encode_srgb { Arc::new(srgb_curve_twin(&composite)) } else { composite };
         let transform = if source.content_hash() == monitor.content_hash() {

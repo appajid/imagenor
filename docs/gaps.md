@@ -1,10 +1,12 @@
 # Where Imagenor falls short of Photoshop
 
+Local implementation evidence updated **2026-12-16**: the priority backlog is resolved locally, and the documented CMS SDR accuracy gap is corrected against Little CMS, with RGB→CMYK acceleration retaining the same tolerances. Readiness estimates retain their earlier audit dates.
+
 Active execution list: [Competing with Photoshop](competitive-plan.md) — start with build reliability, `.ignr` data safety and Indian-language editing.
 
 Owner language scope (2026-10-25): English-only interface; no translation catalogs or language selectors. Prioritize Indian-language document text (Unicode input, fonts, shaping, editing and `.ignr` save/reopen), including Urdu/Sindhi direction. Inherited international-localization parity rows are historical and outside this fork’s scope.
 
-> **Last reviewed:** 2026-10-25 · **Last updated:** 2026-10-25 · **Change:** minor (G11: a recorded Save As imports with its format and file (`file.saveAs`, `file.saveACopy` for As a Copy) instead of as a plain Save that wrote over the played file, #7102; folder destinations stop playback until #5430; adjustment clipping stays visible in compact Properties, #5231; G9: Color panel modes, ramp and copy commands, the same in every theme, UI-217-17, #6000; G17: Help › Check for Updates and an opt-out check once per launch, DIST-220-1 partial, #5485; G10: `.asl` style libraries landed, #1051; G8: area type (TYPE-218-10); G1: smart objects keep Photoshop's Cylinder warp, #4112; G8: paragraph direction buttons in the Paragraph panel and options bar, TYPE-218-2 partial; G1: 32-bit Hue/Saturation and Colorize as Photoshop does them, Photoshop-oracle floor 190/258, #5781; G11: compound layer properties export as separate Photoshop Set events, rename last, #8304; G11: Batch and droplets take the result at the action's Save step, so actions ending in Save As and Close work; G11: `.atn` steps that switch to another open document import, play and save back, #7103; G14: the Nikon D4 white level follows the sample depth, so 12-bit D4 NEFs no longer open 2.6 stops dark, #5978; G14: a Nikon NEF's Adobe RGB preview is read as Adobe RGB (maker-note ColorSpace 0x001E), #5987; Apply Layer Comp action mapping, #7101; G10: JPEG Options dialog landed, FILE-215-19 partial (no Matte, progressive Scans or size preview); G10: Cineon write; G10: DPX read and write, #1049, Cineon and Amiga IFF read; Classical Object Finder improvement; learned segmentation remains open; G4: named, stateful section locks and visible keyboard focus in Brush Settings; G4: independent Brush Pose tilt-axis overrides, #3825 partial; G4: Transfer Mixer-only controls, #3825 partial; G9: Preferences › File Handling › Save in Background takes effect, #6207, 24 of 169 preferences do nothing; G7: Content-Aware Move previews every selection the command takes, coarse then exact, TOOL-213-4 done, #6680; G4: Pattern Stamp and Background Eraser draw live, TOOL-213-7; G9: Animated Zoom pref read: holding the Zoom tool zooms continuously, #6210, prefs that do nothing 25 of 166; G2: a cancelled 24 MP Gaussian Blur job stops in at most 44 ms, P25 under its 200 ms budget in local runs, baseline not re-run, #6205; G1: generated large-file fixtures, a 4.38 GB PSB opens on Windows through io, FILE-216-2 done, #5107; G9: fill and adjustment layers copy and paste whole, #2344; G1: smart filter masks show on PSD open, Photoshop-oracle floor 188/258; G10: DPX read and write, #1049, Cineon read; G1: CMYK Hue/Saturation and Color Balance keep the black ink; G1: CMYK Posterize on the stored values, psd-tools oracle floor 242/309; G1: CMYK adjustment layers composite on the document's inks, Photoshop-oracle floor 165/258; G1: CMYK Brightness/Contrast on the inks, CMYK Threshold's luma; G1: modern Brightness/Contrast's brightness curve matches Photoshop, Photoshop-oracle floor 151/258; G1: Lab documents composite on their stored L, a, b, Photoshop-oracle floor 152/258; G1: Levels on whole levels at every step, Photoshop-oracle floor 146/258, psd-tools 238/309; G1: 32-bit Brightness/Contrast legacy, Channel Mixer, Photo Filter and Black & White tint unclipped as in Photoshop, Photoshop-oracle floor 149/258; G1: mask feathers blur with their exact variance, psd-tools oracle floor 240/309; G1: Threshold splits on Photoshop's luminosity, psd-tools oracle floor 241/309; G1: pass-through clipping base with an adjustment renders isolated, psd-tools oracle floor 240/309; G1: 16-bit Posterize as Photoshop bins it, psd-tools oracle floor 241/309; G1: Gradient Map driven by the W3C luminosity, Photoshop-oracle floor 147/258; G7: Field Blur's on-canvas pins, #3373; G4: Hue Jitter amount track, #3825 partial; G4: minimum field interaction, #3825 partial; G1: CMYK Invert, Posterize and Threshold on the inks, 16-bit Lab Invert; Photoshop-oracle floor 145/258; G11: `.atn` import maps 112 events: Select and Mask, Filter Gallery Spatter, Ripple, Crystallize, Pattern Fill layers, mask targeting, Step Backward, nudges in points, Bitmap mode; G5: Free Transform H/V skew fields; G9: toolbar tool shortcut editing; refreshed against main: G2, G5, G7, G9, G10, G13, G14, G17 items that landed; G10: DPX read and write, #1049; G4: checkbox-only Brush Settings rows; G11: Load/Save Actions `.atn` landed, AUTO-219-2 partial; G5: hold-a-key spring-loaded tools landed, #2672; G1: #2465 fixed; stale missing-tool rows corrected: Color Replacement, Red Eye and Add/Delete Anchor Point are live tools, so only Art History Brush is missing; no estimate changed) · **Target:** Adobe Photoshop 2026
+> **Last reviewed:** 2026-10-25 · **Last updated:** 2026-12-14 · **Change:** minor (completed local priority backlog and native RAW workflows; PDF named spot-plate evidence, local #10384; local TIFF ICC/extra-channel evidence, #7415/#8878; G11: a recorded Save As imports with its format and file (`file.saveAs`, `file.saveACopy` for As a Copy) instead of as a plain Save that wrote over the played file, #7102; folder destinations stop playback until #5430; adjustment clipping stays visible in compact Properties, #5231; G9: Color panel modes, ramp and copy commands, the same in every theme, UI-217-17, #6000; G17: Help › Check for Updates and an opt-out check once per launch, DIST-220-1 partial, #5485; G10: `.asl` style libraries landed, #1051; G8: area type (TYPE-218-10); G1: smart objects keep Photoshop's Cylinder warp, #4112; G8: paragraph direction buttons in the Paragraph panel and options bar, TYPE-218-2 partial; G1: 32-bit Hue/Saturation and Colorize as Photoshop does them, Photoshop-oracle floor 190/258, #5781; G11: compound layer properties export as separate Photoshop Set events, rename last, #8304; G11: Batch and droplets take the result at the action's Save step, so actions ending in Save As and Close work; G11: `.atn` steps that switch to another open document import, play and save back, #7103; G14: the Nikon D4 white level follows the sample depth, so 12-bit D4 NEFs no longer open 2.6 stops dark, #5978; G14: a Nikon NEF's Adobe RGB preview is read as Adobe RGB (maker-note ColorSpace 0x001E), #5987; Apply Layer Comp action mapping, #7101; G10: JPEG Options dialog landed, FILE-215-19 partial (no Matte, progressive Scans or size preview); G10: Cineon write; G10: DPX read and write, #1049, Cineon and Amiga IFF read; Classical Object Finder improvement; learned segmentation remains open; G4: named, stateful section locks and visible keyboard focus in Brush Settings; G4: independent Brush Pose tilt-axis overrides, #3825 partial; G4: Transfer Mixer-only controls, #3825 partial; G9: Preferences › File Handling › Save in Background takes effect, #6207, 24 of 169 preferences do nothing; G7: Content-Aware Move previews every selection the command takes, coarse then exact, TOOL-213-4 done, #6680; G4: Pattern Stamp and Background Eraser draw live, TOOL-213-7; G9: Animated Zoom pref read: holding the Zoom tool zooms continuously, #6210, prefs that do nothing 25 of 166; G2: a cancelled 24 MP Gaussian Blur job stops in at most 44 ms, P25 under its 200 ms budget in local runs, baseline not re-run, #6205; G1: generated large-file fixtures, a 4.38 GB PSB opens on Windows through io, FILE-216-2 done, #5107; G9: fill and adjustment layers copy and paste whole, #2344; G1: smart filter masks show on PSD open, Photoshop-oracle floor 188/258; G10: DPX read and write, #1049, Cineon read; G1: CMYK Hue/Saturation and Color Balance keep the black ink; G1: CMYK Posterize on the stored values, psd-tools oracle floor 242/309; G1: CMYK adjustment layers composite on the document's inks, Photoshop-oracle floor 165/258; G1: CMYK Brightness/Contrast on the inks, CMYK Threshold's luma; G1: modern Brightness/Contrast's brightness curve matches Photoshop, Photoshop-oracle floor 151/258; G1: Lab documents composite on their stored L, a, b, Photoshop-oracle floor 152/258; G1: Levels on whole levels at every step, Photoshop-oracle floor 146/258, psd-tools 238/309; G1: 32-bit Brightness/Contrast legacy, Channel Mixer, Photo Filter and Black & White tint unclipped as in Photoshop, Photoshop-oracle floor 149/258; G1: mask feathers blur with their exact variance, psd-tools oracle floor 240/309; G1: Threshold splits on Photoshop's luminosity, psd-tools oracle floor 241/309; G1: pass-through clipping base with an adjustment renders isolated, psd-tools oracle floor 240/309; G1: 16-bit Posterize as Photoshop bins it, psd-tools oracle floor 241/309; G1: Gradient Map driven by the W3C luminosity, Photoshop-oracle floor 147/258; G7: Field Blur's on-canvas pins, #3373; G4: Hue Jitter amount track, #3825 partial; G4: minimum field interaction, #3825 partial; G1: CMYK Invert, Posterize and Threshold on the inks, 16-bit Lab Invert; Photoshop-oracle floor 145/258; G11: `.atn` import maps 112 events: Select and Mask, Filter Gallery Spatter, Ripple, Crystallize, Pattern Fill layers, mask targeting, Step Backward, nudges in points, Bitmap mode; G5: Free Transform H/V skew fields; G9: toolbar tool shortcut editing; refreshed against main: G2, G5, G7, G9, G10, G13, G14, G17 items that landed; G10: DPX read and write, #1049; G4: checkbox-only Brush Settings rows; G11: Load/Save Actions `.atn` landed, AUTO-219-2 partial; G5: hold-a-key spring-loaded tools landed, #2672; G1: #2465 fixed; stale missing-tool rows corrected: Color Replacement, Red Eye and Add/Delete Anchor Point are live tools, so only Art History Brush is missing; no estimate changed) · **Target:** Adobe Photoshop 2026
 
 Every known shortfall against Photoshop 2026 (27.11.0), one entry each, ranked by user impact
 on the way to beta. This is the work list agents pick from: take the highest-ranked entry that
@@ -90,6 +92,7 @@ what an agent can't finish alone.
 - **Estimate:** 80–140 h.
 
 ### G8. Type depth
+- **Local evidence (2026-12-14):** native COLR v0/v1 and SVG font colors use document ICC profiles, including Display P3 and CMYK, with exact native foreground inks, bounded embedded resources and 29 new text regressions. The full text suite passes 311 tests and a native capture verifies sibling `Document Fonts` loading. Warped SVG uses COLR/plain-outline fallback. See [verification](../plan/verification/priority-backlog-followup-2026-12-13/color-glyph-results.json).
 - **Missing:** type on a path beyond rigid glyph placement (TYPE-218-1 partial, #4365; the Type tool's click on a shown path landed),
   the visual RTL caret and PSD storage of the paragraph direction (TYPE-218-2; the paragraph
   direction buttons landed 2026-10-22), complex-script fallback fonts and golden tests
@@ -163,7 +166,7 @@ what an agent can't finish alone.
 
 ### G14. Camera Raw depth
 - **Missing:** CR3 (detected, unsupported), compressed RAF, lossy DNG (FILE-215-11), .xmp
-  sidecars, masking and calibration in the Camera Raw dialog, per-camera colour for non-DNG
+  adjustment fidelity beyond the supported sidecar subset, masking and calibration in the Camera Raw dialog, per-camera colour for non-DNG
   cameras, lens profiles.
 - **Evidence:** `crates/raw/src/lib.rs:228` (CR3), scorecard FILE-215-11/12, #50.
 - **Progress (2026-10-11):** on the embedded-JPEG rendering work in #2135, Camera Raw
@@ -204,6 +207,7 @@ what an agent can't finish alone.
 ## UI / UX gaps
 
 ### G3. User-reported bug backlog
+- **Local memory admission evidence (2026-12-14):** #10463 now bounds Photomerge pixel working sets, per-band pyramid allocations and source imports; native PSD/TIFF/flat and missing-type-cache prerequisites are included. Twenty-eight new regressions and the full 17-crate corpus pass. Estimates are advisory rather than total RSS guarantees. See [verification](../plan/verification/priority-backlog-followup-2026-12-13/photomerge-memory-results.json).
 - **Missing:** fixes for 579 open issues (2026-10-10), filed mostly by 0.5/0.6 users. By title:
   ~150 UI/panels/menus/shortcuts, 94 file/format, 87 layers, 54 painting, 54 selection,
   46 type, 41 performance, 34 transform/move, 25 Linux/Wayland, 24 Windows, 20 macOS.
@@ -212,6 +216,7 @@ what an agent can't finish alone.
 - **Estimate:** 250–400 h (many overlap with other gaps; count each fix once).
 
 ### G4. Brush feel
+- **Local smoothing evidence (2026-12-14):** native timed pen/mouse response and 50 ms stationary catch-up follow upstream #23767; enabled smoothing rounds fast sparse strokes at 0%, while an explicit off switch, path strokes and Shift-click lines retain sharp geometry. Thirty new regressions and the complete 17-crate corpus pass. Pen identity survives pressure-only automation; the transient leash obeys Hide Extras. Native RGB/CMYK/Lab/Gray live/replay checks cover every depth. See [verification](../plan/verification/priority-backlog-followup-2026-12-13/smoothing-results.json).
 - **Progress (2026-10-13, #3825 partial):** Transfer’s Wetness Jitter and Mix Jitter
   blocks are disabled outside the Mixer Brush, retaining their saved settings. Opacity
   and Flow keep their existing availability; other layout and brush-feel gaps remain open.
@@ -245,6 +250,8 @@ what an agent can't finish alone.
 - **Estimate:** 100–180 h. **Human:** checking feel on real tablets.
 
 ### G5. Transform, handles and modifiers
+- **Local clipping evidence (2026-12-14):** moving clipping bases and clipped layers now preview through their clipping group (#23402), following mask, visibility, opacity, Blend If and clipping-topology edits. Eighteen new tests cover native modes/depths and a shared 32 MP still-image cache cap. Both native movement captures and the 24 MP preparation probe are recorded in [verification](../plan/verification/priority-backlog-followup-2026-12-13/clip-preview-results.json).
+- **Local evidence (2026-12-14):** ordinary RGB transform previews now carry the adjustment layers above their source, including masks and Pass Through groups (#23259). Three new regressions and 107 focused transform tests pass; a native capture shows the moved block under Invert. A 24 MP document reduced to 6 MP preview measures 15.9 ms for the former plain preparation and 43.2 ms with the adjustment applied (three warmed samples, native helper probe). The prepared texture is reused during the drag. See [verification](../plan/verification/priority-backlog-followup-2026-12-13/adjustment-preview-results.json).
 - **Missing:** the full interpolation list; blend mode/opacity edits during
   a transform (#1384); path-point nudge; autoscroll at the edge while selecting (#2231);
   wheel and pinch behaviour (#2485, #2463, #1989);
@@ -261,6 +268,7 @@ what an agent can't finish alone.
 - **Estimate:** 60–110 h.
 
 ### G9. Panels, preferences and workspace
+- **Local channel shortcuts (2026-12-14):** Keyboard Shortcuts now stages a Use Legacy Channel Shortcuts checkbox until OK. Native RGB shortcuts and 8-bit CMYK/Lab/Gray layouts, explicit rebinding, document switches, mask targeting and faint channel-load warnings are covered by sixteen new tests and inspected native captures. See [verification](../plan/verification/priority-backlog-followup-2026-12-13/legacy-channel-results.json). Other depths retain existing defaults where upstream behavior was unmeasured.
 - **Progress (2026-10-21):** adjustment clipping is reachable above the Properties editor in a compact dock (#5231), with all-theme layout coverage and 8/16/32-bit scope and undo/redo tests. The normal adjustment-layer scope and remaining estimate stay unchanged.
 - **Progress (2026-10-15):** Preferences › General › Animated Zoom takes effect: a held Zoom
   tool press zooms continuously about the press point, ⌥ out (#6210, `ui-egui/src/zoom_hold.rs`).
@@ -305,11 +313,13 @@ what an agent can't finish alone.
 ## File-format gaps
 
 ### G10. Missing and partial file formats
+- **Local progress (2026-12-13):** PDF named Separation plates and Multichannel plates-only export are implemented (core #10384). Document-profile CMYK alternates and native Lab metadata pass the full IO/PSD corpus and independent Ghostscript separation checks. Overprint preview, PDF/X, import/vector/multipage and physical press matching remain open; readiness estimates unchanged. See `plan/verification/pdf-spot-icc-2026-12-13/results.json`.
+- **Local progress (2026-12-13):** flat and layered TIFF retain up to 16 spot/alpha/Quick Mask planes, names and ink metadata; native CMYK and embedded ICC readback pass at 8/16/32-bit. Image transparency is omitted from the composite when user channels are saved; layered data retains layer alpha. Layered Lab and physical press/RIP validation remain open. Evidence: `plan/verification/tiff-icc-cmyk-2026-12-13/results.json`. Estimates unchanged.
 - **Missing:** JPEG Options' Matte, progressive Scans and size preview (FILE-215-19 partial), Photoshop PDF read and its vector/text/multi-page
   write (FILE-215-10, #2541; a single flattened page now saves via Save As / Save a Copy / CLI,
   2026-10-11, #3401), AVIF read (#463) and default-build AVIF write, JPEG XL, JPEG 2000 (#1047),
   DICOM, EPS/DCS, Pixar, IFF write (read landed), WBMP, MPO/JPS, PICT, Scitex CT, Photoshop
-  Raw; layered TIFF extra alpha channels (FILE-215-7); spot plates (FILE-215-17); .atn,
+  Raw; spot overprint preview and press validation (FILE-215-17); .atn,
   .shc, .csh presets (.asl landed 2026-10-20) (FILE-215-15); C2PA (#1050).
 - **Detail:** [`file-format-parity.md`](file-format-parity.md).
 - **Progress (2026-10-15):** Cineon (`.cin`) 10-bit gray/RGB frames open and save (Save As
@@ -355,6 +365,15 @@ what an agent can't finish alone.
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-14 | minor | Completed the local priority backlog with native RAW filmstrip/settings/Save Images; no readiness estimate raised |
+| 2026-12-14 | minor | Native PDF/X-1a (#8086), 19 regressions, full corpus/gates and rendered evidence; independent LCMS gap recorded, no readiness estimate changed |
+| 2026-12-14 | minor | Photomerge memory admission (#10463), bounded native decoder/read/type-cache prerequisites, 28 regressions and full corpus/gates; four 24 MP source measurement recorded; no readiness estimate changed |
+| 2026-12-14 | minor | Native timed smoothing and rounded corners (#23767), thirty new regressions, full corpus, native capture and 36 MP before/after brush measurements; no readiness estimate changed |
+| 2026-12-14 | minor | Native legacy channel-shortcut preference and CMYK/Lab/Gray layouts (#14859/#23099), sixteen new regressions, full corpus and two native captures; no readiness estimate changed |
+| 2026-12-14 | minor | Native clipping-group transform previews (#23402), eighteen new regressions, full corpus, two native captures and 24 MP preparation evidence; prior readiness estimates retain their audit dates |
+| 2026-12-14 | minor | Local ICC-managed COLR/SVG font colors (#23467, prerequisite #8247) and RGB transform-preview adjustments (#23259), with full corpus, native captures and performance evidence in the priority verification reports |
+| 2026-12-13 | minor | Local single-page PDF Separation plates (#10384 core), ICC-aware CMYK alternates, native Lab metadata and independent Ghostscript checks; scores unchanged |
+| 2026-12-13 | minor | Local TIFF backports retain up to 16 spot/alpha/Quick Mask planes and document ICC handling; corpus and native compile evidence recorded in competitive-plan.md; estimates and readiness scores unchanged |
 | 2026-10-22 | minor | G17: Help › Check for Updates and an opt-out check once per launch (#5485), DIST-220-1 partial; estimate unchanged |
 | 2026-10-22 | minor | G1: 32-bit Hue/Saturation unclipped with Photoshop's saturation factor, bright colours keep their hue, Colorize's saturation scaled by 1 − \|Lightness\|; photoshop rgb32 hue-saturation and hue-saturation-colorize pass; Photoshop-oracle floor 188 → 190 of 258 (#5781) |
 | 2026-10-21 | minor | G9: adjustment clipping remains visible in compact Properties (#5231); no readiness percentage or estimate changed |
@@ -437,6 +456,7 @@ what an agent can't finish alone.
 Revision 2026-10-25: owner scope changed to English-only UI and Indian-language document text; removed international UI catalogs/selectors and added Odia font fallback. Inherited overall readiness estimates require recalibration; none was increased.
 
 ### Local colour priority — 2026-10-25
+- **PDF/X and independent colour evidence (2026-12-14):** #8086 adds native one-page PDF/X-1a output, genuine-v2 destination checks, preserved named plates and explicit bleed. Nineteen regressions, the full corpus and every compatibility gate pass; native dialogs and a Ghostscript raster were inspected. An independent Little CMS comparison found an existing accuracy gap (up to 14/255 in sampled P3 → synthetic CMYK); PDF samples match native CMS exactly. The sampled SDR discrepancy and destination shadow-fit gap were corrected on 2026-12-15; see the CMS follow-up below. Physical print/certified-conformance parity is not claimed. Historical [results](../plan/verification/priority-backlog-followup-2026-12-13/pdfx-results.json).
 
 COMP-8 is now the owner-prioritized feature stream. Three licensed downloaded ICC profiles are embedded; generalized synthetic CMYK is no longer the only shipped CMYK choice. Accurate active-monitor behaviour, measured printer/ink/paper proofing, prevention of double print conversion and profile-safe high-bit-depth filter validation remain open. No readiness estimate increased. Detailed gates/evidence: competitive-plan.md.
 
@@ -449,3 +469,99 @@ Authorised ASE spot swatches now feed named native spot channels with Lab altern
 2026-10-31: individual spot-coverage plate TIFF export is implemented through `file.exportSpotPlate` (CLI/control/byte-returning automation). Process separation sets, overprint, halftoning and press/RIP validation remain open. No readiness score increased. See competitive-plan.md.
 
 2026-11-11 local upstream backport batch: applied merged PhotoCraft #9076 (Average alpha/selection weighting), #12260 (Lab/8 Color Replacement keeps L) and #12381 (Background Eraser uses original picked CMYK inks). Paint127 tests and20 related engine tests pass, one benchmark ignored; strict lint and WASM pass. Scope/revisions and deferred dependent PRs are in competitive-plan.md. No readiness score increased; existing full-CI blockers remain.
+
+
+### Priority backlog progress — 2026-12-13
+
+Priority backlog verification: 20 entries are applied/adapted locally and passed current checks; 48 remain, including architecture prerequisites. Overprint preview, full native-CMYK tools, PDF/X, broader text/RAW and platform packaging work remain open. See plan/upstream-pr-inventory-2026-12-13/execution.md. No parity percentage was increased.
+
+### Completed local priority backlog and native RAW workflows — 2026-12-14
+
+Completed the final priority RAW batch (#22238 and #22287), with native filmstrip prerequisite #22207. The remaining 48 entries are resolved as 40 suitable source adaptations and eight reviewed entries requiring no local port; all 68 priority entries now have an explicit disposition. Native multi-image selection/settings/history, serial opening, metadata-preserving sidecar updates and ICC-aware Save Images are tested locally. Forty regressions are new; the complete 17-crate suite passes with 11,543 tests, zero failures and 90 ignored, plus all compatibility gates and inspected native RAW editor/sync/save captures. A synthetic 24 MP development→Display P3→16-bit PNG export measures 1,877.991 ms median and 2,097.468 ms max, process peak about 1.63 GiB. The scorecard records RAW support as partial and 19 of 180 unread preferences; estimated readiness is unchanged. No SDK/dependency migration or publishing. Full RAW adjustment parity, metadata removal, camera coverage, physical print validation remain open; the native CMS/Little CMS SDR discrepancy is resolved in the 2026-12-15 follow-up below. See `plan/verification/priority-backlog-followup-2026-12-13/raw-native-results.json`.
+
+
+### CMS independent accuracy follow-up — 2026-12-15
+
+Closed the documented native CMS discrepancy for the tested SDR scope: corrected Lab BToA
+interpolation, intent-specific source/destination BPC, v4 perceptual reference black mapping,
+signed XYZ handling and integer device-grid precision. Independent Little CMS 2.19 testing
+covers 672,240 conversions across eleven profiles, four intents, BPC on/off and three sample
+depths, with maximum error 2/255; the six original failing inputs are now within 1/255.
+19,152 portable reference cases protect these paths. Alpha and extra channels remain exact.
+
+The 24 MP RGB→CMYK8 benchmark costs approximately 555 ms versus 57 ms previously; original
+profile evaluation replaces a coarse resampled grid. HDR extensions, physical print matching,
+unsupported ICC elements and press certification remain separate limitations. Historical
+reports retain their original measurements; readiness estimates are unchanged. Current
+local evidence: `plan/verification/cms-lcms-accuracy-2026-12-15/`.
+
+| Date | Revision | Evidence |
+|---|---|---|
+| 2026-12-15 | minor | CMS SDR accuracy gap corrected; live Little CMS and portable regression evidence, explicit performance tradeoff |
+
+
+### CMS RGB→CMYK performance follow-up — 2026-12-15
+
+The accuracy-preserving RGB→CMYK path now compiles its separable RGB/XYZ/Lab prefix and retains
+the original CMYK CLUT. Exact integer tone tables/XYZ contributions, a shared CIE table and
+four-channel interpolation reduce the matched 24 MP repeating RGB8 fixture from 407.3 ms to
+101.3 ms (4.02×); random RGB16 improves from 419.7 ms to 128.1 ms (3.28×). GRACoL random RGB8
+improves from 496.6 ms to 227.9 ms (2.18×). These matched results replace the slow initial
+accuracy path; historical measurements remain intact.
+
+Both small and warmed-table Little CMS oracles pass 1,344,480 conversions with the existing
+2/255 SDR budget and stricter original-gap check unchanged. An exhaustive 16,777,216-color P3
+RGB8 gate stays within one code of precise evaluation. Precise float behavior, signed shadows,
+alpha and extra channels remain covered. Native print certification and unsupported ICC
+features remain separate; readiness estimates are unchanged. Evidence:
+`plan/verification/cms-rgb-cmyk-performance-2026-12-15/`.
+
+| Date | Revision | Evidence |
+|---|---|---|
+| 2026-12-15 | minor | Compiled RGB/CMYK prefix, matched 24 MP benchmarks, unchanged Little CMS accuracy budgets |
+
+
+### Exact CMS float32 performance follow-up — 2026-12-15
+
+Extended the RGB→CMYK optimization to precise float buffers, including in-place operations.
+The evaluator preserves analytic CIE math and checks float bits before reusing RGB8/16 tone
+results. Continuous/HDR values remain analytic; complex tails use the original evaluator when
+reuse cannot help. Integer kernels and the frozen accuracy budget retain their algorithms.
+
+Paired 24 MP Display P3→synthetic CMYK measurements: RGB16-derived float32 improves from
+318.0 to 132.6 ms (2.40×), RGB8-derived float32 from 314.5 to 137.1 ms (2.29×), continuous
+float32 from 321.0 to 255.9 ms (1.25×), and signed HDR from 329.4 to 237.2 ms (1.39×).
+GRACoL RGB16-derived float32 improves from 436.3 to 242.1 ms (1.80×); generic GRACoL HDR
+remains near baseline. Raw integer controls are retained rather than claiming new integer gains.
+
+Fourteen million pixels compare byte-identical before/after, including mixed domains and
+adjacent float values; 1,344,480 independent Little CMS comparisons retain the existing SDR
+limits. Physical calibration, unsupported ICC elements and readiness estimates are unchanged.
+Evidence: `plan/verification/cms-float32-performance-2026-12-15/`.
+
+| Date | Revision | Evidence |
+|---|---|---|
+| 2026-12-15 | minor | Exact float32 prefix, bit-checked tone reuse, paired 24 MP benchmarks, byte identity and unchanged LCMS limits |
+
+
+### GRACoL HDR float32 follow-up — 2026-12-16
+
+Compiled sampled-shaper tails around Lab-indexed CMYK CLUTs using the original table values
+and interpolation. GRACoL's HDR path now avoids generic stage dispatch while retaining exact
+RGB curves, f64 XYZ accumulation and analytic signed CIE behavior. Matched 24 MP HDR timing
+improves from 573.7 to 453.8 ms (1.26×); continuous float32 from 536.5 to 471.1 ms. The report
+retains all integer/synthetic controls and their timing variation.
+
+Sixteen million float pixels compare byte-identical before/after, including wide signed HDR
+and extras. Both Little CMS oracles pass the existing limits for 1,344,480 conversions; no
+golden values, profiles, dependencies or readiness estimates change. Physical calibration
+and unsupported ICC elements remain separate. Evidence:
+`plan/verification/gracol-hdr-performance-2026-12-16/`.
+
+| Date | Revision | Evidence |
+|---|---|---|
+| 2026-12-16 | minor | Exact sampled-tail compilation, paired GRACoL HDR benchmark and unchanged LCMS/signed-HDR precision |
+
+### UI-first upstream follow-up — 2026-12-16
+
+Local #24010 makes the brush HUD tint reflect opacity; #24024 adds Pattern Stamp thumbnails; the brush recording-boundary prerequisite from #23989 is adapted. Toolbar preview exclusion awaits its missing local protocol. New PR metadata and explicit deferrals: `plan/verification/upstream-ui-2026-12-16/README.md` and `follow-up.md`. No overall readiness estimate increased.

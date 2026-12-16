@@ -1,0 +1,23 @@
+{
+  "library": "/opt/homebrew/lib/liblcms2.dylib",
+  "version": 2190,
+  "flags": "NOOPTIMIZE plus requested BPC; v4 perceptual mapping remains mandatory",
+  "normalization": "RGB floats 0..1; CMYK floats passed as percent and normalized back; SDR float errors compare both outputs clipped to [0,1]; raw unbounded float errors also recorded. Integer formats use code values.",
+  "profile_hashes": {
+    "srgb": "17127858886f0b0feef23989b1b78a6c3ec6e423bac03ab4aca9ba38992714d9",
+    "p3": "aeb668159d9c61db6488a5f27c5a604fdac1f58aad41d67660f1cbb7ae59c247",
+    "adobe": "a3ec8a0aec54a97d55649bac42c085eab63cef70ab393d2f95a1990f853b8f35",
+    "prophoto": "d566fe7a257558d370d68a64dfae10b24567844c2a4000c43f7b6c9c21c352b2",
+    "linear": "e981a8e7e3610870251921751d99cfa8605f08e1e20d7ced2902b6fd54542816",
+    "rec2020": "6d20dc6da989eed1d17d7b9b700173185af5075de04aa5327e04bc57d6995c18",
+    "srgb2014": "384b832de3412066743b52a75ee906b6fb9fb8d9e09e936fc2c43223815c6e0a",
+    "coated-v2": "28eb12ceda548e1cab5d10f96163c928e309d4d841d415ae7bf74a84efe75f72",
+    "coated-v4": "ab6a2c9c2da7987cf42125cad8380091037af8afc146a65236a94b2fe0430d1c",
+    "gracol": "4ebbfad6bc9cfc033fdafdd8ac5df8159208932cb16d9a6596d349ae7ab50443",
+    "swop": "01123776855855378ed540228875458dfe88fca233a14d5b537800353c04faaf"
+  },
+  "generator": "python3 scripts/check-cms-lcms.py --out /tmp/imagenor-cms-oracle",
+  "license": "Original deterministic synthetic color samples; project licence. Profile bytes remain under their existing bundled licences.",
+  "scope": "17 ordered RGB/CMYK profile pairs; all four intents, BPC both ways, u8/u16/f32. coated-v2 is an original synthetic relabelled profile, not a measured press profile.",
+  "golden_sha256": "16a5493d64ef17d47cbf9f19ffb29d5bd86aab47cd74503209173c18c2c0149a"
+}

@@ -77,6 +77,9 @@ fn frames(h: &mut Harness, c: Case) -> (Pixels, Pixels, Pixels, bool) {
         app.run("tools.setBrush", json!({ "brush": brush })).expect("brush");
         app.sync_views();
         app.ui.view.flip_horizontal = c.flip;
+        // Compare image pixels while the brush still lags, excluding transient guides
+        // such as the smoothing leash, which correctly disappear on release.
+        app.ui.view.extras = false;
     }
     control(h, "ui.set", json!({"tool": "brush", "zoom": c.zoom, "center": [150, 100]}));
     // The smoothing tool option syncs on the first frame with the Brush: set it after.

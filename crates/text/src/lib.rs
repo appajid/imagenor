@@ -19,9 +19,11 @@
 
 pub mod area;
 pub mod cjk;
+mod color_glyphs;
 pub mod craft_fonts;
 pub mod engine_data;
 pub mod fonts;
+pub mod glyph_color_context;
 pub mod glyphs;
 pub mod layout;
 pub mod optical;
@@ -32,6 +34,8 @@ pub mod render;
 pub mod scripts;
 pub mod served;
 pub mod spell;
+mod svg_glyphs;
+pub mod svg_support;
 pub mod warp;
 
 use imagenor_color::PixelFormat;
@@ -126,9 +130,14 @@ impl TextEngine {
 
     /// Lays out and rasterizes a text layer into document space.
     pub fn render(&mut self, layer: &TextLayer, dpi: f32, format: PixelFormat) -> (TextLayout, Rendered) {
+        self.render_with_icc(layer, dpi, format, None)
+    }
+
+    /// Render intrinsic font artwork and cross-model text inks into the document ICC space.
+    pub fn render_with_icc(&mut self, layer: &TextLayer, dpi: f32, format: PixelFormat, icc: Option<&[u8]>) -> (TextLayout, Rendered) {
         let l = self.layout(layer, dpi);
         let warp = render::layout_deform(&l, layer);
-        let r = render::rasterize_warped(&l, &layer.transform, format, layer.antialias, warp.as_ref());
+        let r = render::rasterize_managed(&l, &layer.transform, format, layer.antialias, warp.as_ref(), icc);
         (l, r)
     }
 
@@ -306,6 +315,8 @@ mod warm {
     }
 }
 
+#[cfg(test)]
+mod color_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

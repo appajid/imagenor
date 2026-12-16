@@ -92,7 +92,7 @@ pub(crate) fn hit_layer(app: &mut ImagenorApp, x: f64, y: f64) -> Option<LayerId
 pub(crate) fn shows_own_layout(doc: &Document, t: &TextLayer) -> bool {
     let Some(cache) = &t.cache else { return false };
     let mut eng = imagenor_text::shared().lock().unwrap_or_else(PoisonError::into_inner);
-    let ours = eng.render(t, doc.resolution_dpi, doc.pixel_format()).1.surface.content_bounds();
+    let ours = eng.render_with_icc(t, doc.resolution_dpi, doc.pixel_format(), doc.icc_profile.as_deref().map(Vec::as_slice)).1.surface.content_bounds();
     let have = cache.content_bounds();
     [(ours.x0, have.x0), (ours.y0, have.y0), (ours.x1, have.x1), (ours.y1, have.y1)].iter().all(|(a, b)| (a - b).abs() <= 1)
 }
@@ -535,6 +535,10 @@ pub fn pointer_up(app: &mut ImagenorApp, start: [f64; 2], end: [f64; 2]) {
         if mask {
             let _ = app.run("layer.setProps", json!({"layer": id, "visible": false, "coalesce": key}));
         }
+        // Setup belongs to the creation state, before intermediate user edits start.
+        if let Some(document) = app.session.active().map(|st| st.doc.id) {
+            imagenor_engine::type_edit_steps::finish_session(&mut app.session, document, &key);
+        }
         // Like Photoshop: the placeholder is selected, so typing replaces it.
         let n = text.chars().count();
         app.ui.caret_blink_time = app.last_frame_time;
@@ -576,11 +580,24 @@ pub(crate) fn selected_range(app: &ImagenorApp) -> Option<[usize; 2]> {
 
 /// Copy the selected characters to the system clipboard. Returns the copied range. Shared by the
 /// clipboard Copy event and Edit > Copy during a type edit.
-pub(crate) fn copy_selection(app: &ImagenorApp, ctx: &egui::Context) -> Option<[usize; 2]> {
+pub(crate) fn copy_selection(app: &mut ImagenorApp, ctx: &egui::Context) -> Option<[usize; 2]> {
     let [a, b] = selected_range(app)?;
     let ed = app.ui.text_edit.as_ref()?;
     let text = text_layer(&app.session.active()?.doc, LayerId(ed.layer))?;
-    ctx.copy_text(text.text.chars().skip(a).take(b - a).collect());
+    let selected: String = text.text.chars().skip(a).take(b - a).collect();
+    let (start, end) = (byte_of(&text.text, a), byte_of(&text.text, b));
+    let mut at = 0;
+    let mut runs = Vec::new();
+    for run in text.char_runs() {
+        let next = at + run.len;
+        let (lo, hi) = (at.max(start), next.min(end));
+        if lo < hi {
+            runs.push((text.text[lo..hi].chars().count(), run.style));
+        }
+        at = next;
+    }
+    ctx.copy_text(selected.clone());
+    app.ui.styled_text_clipboard = Some(crate::state::StyledTextClipboard { text: selected, runs });
     Some([a, b])
 }
 
@@ -608,8 +625,49 @@ pub(crate) fn cut_selection(app: &mut ImagenorApp, ctx: &egui::Context) {
     insert(app, "");
 }
 
-/// Replace the selection with `s`.
+/// Replace typed text without borrowing formatting from the clipboard.
 fn insert(app: &mut ImagenorApp, s: &str) {
+    replace_text(app, s, false);
+}
+
+fn paste(app: &mut ImagenorApp, s: &str) {
+    replace_text(app, s, true);
+}
+
+/// Imported text may have metrics outside command limits. Preserve the other copied attributes,
+/// using the destination metric for only the refused key, as ordinary plain paste does.
+fn clipboard_style(mut style: imagenor_doc::text::CharStyle, fallback: &imagenor_doc::text::CharStyle) -> imagenor_doc::text::CharStyle {
+    use imagenor_engine::type_cmds::{check_kerning, check_size_tracking};
+    let bad = |key: &str, value: serde_json::Value| {
+        let p = json!({key:value});
+        check_size_tracking(&p).is_err() || check_kerning(&p).is_err()
+    };
+    if bad("size", json!(style.size_pt)) {
+        style.size_pt = fallback.size_pt;
+    }
+    if bad("tracking", json!(style.tracking)) {
+        style.tracking = fallback.tracking;
+    }
+    if bad("leading", json!(style.leading_pt)) {
+        style.leading_pt = fallback.leading_pt;
+    }
+    if bad("baselineShift", json!(style.baseline_shift_pt)) {
+        style.baseline_shift_pt = fallback.baseline_shift_pt;
+    }
+    if bad("horizontalScale", json!(style.horizontal_scale * 100.)) {
+        style.horizontal_scale = fallback.horizontal_scale;
+    }
+    if bad("verticalScale", json!(style.vertical_scale * 100.)) {
+        style.vertical_scale = fallback.vertical_scale;
+    }
+    if bad("kerning", json!(style.kern)) {
+        style.kern = fallback.kern;
+    }
+    style.style_sheet = None;
+    style
+}
+
+fn replace_text(app: &mut ImagenorApp, s: &str, pasted: bool) {
     let Some(ed) = app.ui.text_edit.clone() else { return };
     let (a, b) = (ed.caret.min(ed.anchor), ed.caret.max(ed.anchor));
     let s = s.replace("\r\n", "\n").replace('\r', "\n");
@@ -617,7 +675,37 @@ fn insert(app: &mut ImagenorApp, s: &str) {
         return;
     }
     crate::type_transform::finish(app);
-    if app.run("type.edit", json!({"layer": ed.layer, "replace": {"start": a, "end": b, "text": s}, "coalesce": ed.session})).is_ok()
+    let mut params = json!({"layer": ed.layer, "replace": {"start": a, "end": b, "text": s}, "coalesce": ed.session});
+    if pasted && let Some(clip) = app.ui.styled_text_clipboard.as_ref().filter(|clip| clip.text == s) {
+        let fallback = app
+            .session
+            .active()
+            .and_then(|st| text_layer(&st.doc, LayerId(ed.layer)))
+            .and_then(|text| {
+                let (a, b) = (byte_of(&text.text, a), byte_of(&text.text, b));
+                let mut end = 0;
+                text.char_runs()
+                    .into_iter()
+                    .find(|run| {
+                        let start = end;
+                        end += run.len;
+                        a == 0 || if a < b { a >= start && a < end } else { a > start && a <= end }
+                    })
+                    .map(|run| run.style)
+            })
+            .unwrap_or_default();
+        let mut at = a;
+        params["runs"] = clip
+            .runs
+            .iter()
+            .map(|(len, style)| {
+                let start = at;
+                at += len;
+                json!({"start":start,"end":at,"characterStyle":clipboard_style(style.clone(), &fallback)})
+            })
+            .collect();
+    }
+    if app.run("type.edit", params).is_ok()
         && let Some(e) = app.ui.text_edit.as_mut()
     {
         e.caret = a + s.chars().count();
@@ -1027,7 +1115,7 @@ pub fn handle_keys(app: &mut ImagenorApp, ctx: &egui::Context) -> bool {
         handled[k] = true;
         match ev {
             egui::Event::Text(s) => insert_typed(app, s),
-            egui::Event::Paste(s) => insert(app, s),
+            egui::Event::Paste(s) => paste(app, s),
             // A bare line break from the IME is the Enter key, which the key arm handles.
             egui::Event::Ime(egui::ImeEvent::Preedit { text: s, .. } | egui::ImeEvent::Commit(s)) if s == "\n" || s == "\r" => handled[k] = false,
             egui::Event::Ime(egui::ImeEvent::Preedit { text, .. }) => ime_update(app, text, false),
@@ -1226,7 +1314,10 @@ fn commit_here(app: &mut ImagenorApp, mods: egui::Modifiers) {
     {
         app.ui.tool = tool;
     }
-    let Some(text) = current_text(app, LayerId(ed.layer)) else { return };
+    let Some(text) = current_text(app, LayerId(ed.layer)) else {
+        edit_steps::finish(app, &ed);
+        return;
+    };
     if ed.mask {
         // Type Mask: the text's glyphs become (or combine with) the selection and the working
         // layer goes, all in the session's one history step. No text: nothing changes.
@@ -1240,6 +1331,7 @@ fn commit_here(app: &mut ImagenorApp, mods: egui::Modifiers) {
         if current_text(app, LayerId(ed.layer)).is_some() {
             undo_session(app, &ed);
         }
+        edit_steps::finish(app, &ed);
         return;
     }
     if text.trim().is_empty() && ed.created {
@@ -1248,6 +1340,7 @@ fn commit_here(app: &mut ImagenorApp, mods: egui::Modifiers) {
         let name = imagenor_engine::type_cmds::layer_name(&text);
         let _ = app.run("type.edit", json!({"layer": ed.layer, "name": name, "coalesce": ed.session}));
     }
+    edit_steps::finish(app, &ed);
 }
 
 /// Commit the edit once its layer is no longer the one worked on (#6483): another layer became
@@ -2907,6 +3000,22 @@ fn type_sections(app: &mut ImagenorApp, ui: &mut egui::Ui, character: bool, para
     }
     if paragraph && section(ui, "paragraph", tl!("Paragraph")) {
         use imagenor_doc::text::TextAlign as A;
+        egui::ComboBox::from_id_salt("paragraph-composer")
+            .selected_text(match para.composer {
+                imagenor_doc::text::Composer::SingleLine => "Single-line Composer",
+                imagenor_doc::text::Composer::WorldReady => "World-Ready Paragraph Composer",
+            })
+            .show_ui(ui, |ui| {
+                for (value, label, composer) in [
+                    ("singleLine", "Single-line Composer", imagenor_doc::text::Composer::SingleLine),
+                    ("worldReady", "World-Ready Paragraph Composer", imagenor_doc::text::Composer::WorldReady),
+                ] {
+                    if ui.selectable_label(para.composer == composer, label).clicked() {
+                        apply(app, ui.ctx(), json!({"composer": value}));
+                    }
+                }
+            });
+        ui.add_space(ROW_GAP);
         let full = ui.available_width();
         let w = field_width(full, 2, LABEL_W);
         let items = [
@@ -3070,6 +3179,7 @@ pub fn cancel(app: &mut ImagenorApp) {
         app.ui.tool = tool;
     }
     undo_session(app, &ed);
+    edit_steps::finish(app, &ed);
 }
 
 /// Undo the session's history step, if it is still the latest.
@@ -3545,3 +3655,14 @@ mod tests {
 #[cfg(test)]
 #[path = "type_commit_tests.rs"]
 mod commit_tests;
+
+#[cfg(test)]
+#[path = "styled_text_clipboard_priority_tests.rs"]
+mod styled_text_clipboard_priority_tests;
+
+#[path = "type_edit_steps_ui.rs"]
+pub(crate) mod edit_steps;
+
+#[cfg(test)]
+#[path = "type_edit_steps_priority_ui_tests.rs"]
+mod type_edit_steps_priority_ui_tests;

@@ -4,3 +4,5 @@ mod liquify_freeze_formats;
 mod liquify_source_footprint;
 mod retouch_blur_exact;
 mod warp_clipped;
+
+mod halo_extreme_params;

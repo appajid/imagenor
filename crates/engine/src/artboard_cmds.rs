@@ -204,8 +204,16 @@ pub(crate) fn recorded_duplicate(s: &Session, mut p: Value) -> Value {
 /// the 32-bit range, stays unshifted: the board stays partly off-canvas, as one past the size
 /// limit does.
 pub(crate) fn fit_canvas(doc: &mut Document) {
+    let _ = fit_canvas_shift(doc);
+}
+
+pub(crate) fn fit_canvas_shift(doc: &mut Document) -> (i32, i32) {
+    fit_canvas_over(doc, &[])
+}
+
+fn fit_canvas_over(doc: &mut Document, extra: &[Rect]) -> (i32, i32) {
     let max = i64::from(crate::document_preset_cmds::MAX_DIMENSION);
-    let boards: Vec<Rect> = doc.artboards().iter().map(|b| b.2.rect).collect();
+    let boards: Vec<Rect> = doc.artboards().iter().map(|b| b.2.rect).chain(extra.iter().copied()).collect();
     // The canvas and every board, per axis (`lo` ≤ 0 is the canvas origin or a board past it).
     let span = |edges: &dyn Fn(&Rect) -> (i32, i32), len: u32| {
         boards.iter().map(edges).fold((0, i64::from(len)), |(lo, hi), (a, b)| (lo.min(i64::from(a)), hi.max(i64::from(b))))
@@ -225,6 +233,65 @@ pub(crate) fn fit_canvas(doc: &mut Document) {
         // shapes against it, leaving them missing or clipped (#2389).
         crate::canvas_geom::refresh(doc, crate::canvas_geom::Refresh::Shapes);
     }
+    (sx, sy)
+}
+
+/// Grow an artboard document over moved top-level pixel layers. Children remain clipped by
+/// their boards, mask-only moves never reach this list, and ordinary documents keep their size.
+pub(crate) fn fit_canvas_for_moved_layers(doc: &mut Document, ids: &[LayerId]) -> (i32, i32) {
+    if doc.artboards().is_empty() {
+        return (0, 0);
+    }
+    let canvas = doc.bounds();
+    let extra: Vec<Rect> = doc
+        .layers
+        .iter()
+        .filter(|layer| ids.contains(&layer.id) && !doc.is_background(layer.id) && matches!(layer.content, LayerContent::Raster(_) | LayerContent::Smart(_)))
+        .filter_map(crate::layer_multi_cmds::layer_bounds)
+        .collect();
+    if extra.iter().all(|bounds| canvas.contains_rect(bounds)) {
+        return (0, 0);
+    }
+    let max = i64::from(crate::document_preset_cmds::MAX_DIMENSION);
+    let bounds: Vec<Rect> = doc.artboards().iter().map(|board| board.2.rect).chain(extra.iter().copied()).collect();
+    let grow = |axis: &dyn Fn(&Rect) -> (i32, i32), len: u32| {
+        let len = i64::from(len).max(1);
+        let (lo, hi) = bounds.iter().map(axis).fold((0_i64, len), |(lo, hi), (a, b)| (lo.min(i64::from(a)), hi.max(i64::from(b))));
+        let before = (-lo + len - 1) / len * len;
+        let total = (hi + before + len - 1) / len * len;
+        if total > max {
+            return None;
+        }
+        Some((i32::try_from(before).ok()?, u32::try_from(total).ok()?))
+    };
+    let (Some((sx, width)), Some((sy, height))) =
+        (grow(&|bounds| (bounds.x0, bounds.x1), doc.size.width), grow(&|bounds| (bounds.y0, bounds.y1), doc.size.height))
+    else {
+        return fit_canvas_over(doc, &extra);
+    };
+    if (sx, sy) != (0, 0) && crate::image_cmds::translate_doc(doc, "artboard", sx, sy).is_err() {
+        return fit_canvas_over(doc, &extra);
+    }
+    let size = Size::new(width, height);
+    if size != doc.size {
+        doc.size = size;
+        crate::canvas_geom::refresh(doc, crate::canvas_geom::Refresh::Shapes);
+    }
+    (sx, sy)
+}
+
+/// Canvas-origin shifts also carry the session's non-undoable sampler and symmetry view state.
+pub(crate) fn follow_shift(s: &mut Session, shift: (i32, i32)) {
+    if shift == (0, 0) {
+        return;
+    }
+    let Some(st) = s.active_mut() else { return };
+    let map = Affine::translate(f64::from(shift.0), f64::from(shift.1));
+    for point in &mut st.color_samplers {
+        point[0] += f64::from(shift.0);
+        point[1] += f64::from(shift.1);
+    }
+    st.symmetry = st.symmetry.take().and_then(|symmetry| symmetry.transform(&map));
 }
 
 fn next_artboard_name(doc: &Document) -> String {
@@ -553,16 +620,32 @@ fn artboards_to_files(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "file.export.artboardsToFiles";
     let dir = str_param(p, "dir", cmd).or_else(|_| str_param(p, "output", cmd))?.to_string();
     let format = p.get("format").and_then(Value::as_str).unwrap_or("png").trim_start_matches('.').to_ascii_lowercase();
-    let save = SaveOpts::from_params(s, p, cmd)?;
+    let _authorization = crate::jobs::render_authorization_scope(s.authorize);
+    let mut save = SaveOpts::from_params(s, p, cmd)?;
+    save.embed_icc = crate::file_cmds::icc_profile_param(p, cmd)?;
     let d = s.active().ok_or(EngineError::NoDocument)?;
+    let working_icc = if crate::color_cmds::artboard_export_embeds_working_icc(p)
+        && d.doc.icc_profile.is_none()
+        && matches!(d.doc.mode, ColorMode::Rgb | ColorMode::Grayscale)
+    {
+        Some(crate::color_cmds::export_working_profile(s, d.doc.mode)?.to_bytes())
+    } else {
+        None
+    };
     let prefix = p.get("prefix").and_then(Value::as_str).map(str::to_string).unwrap_or_else(|| stem(&d.doc.name));
     let doc = d.doc.clone();
     let mut files = Vec::new();
-    for (i, one) in chosen_documents(&doc, p)?.into_iter().enumerate() {
+    for (i, mut one) in chosen_documents(&doc, p)?.into_iter().enumerate() {
+        // Assign only the export copy, before encoders interpret its source samples.
+        if one.icc_profile.is_none()
+            && let Some(profile) = &working_icc
+        {
+            one.icc_profile = Some(profile.clone());
+        }
         // Names may be identical, or collide after sanitizing or filesystem case folding.
         let name = if prefix.is_empty() { format!("{i:04}_{}", sanitize(&one.name)) } else { format!("{}_{i:04}_{}", sanitize(&prefix), sanitize(&one.name)) };
         let path = join(&dir, &format!("{name}.{format}"));
-        save_doc(&one, &path, save)?;
+        save_doc(&one, &path, save.clone())?;
         files.push(path);
     }
     if files.is_empty() {
@@ -702,7 +785,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "file.export.artboardsToFiles",
             "Artboards to Files…",
             &["File", "Export"],
-            r##"{"dir":folder,"format":"png|jpg|psd|tiff|…"="png","prefix":str=document name ("" = none),"artboards":[id]? (default all),"quality":0..12?} → {files}"##,
+            r##"{"dir":folder,"format":"png|jpg|psd|tiff|…"="png","prefix":str=document name ("" = none),"artboards":[id]? (default all),"iccProfile":bool? (true embeds the document or session working RGB/Gray profile where supported; false omits ICC; unset retains legacy behavior),"quality":0..12?} → {files}"##,
             export_artboards,
             artboards_to_files
         ),
@@ -720,3 +803,7 @@ pub fn specs() -> Vec<CommandSpec> {
 #[cfg(test)]
 #[path = "artboard_cmds/tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "artboard_growth_priority_tests.rs"]
+mod artboard_growth_priority_tests;

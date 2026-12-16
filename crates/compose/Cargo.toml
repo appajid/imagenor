@@ -13,6 +13,7 @@ imagenor-color = { workspace = true }
 imagenor-raster = { workspace = true }
 imagenor-doc = { workspace = true }
 imagenor-vector = { workspace = true }
+imagenor-cms = { workspace = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 rayon = { workspace = true }
@@ -21,7 +22,6 @@ rayon = { workspace = true }
 proptest = { workspace = true }
 criterion = { workspace = true }
 imagenor-paint = { workspace = true }
-imagenor-cms = { workspace = true }
 
 [[bench]]
 name = "compose"

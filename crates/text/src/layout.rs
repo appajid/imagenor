@@ -450,6 +450,7 @@ struct KernSlot {
     run: usize,
     /// Byte offset in the paragraph text.
     start: usize,
+    end: usize,
     first: Option<u32>,
     last: Option<u32>,
     font: FontData,
@@ -600,6 +601,15 @@ impl Layouter {
                 }
                 ptext.push(ch);
             }
+            use unicode_segmentation::UnicodeSegmentation;
+            let editing: Vec<_> = ptext
+                .grapheme_indices(true)
+                .filter_map(|(at, g)| {
+                    let count = g.chars().count();
+                    (count > 1).then_some((at..at + g.len(), count))
+                })
+                .collect();
+            let editing_at = |byte: usize| editing.get(editing.partition_point(|(r, _)| r.start <= byte).saturating_sub(1)).filter(|(r, _)| r.contains(&byte));
             let first_style = &out.styles[style_at(prange.start)];
             let first_px = first_style.size_pt * k;
             // Scripts the loaded fonts may lack (Arabic, Japanese, …): a host serving a font for them
@@ -662,6 +672,15 @@ impl Layouter {
                         }
                     }
                 }
+                // Parley assigns letter spacing to Unicode scalar components. Budget one
+                // tracking amount per whole editing syllable without separating its shaping.
+                for (range, count) in &editing {
+                    if *count > 1 && range.start >= prefix.len() {
+                        let byte = prange.start + range.start.saturating_sub(prefix.len());
+                        let st = &out.styles[style_at(byte)];
+                        b.push(StyleProperty::LetterSpacing(st.tracking / 1000.0 * st.size_pt * k / *count as f32), range.clone());
+                    }
+                }
                 for (range, size) in &synthetic_small_caps {
                     b.push(StyleProperty::FontSize(*size), range.clone());
                 }
@@ -713,7 +732,12 @@ impl Layouter {
                     layout.set_text_indent(first_indent / break_scale, IndentOptions::default());
                 }
                 let Some(a) = &area else {
-                    layout.break_all_lines(avail.map(|a| a / break_scale));
+                    let width = avail.map(|a| a / break_scale);
+                    if ps.composer == imagenor_doc::text::Composer::WorldReady && tabs.is_empty() {
+                        break_world_ready(layout, width);
+                    } else {
+                        layout.break_all_lines(width);
+                    }
                     return (Vec::new(), false);
                 };
                 // Plan every row with the paragraph's real line metrics (its tallest font and
@@ -823,6 +847,7 @@ impl Layouter {
                         slots.push(KernSlot {
                             run: run.index(),
                             start: c.text_range().start,
+                            end: c.text_range().end,
                             first,
                             last,
                             font: run.font().clone(),
@@ -845,10 +870,12 @@ impl Layouter {
                     }
                     let st = &out.styles[style_at(map(a.start))];
                     let next = &out.styles[style_at(map(b.start))];
-                    let mut units = if st.kern.is_finite() { st.kern } else { 0.0 };
+                    let boundary = editing_at(a.start).is_none_or(|(r, _)| if a.rtl { a.start == r.start } else { a.end == r.end });
+                    let mut units = if boundary && st.kern.is_finite() { st.kern } else { 0.0 };
                     // Optical pairs: both characters optical (a mode change splits shaping
                     // runs, which ends automatic kerning, as with Metrics).
-                    if st.kerning == Kerning::Optical
+                    if boundary
+                        && st.kerning == Kerning::Optical
                         && next.kerning == Kerning::Optical
                         && st.kern == 0.0
                         && next.kern == 0.0
@@ -871,6 +898,17 @@ impl Layouter {
                         }
                     }
                     kern_px[j] = units / 1000.0 * a.size;
+                }
+                // Move allocated scalar spacing to the visual end of each syllable. This
+                // keeps half forms and matras on their bases while retaining the width budget.
+                for (j, slot) in slots.iter().enumerate() {
+                    let Some((range, count)) = editing_at(slot.start).filter(|(_, count)| *count > 1) else { continue };
+                    let st = &out.styles[style_at(map(range.start))];
+                    let chars = ptext.get(slot.start..slot.end).map_or(0, |s| s.chars().count());
+                    let end = if slot.rtl { slot.start == range.start } else { slot.end == range.end };
+                    let spacing = st.tracking / 1000.0 * st.size_pt * k;
+                    let hs = effective_horizontal_scale(st);
+                    kern_px[j] += (if end { spacing } else { 0.0 } - spacing * chars as f32 / *count as f32) * hs;
                 }
                 // Tabs: the "kerning" after a tab takes the pen to the next stop, measured from
                 // the anchor or the box edge as if the line were left-aligned (alignment then
@@ -953,6 +991,7 @@ impl Layouter {
                 let lr = line.text_range();
                 let g0 = out.glyphs.len();
                 let c0 = out.clusters.len();
+                let mut glyph_sources = Vec::new();
                 let mut vinfo: Vec<VGlyph> = Vec::new();
                 let mut extra = 0.0f32; // horizontal-scale growth and kerning along the line
                 let mut seen_runs: Vec<usize> = Vec::new();
@@ -998,6 +1037,9 @@ impl Layouter {
                     let mut pen = gr.offset();
                     let mut cursor = cursors.iter_mut().find(|c| c.0 == run.index());
                     for g in gr.glyphs() {
+                        let source = cursor.as_ref().and_then(|c| c.1.get(c.2)).and_then(|&i| slots.get(i)).map_or(0, |s| s.start);
+                        let source = editing_at(source).map_or(source, |(r, _)| r.start);
+                        glyph_sources.push(map(source));
                         // Kerning of the clusters before this glyph's cluster.
                         if let Some(c) = cursor.as_deref_mut() {
                             if let Some(&slot) = c.1.get(c.2) {
@@ -1068,21 +1110,34 @@ impl Layouter {
                     extra -= squeeze_punctuation(text, &mut out.clusters[c0..], &mut out.glyphs[g0..]);
                 }
                 if justify_all {
+                    let mut current = out.clusters.split_off(c0);
+                    merge_editing_clusters(text, &mut current);
+                    out.clusters.extend(current);
                     let slack = line_avail.unwrap_or(0.0) - (adv + extra);
-                    let n = out.clusters.len() - c0;
-                    if n > 1 && slack > 0.0 {
-                        let step = slack / (n - 1) as f32;
-                        let starts: Vec<f32> = out.clusters[c0..].iter().map(|c| c.x).collect();
-                        for (i, c) in out.clusters[c0..].iter_mut().enumerate() {
-                            c.x += step * i as f32;
+                    let current = &out.clusters[c0..];
+                    let mut offsets = vec![0usize; current.len()];
+                    for (i, pair) in current.windows(2).enumerate() {
+                        let gap = safe_justification_gap(text, &pair[0], &pair[1]);
+                        let next_offset = offsets.get(i).copied().unwrap_or(0) + usize::from(gap);
+                        if let Some(next) = offsets.get_mut(i + 1) {
+                            *next = next_offset;
                         }
-                        for g in &mut out.glyphs[g0..] {
-                            let i = starts.iter().rposition(|&s| s <= g.x + 1e-3).unwrap_or(0);
-                            g.x += step * i as f32;
+                    }
+                    let gaps = offsets.last().copied().unwrap_or(0);
+                    if gaps > 0 && slack > 0.0 {
+                        let step = slack / gaps as f32;
+                        for (i, c) in out.clusters[c0..].iter_mut().enumerate() {
+                            c.x += step * offsets.get(i).copied().unwrap_or(0) as f32;
+                        }
+                        let indices: std::collections::BTreeMap<_, _> = out.clusters[c0..].iter().enumerate().map(|(i, c)| (c.range.start, i)).collect();
+                        for (g, source) in out.glyphs[g0..].iter_mut().zip(&glyph_sources) {
+                            let i = indices.get(source).copied().unwrap_or(0);
+                            g.x += step * offsets.get(i).copied().unwrap_or(0) as f32;
                         }
                         extra += slack;
                     }
                 }
+
                 if vertical {
                     // Line space → text space (90° clockwise); upright glyphs centred on the column.
                     for (g, v) in out.glyphs[g0..].iter_mut().zip(&vinfo) {
@@ -1115,6 +1170,7 @@ impl Layouter {
             }
             pending_space += ps.space_after_pt * k;
         }
+        merge_editing_clusters(text, &mut out.clusters);
         out
     }
 }
@@ -1331,6 +1387,78 @@ fn break_area_pass(layout: &mut Layout<RunBrush>, rows: &mut AreaRows<'_>, inset
     (slots, overflow)
 }
 
+/// Extra letter spacing must not separate a cursive join. Word spaces remain elastic.
+fn safe_justification_gap(text: &str, a: &ClusterInfo, b: &ClusterInfo) -> bool {
+    use unicode_script::{Script, UnicodeScript};
+    let cursive = |c: &ClusterInfo| {
+        text.get(c.range.clone()).is_some_and(|s| s.chars().any(|ch| matches!(ch.script(), Script::Arabic | Script::Syriac | Script::Mandaic | Script::Nko)))
+    };
+    a.range != b.range && !(cursive(a) && cursive(b))
+}
+
+/// Parley exposes component caret slots even within Indic syllables. Collapse only
+/// components of the same Unicode grapheme; Latin ligature caret slots stay available.
+fn merge_editing_clusters(text: &str, clusters: &mut Vec<ClusterInfo>) {
+    if text.is_ascii() {
+        return;
+    }
+    use unicode_segmentation::UnicodeSegmentation;
+    let boundaries: Vec<_> = text.grapheme_indices(true).map(|(i, _)| i).chain(std::iter::once(text.len())).collect();
+    let mut merged: Vec<ClusterInfo> = Vec::with_capacity(clusters.len());
+    for mut c in clusters.drain(..) {
+        let start = boundaries.partition_point(|b| *b <= c.range.start).saturating_sub(1);
+        let end = boundaries.partition_point(|b| *b < c.range.end);
+        c.range = boundaries.get(start).copied().unwrap_or(c.range.start)..boundaries.get(end).copied().unwrap_or(c.range.end);
+        if let Some(prev) = merged.last_mut()
+            && prev.line == c.line
+            && prev.range == c.range
+            && prev.rtl == c.rtl
+        {
+            let right = (prev.x + prev.advance).max(c.x + c.advance);
+            prev.x = prev.x.min(c.x);
+            prev.advance = right - prev.x;
+        } else {
+            merged.push(c);
+        }
+    }
+    *clusters = merged;
+}
+
+/// A bounded paragraph pass over already shaped text: retain the greedy line count while
+/// finding a tighter common measure. Parley's cluster-safe breaker retains bidi and Indic
+/// shaping. Point text, very long paragraphs and shaped area text keep their normal flow.
+fn break_world_ready(layout: &mut Layout<RunBrush>, width: Option<f32>) {
+    layout.break_all_lines(width);
+    let Some(width) = width.filter(|w| w.is_finite() && *w > 1.0) else { return };
+    let count = layout.lines().count();
+    if !(2..=256).contains(&count) {
+        return;
+    }
+    let mut low = 1.0;
+    let mut high = width;
+    for _ in 0..10 {
+        let mid = (low + high) * 0.5;
+        layout.break_all_lines(Some(mid));
+        if layout.lines().count() > count {
+            low = mid;
+        } else {
+            high = mid;
+        }
+    }
+    layout.break_all_lines(Some(high));
+    // Keep alignment/justification anchored to the actual frame, not the trial measure.
+    let mut breaker = layout.break_lines();
+    breaker.state_mut().set_layout_max_advance(width);
+    loop {
+        breaker.state_mut().set_line_max_advance(high);
+        if breaker.break_next().is_none() {
+            break;
+        }
+        breaker.set_prior_line_width(width);
+    }
+    breaker.finish();
+}
+
 /// One laid-out line's ascent, descent and leading, as the line loop stacks it. `fallback` is
 /// the paragraph's first style, used for a line with no glyph runs.
 fn line_metrics(line: &parley::Line<'_, RunBrush>, styles: &[CharStyle], ps: &ParagraphStyle, k: f32, fallback: &CharStyle, vertical: bool) -> LineMetrics {
@@ -1339,11 +1467,13 @@ fn line_metrics(line: &parley::Line<'_, RunBrush>, styles: &[CharStyle], ps: &Pa
     // Largest leading among the glyph runs, and half the largest em (a vertical column's half width).
     let mut leading = 0.0f32;
     let mut half = 0.0f32;
+    let mut has_auto = false;
     for item in line.items() {
         if let PositionedLayoutItem::GlyphRun(gr) = item {
             let px = gr.run().font_size();
             half = half.max(px * 0.5);
             let lp = styles.get(gr.style().brush.0 as usize).and_then(|st| st.leading_pt);
+            has_auto |= lp.is_none();
             leading = leading.max(lp.map_or(ps.auto_leading * px, |l| l * k));
         }
     }
@@ -1358,6 +1488,9 @@ fn line_metrics(line: &parley::Line<'_, RunBrush>, styles: &[CharStyle], ps: &Pa
     } else {
         (first_px * 0.8, first_px * 0.2)
     };
+    if ps.composer == imagenor_doc::text::Composer::WorldReady && (has_auto || (line.items().next().is_none() && fallback.leading_pt.is_none())) {
+        leading = leading.max(ascent + descent);
+    }
     LineMetrics { ascent, descent, leading }
 }
 

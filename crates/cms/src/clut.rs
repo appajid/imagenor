@@ -17,6 +17,7 @@ pub struct Clut {
     /// Normalised node values, `outputs` per node.
     pub data: Vec<f32>,
     strides: Vec<usize>,
+    pub(crate) trilinear: bool,
 }
 
 impl Clut {
@@ -31,7 +32,7 @@ impl Clut {
             s *= grid[i].max(1);
         }
         assert_eq!(data.len(), s, "CLUT data length");
-        Clut { inputs, outputs, grid, data, strides }
+        Clut { inputs, outputs, grid, data, strides, trilinear: false }
     }
 
     /// Number of nodes.
@@ -76,6 +77,7 @@ impl Clut {
     pub fn eval(&self, input: &[f32], out: &mut [f32]) {
         match self.inputs {
             1 => self.eval1(input[0], out),
+            3 if self.trilinear => self.eval_trilinear(input, out),
             3 => {
                 let (b0, r0, s0) = self.locate(0, input[0]);
                 let (b1, r1, s1) = self.locate(1, input[1]);
@@ -153,9 +155,38 @@ impl Clut {
     }
 
     /// Trilinear interpolation (3 inputs), kept as a reference for accuracy comparisons.
+    #[inline]
     pub fn eval_trilinear(&self, input: &[f32], out: &mut [f32]) {
-        assert_eq!(self.inputs, 3);
-        self.eval_multilinear(input, out);
+        if self.inputs != 3 {
+            self.eval_multilinear(input, out);
+            return;
+        }
+        let (b0, x, sx) = self.locate(0, input[0]);
+        let (b1, y, sy) = self.locate(1, input[1]);
+        let (b2, z, sz) = self.locate(2, input[2]);
+        let base = b0 + b1 + b2;
+        if self.outputs == 4 && out.len() >= 4 {
+            let load = |offset: usize| {
+                let mut node = [0.0; 4];
+                node.copy_from_slice(&self.data[base + offset..base + offset + 4]);
+                node
+            };
+            let mix = |a: [f32; 4], b: [f32; 4], t: f32| std::array::from_fn::<_, 4, _>(|c| a[c] + (b[c] - a[c]) * t);
+            let low = mix(mix(load(0), load(sz), z), mix(load(sy), load(sy + sz), z), y);
+            let high = mix(mix(load(sx), load(sx + sz), z), mix(load(sx + sy), load(sx + sy + sz), z), y);
+            out[..4].copy_from_slice(&mix(low, high, x));
+            return;
+        }
+        for (k, output) in out.iter_mut().enumerate().take(self.outputs) {
+            let at = base + k;
+            let row = |offset: usize| {
+                let low = self.data[at + offset];
+                low + (self.data[at + offset + sz] - low) * z
+            };
+            let low = row(0) + (row(sy) - row(0)) * y;
+            let high = row(sx) + (row(sx + sy) - row(sx)) * y;
+            *output = low + (high - low) * x;
+        }
     }
 
     /// Multilinear interpolation over all 2^n cube corners.

@@ -1890,3 +1890,42 @@ fn sanitize_keeps_windows_device_names_off_the_disk() {
         assert_eq!(sanitize(name), name);
     }
 }
+
+#[test]
+fn save_a_copy_controls_pdf_plates_and_refuses_bad_options_without_writing() {
+    let dir = tmp("pdf-plates");
+    let mut s = session(4, 2, 8);
+    s.edit("Ink", |d, _| {
+        let mut surface = imagenor_raster::Surface::new(imagenor_color::PixelFormat::GRAY8);
+        surface.fill_rect(d.bounds(), &[0.5]);
+        let mut ink = imagenor_doc::AlphaChannel::new("Print Ink", surface);
+        ink.spot = Some((imagenor_color::Color::rgb(0.2, 0.6, 0.8), 0.5));
+        d.channels.push(ink);
+        Ok(())
+    })
+    .unwrap();
+    let original = s.active().unwrap().doc.clone();
+    let revision = s.active().unwrap().revision;
+    for (name, value, expected) in
+        [("default", None, true), ("null", Some(Value::Null), true), ("on", Some(json!(true)), true), ("off", Some(json!(false)), false)]
+    {
+        let path = join(&dir, &format!("{name}.pdf"));
+        let mut p = json!({"path":path});
+        if let Some(value) = value {
+            p["pdfSpotPlates"] = value;
+        }
+        s.execute("file.saveACopy", p).unwrap();
+        let bytes = std::fs::read(path).unwrap();
+        assert_eq!(bytes.windows(11).any(|w| w == b"/Separation"), expected);
+    }
+    let path = join(&dir, "keep.pdf");
+    std::fs::write(&path, b"keep existing file").unwrap();
+    for value in [json!(0), json!("false"), json!([]), json!({})] {
+        assert!(s.execute("file.saveACopy", json!({"path":path,"pdfSpotPlates":value})).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"keep existing file");
+    }
+    assert_eq!(s.active().unwrap().doc, original);
+    assert_eq!(s.active().unwrap().revision, revision);
+    assert!(s.active().unwrap().path.is_none());
+    std::fs::remove_dir_all(dir).unwrap();
+}

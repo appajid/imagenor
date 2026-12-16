@@ -59,6 +59,12 @@ pub fn press(app: &mut ImagenorApp, step: i32) {
                 let _ = app.run("tools.setBrush", json!({ "brush": { "mode": mode } }));
             }
         }
+        Tool::CloneStamp => {
+            let modes = crate::retouch_ui::clone_modes();
+            let at = modes.iter().position(|m| m.eq_ignore_ascii_case(&app.ui.tool_options.clone_mode)).unwrap_or(0) as i32;
+            let next = (at + step).rem_euclid(modes.len() as i32) as usize;
+            app.ui.tool_options.clone_mode = modes[next].into();
+        }
         Tool::Gradient => {
             let before = app.ui.tool_options.clone();
             if let Some(mode) = stepped(&BlendMode::LAYER_MODES, before.gradient_blend_mode, step) {
@@ -70,8 +76,12 @@ pub fn press(app: &mut ImagenorApp, step: i32) {
         // Their blend mode isn't the brush's (the Eraser has none): leave them alone.
         t if t.is_brushlike() || t == Tool::MagicEraser || t == Tool::PaintBucket => {}
         _ => {
-            let Some(st) = app.session.active() else { return };
-            let Some(layer) = st.active_layer.and_then(|id| st.doc.layer(id)) else { return };
+            let Some(st) = app.session.active() else {
+                return;
+            };
+            let Some(layer) = st.active_layer.and_then(|id| st.doc.layer(id)) else {
+                return;
+            };
             // The locked Background has no blend mode.
             if crate::doc_props_ui::is_background(&st.doc, layer) {
                 return;

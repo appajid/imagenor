@@ -292,6 +292,12 @@ fn purge(s: &mut Session, what: &str) -> Result<Value> {
     let mut freed = 0usize;
     let mut items: Vec<&str> = Vec::new();
     if matches!(what, "undo" | "all") && s.active().is_some_and(|d| d.history.can_undo()) {
+        let held = s.active().map_or(0, |st| st.memory_bytes());
+        if let Some(st) = s.active_mut() {
+            st.type_steps = Default::default();
+            st.coalesce = None;
+        }
+        freed += held.saturating_sub(s.active().map_or(0, |st| st.memory_bytes()));
         let before = history_bytes(s, false);
         if let Some(st) = s.active_mut() {
             st.history.purge_last();
@@ -306,13 +312,15 @@ fn purge(s: &mut Session, what: &str) -> Result<Value> {
         items.push("clipboard");
     }
     if matches!(what, "histories" | "all") {
-        let b = history_bytes(s, true);
-        if s.documents().iter().any(|d| d.history.can_undo() || d.history.can_redo()) {
+        let held = |s: &Session| s.documents().iter().fold(0usize, |sum, st| sum.saturating_add(st.memory_bytes()));
+        let b = held(s);
+        if s.documents().iter().any(|d| d.history.can_undo() || d.history.can_redo() || !d.type_steps.is_empty()) {
             for st in &mut s.docs {
                 st.history.clear();
                 st.coalesce = None;
+                st.type_steps = Default::default();
             }
-            freed += b;
+            freed += b.saturating_sub(held(s));
             items.push("histories");
         }
     }
@@ -350,7 +358,11 @@ fn can_purge_clipboard(s: &Session) -> std::result::Result<(), String> {
     if s.clipboard.is_some() || s.style_clipboard.is_some() { Ok(()) } else { Err("the clipboard is empty".into()) }
 }
 fn can_purge_histories(s: &Session) -> std::result::Result<(), String> {
-    if s.documents().iter().any(|d| d.history.can_undo() || d.history.can_redo()) { Ok(()) } else { Err("no history to purge".into()) }
+    if s.documents().iter().any(|d| d.history.can_undo() || d.history.can_redo() || !d.type_steps.is_empty()) {
+        Ok(())
+    } else {
+        Err("no history to purge".into())
+    }
 }
 fn can_purge_all(s: &Session) -> std::result::Result<(), String> {
     can_purge_histories(s).or_else(|_| can_purge_clipboard(s)).or_else(|_| {
@@ -1234,12 +1246,13 @@ fn find_replace(s: &mut Session, p: &Value) -> Result<Value> {
             }
             s.edit("Replace All Text", |doc, _| {
                 let (dpi, format) = (doc.resolution_dpi, doc.pixel_format());
+                let glyph_profile = doc.icc_profile.clone();
                 for (id, matches) in &plan {
                     if let Some(LayerContent::Text(t)) = doc.layer_mut(*id).map(|l| &mut l.content) {
                         for (a, b) in matches.iter().rev() {
                             crate::type_cmds::replace_text(t, *a, *b, &replace);
                         }
-                        crate::type_cmds::refresh_at(dpi, format, t);
+                        crate::type_cmds::refresh_at_with_icc(dpi, format, glyph_profile.as_deref().map(Vec::as_slice), t);
                     }
                 }
                 Ok(())
@@ -1258,9 +1271,10 @@ fn find_replace(s: &mut Session, p: &Value) -> Result<Value> {
                 crate::type_cmds::check_text_unlocked(&doc, id)?;
                 s.edit("Replace Text", |doc, _| {
                     let (dpi, format) = (doc.resolution_dpi, doc.pixel_format());
+                    let glyph_profile = doc.icc_profile.clone();
                     if let Some(LayerContent::Text(t)) = doc.layer_mut(id).map(|l| &mut l.content) {
                         crate::type_cmds::replace_text(t, a, b, &replace);
-                        crate::type_cmds::refresh_at(dpi, format, t);
+                        crate::type_cmds::refresh_at_with_icc(dpi, format, glyph_profile.as_deref().map(Vec::as_slice), t);
                     }
                     Ok(())
                 })?;

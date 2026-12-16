@@ -20,6 +20,13 @@ The first Imagenor release is **0.1.0-alpha.1**: an experimental preview, with k
 
 In-app update transport remains disabled. Upstream PhotoCraft binaries are not offered as Imagenor updates.
 
+## Available tools
+
+<h4>🧰 67 tools</h4>
+Move · Artboard · Rectangular Marquee · Elliptical Marquee · Single Row Marquee · Single Column Marquee · Lasso · Polygonal Lasso · Magnetic Lasso · Magic Wand · Crop · Perspective Crop · Eyedropper · Color Sampler · Ruler · Note · Count · Brush · Pencil · Mixer Brush · Color Replacement · Eraser · Background Eraser · Magic Eraser · Gradient · Paint Bucket · Horizontal Type · Vertical Type · Horizontal Type Mask · Vertical Type Mask · Hand · Rotate View · Zoom · Remove · Spot Healing Brush · Healing Brush · Patch · Content-Aware Move · Red Eye · Clone Stamp · Pattern Stamp · History Brush · Blur · Sharpen · Smudge · Dodge · Burn · Sponge · Quick Selection · Object Selection · Pen · Freeform Pen · Curvature Pen · Add Anchor Point · Delete Anchor Point · Convert Point · Path Selection · Direct Selection · Rectangle · Ellipse · Triangle · Polygon · Line · Custom Shape · Slice · Slice Select · Frame
+
+Tool presence describes availability; depth and parity remain tracked in the linked roadmap.
+
 ## Build and run
 
 Use Rust stable and the platform dependencies described in [the development guide](docs/development.md).

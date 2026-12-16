@@ -823,7 +823,7 @@ fn device_links_parse_and_are_reported_unsupported() {
 /// silently skips on machines without installed printer profiles. The original synthetic
 /// fixture tests implementation agreement only, not accuracy for any physical printer.
 #[test]
-fn oracle_moxcms_bundled_cmyk() {
+fn oracle_moxcms_bundled_cmyk_uncompensated_tables() {
     use moxcms::{ColorProfile, Layout, RenderingIntent, TransformOptions as MoxOpts};
     let source = ColorProfile::new_from_slice(&cmyk().to_bytes()).unwrap();
     // Include a regular ink grid, paper, rich black and single-ink ramps.
@@ -857,7 +857,22 @@ fn oracle_moxcms_bundled_cmyk() {
                 .unwrap();
             let mut expected = vec![0; patches.len() / 4 * 3];
             reference.transform(&patches, &mut expected).unwrap();
-            let transform = Transform::new(cmyk(), builtin.profile(), intent, false).unwrap();
+            // moxcms 0.8 has no BPC implementation. Compare its uncompensated table
+            // math here; the Little CMS oracle covers public transforms and v4 mapping.
+            let (mut stages, source_pcs) = cmyk().device_to_pcs(intent).unwrap();
+            let (output, destination_pcs) = builtin.profile().pcs_to_device(intent).unwrap();
+            if source_pcs != destination_pcs {
+                stages.push(if source_pcs == imagenor_cms::Pcs::Lab {
+                    imagenor_cms::pipeline::Stage::LabToXyz
+                } else {
+                    imagenor_cms::pipeline::Stage::XyzToLab
+                });
+            }
+            stages.extend(output);
+            let transform = Transform::from_pipeline(
+                imagenor_cms::pipeline::Pipeline::new(4, stages),
+                imagenor_cms::TransformOptions { intent, bpc: false, ..Default::default() },
+            );
             let mut actual = vec![0; expected.len()];
             transform.convert_u8(&patches, 4, &mut actual, 3, false);
             let mut errors: Vec<u16> = actual.iter().zip(&expected).map(|(a, b)| u16::from(a.abs_diff(*b))).collect();

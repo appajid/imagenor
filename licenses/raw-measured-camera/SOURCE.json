@@ -1,0 +1,10 @@
+{
+  "repository": "storytold/craft-libs",
+  "commit": "894604f20e3a5856cbda5c3d5fdfe53df63824ad",
+  "original_sha256": {
+    "spectral_lookup.rs": "7bdad7eff8a90ca4991f9670311a198f786267e9d6c0121d7ed2dcde68dabb8a",
+    "spectral_table.rs": "b989ac2b74b70ee464b9d79e5b3020d98b557d046254df0e23d52086dd0e892c",
+    "chart_table.rs": "1dfbdc123489c1975ff8a061d954c38c3e0ad9b3a3e108e3f28667914ee44d4b"
+  },
+  "upstream_pr": 23477
+}

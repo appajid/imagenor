@@ -582,6 +582,77 @@ impl Ex {
         }
     }
 
+    /// The adjustment part of [`Self::content_blocks`] for layer `l` holding `a`: keeps a preserved
+    /// block of `raw` that still decodes to `a` (or a Gradient Map retargeted in place, or the
+    /// verbatim block of an unknown type); otherwise drops the stale blocks from `raw` and pushes
+    /// the regenerated ones onto `regenerated`, warning about anything PSD cannot hold as it is.
+    fn adjustment_blocks(&mut self, l: &Layer, a: &imagenor_doc::Adjustment, raw: &mut Vec<([u8; 4], Vec<u8>)>, regenerated: &mut Vec<([u8; 4], Vec<u8>)>) {
+        let channels = match self.fmt.mode {
+            ColorMode::Rgb => adjust_map::Channels::Rgb,
+            ColorMode::Grayscale => adjust_map::Channels::Gray,
+            ColorMode::Cmyk => adjust_map::Channels::Cmyk,
+            ColorMode::Lab => adjust_map::Channels::Lab,
+            _ => adjust_map::Channels::Other,
+        };
+        let cged = raw.iter().find(|(k, _)| k == b"CgEd").map(|(_, d)| d.clone());
+        let keep = raw.iter().any(|(k, d)| {
+            // A previously saved PhotoCraft v2 Photo Filter block may be 18 bytes.
+            // It parses here, but Photoshop requires four-byte alignment, so repair
+            // that legacy record on re-save rather than preserving the broken bytes.
+            let legacy_phfl = k == b"phfl" && d.starts_with(&[0, 2]) && d.len() % 4 != 0;
+            // Older PhotoCraft builds wrote `grdm` 2 bytes short of four-byte alignment,
+            // which makes Photoshop refuse the file (#8070): regenerate it too.
+            let legacy_grdm = k == b"grdm" && adjust_map::is_unpadded_imagenor_gradient_map(d);
+            !legacy_phfl && !legacy_grdm && adjust_map::ADJUSTMENT_KEYS.contains(&k) && adjust_map::parse(k, d, cged.as_deref(), channels) == *a
+        });
+        // A Gradient Map whose stops are unchanged keeps the file's own block (stops in
+        // the document's CMYK/Lab/Gray space, smoothness, method) with Reverse and Dither
+        // updated in place.
+        let keep = keep
+            || (matches!(a, imagenor_doc::Adjustment::GradientMap { .. })
+                && raw
+                    .iter_mut()
+                    .any(|(k, d)| k == b"grdm" && !adjust_map::is_unpadded_imagenor_gradient_map(d) && adjust_map::retarget_gradient_map(d, a, channels)));
+        // An adjustment type no mapper knows (#6575) is its block: kept verbatim, and
+        // never written a second time beside a stale copy.
+        let own = match a {
+            imagenor_doc::Adjustment::Unsupported { psd_key, .. } => Some(psd_key.as_bytes()),
+            _ => None,
+        };
+        let keep = keep || matches!(a, imagenor_doc::Adjustment::Unsupported { raw: r, .. } if raw.iter().any(|(k, d)| own == Some(&k[..]) && d[..] == r[..]));
+        if !keep {
+            raw.retain(|(k, _)| !adjust_map::ADJUSTMENT_KEYS.contains(&k) && k != b"CgEd" && own != Some(&k[..]));
+            // A Channel Mixer whose outputs don't match the document's mode has no
+            // PSD encoding that reads back as it is: save its nearest equivalent.
+            let reshaped = adjust_map::mixer_for(a, channels);
+            let target = reshaped.as_ref().unwrap_or(a);
+            // No Photoshop sample shows a monochrome CMYK `mixr` yet (#8047), so its layout would
+            // be a guess: such a mixer is saved only as the imported block it came from (kept
+            // above), never regenerated, whether it was a CMYK mixer or an RGB one reshaped here.
+            let unconfirmed = matches!(target, imagenor_doc::Adjustment::ChannelMixer { cmyk: Some(_), monochrome: true, .. });
+            if unconfirmed {
+                self.warnings
+                    .push(format!("layer \"{}\": monochrome CMYK Channel Mixer is not written to PSD (its Photoshop layout is not confirmed yet)", l.name));
+                return;
+            }
+            if reshaped.is_some() {
+                let shape = if channels == adjust_map::Channels::Cmyk { "cyan, magenta, yellow and black" } else { "red, green and blue" };
+                self.warnings.push(format!("layer \"{}\": Channel Mixer saved with {shape} outputs, the document mode's own", l.name));
+            }
+            let w = adjust_map::write(target);
+            if w.is_empty() {
+                self.warnings.push(format!("layer \"{}\": {} adjustment is not yet written to PSD", l.name, a.label()));
+            }
+            // Photoshop's `clrL` descriptor has no interpolation setting, so the
+            // reopened layer renders trilinear.
+            if matches!(a, imagenor_doc::Adjustment::ColorLookup { tetrahedral: true, .. }) {
+                self.warnings
+                    .push(format!("layer \"{}\": Color Lookup tetrahedral interpolation is saved as trilinear (PSD has no interpolation setting)", l.name));
+            }
+            regenerated.extend(w);
+        }
+    }
+
     /// Content blocks for `l`: preserved raw blocks (with `psd_raw`
     /// overrides) plus regenerated adjustment/fill blocks. A preserved
     /// adjustment or fill block is reused verbatim while it still decodes to
@@ -616,58 +687,7 @@ impl Ex {
             }
         };
         match &l.content {
-            LayerContent::Adjustment(a) => {
-                let channels = match self.fmt.mode {
-                    ColorMode::Rgb => adjust_map::Channels::Rgb,
-                    ColorMode::Grayscale => adjust_map::Channels::Gray,
-                    ColorMode::Cmyk => adjust_map::Channels::Cmyk,
-                    ColorMode::Lab => adjust_map::Channels::Lab,
-                    _ => adjust_map::Channels::Other,
-                };
-                let cged = raw.iter().find(|(k, _)| k == b"CgEd").map(|(_, d)| d.clone());
-                let keep = raw.iter().any(|(k, d)| {
-                    // A previously saved Imagenor v2 Photo Filter block may be 18 bytes.
-                    // It parses here, but Photoshop requires four-byte alignment, so repair
-                    // that legacy record on re-save rather than preserving the broken bytes.
-                    let legacy_phfl = k == b"phfl" && d.starts_with(&[0, 2]) && d.len() % 4 != 0;
-                    // Older Imagenor builds wrote `grdm` 2 bytes short of four-byte alignment,
-                    // which makes Photoshop refuse the file (#8070): regenerate it too.
-                    let legacy_grdm = k == b"grdm" && adjust_map::is_unpadded_imagenor_gradient_map(d);
-                    !legacy_phfl && !legacy_grdm && adjust_map::ADJUSTMENT_KEYS.contains(&k) && adjust_map::parse(k, d, cged.as_deref(), channels) == *a
-                });
-                // A Gradient Map whose stops are unchanged keeps the file's own block (stops in
-                // the document's CMYK/Lab/Gray space, smoothness, method) with Reverse and Dither
-                // updated in place.
-                let keep = keep
-                    || (matches!(a, imagenor_doc::Adjustment::GradientMap { .. })
-                        && raw.iter_mut().any(|(k, d)| {
-                            k == b"grdm" && !adjust_map::is_unpadded_imagenor_gradient_map(d) && adjust_map::retarget_gradient_map(d, a, channels)
-                        }));
-                // An adjustment type no mapper knows (#6575) is its block: kept verbatim, and
-                // never written a second time beside a stale copy.
-                let own = match a {
-                    imagenor_doc::Adjustment::Unsupported { psd_key, .. } => Some(psd_key.as_bytes()),
-                    _ => None,
-                };
-                let keep =
-                    keep || matches!(a, imagenor_doc::Adjustment::Unsupported { raw: r, .. } if raw.iter().any(|(k, d)| own == Some(&k[..]) && d[..] == r[..]));
-                if !keep {
-                    raw.retain(|(k, _)| !adjust_map::ADJUSTMENT_KEYS.contains(&k) && k != b"CgEd" && own != Some(&k[..]));
-                    let w = adjust_map::write(a);
-                    if w.is_empty() {
-                        self.warnings.push(format!("layer \"{}\": {} adjustment is not yet written to PSD", l.name, a.label()));
-                    }
-                    // Photoshop's `clrL` descriptor has no interpolation setting, so the
-                    // reopened layer renders trilinear.
-                    if matches!(a, imagenor_doc::Adjustment::ColorLookup { tetrahedral: true, .. }) {
-                        self.warnings.push(format!(
-                            "layer \"{}\": Color Lookup tetrahedral interpolation is saved as trilinear (PSD has no interpolation setting)",
-                            l.name
-                        ));
-                    }
-                    regenerated.extend(w);
-                }
-            }
+            LayerContent::Adjustment(a) => self.adjustment_blocks(l, a, &mut raw, &mut regenerated),
             LayerContent::Fill(f) => fill_rule(&mut raw, &mut regenerated, f),
             LayerContent::Shape(sh) => {
                 if let Some(f) = &sh.fill {
@@ -1264,8 +1284,9 @@ pub(crate) fn pascal_names_resource(names: &[&str]) -> Vec<u8> {
     let mut v = Vec::new();
     for n in names {
         let b = legacy_name(n);
-        v.push(b.len() as u8);
-        v.extend_from_slice(&b);
+        let n = b.len().min(255);
+        v.push(n as u8);
+        v.extend_from_slice(&b[..n]);
     }
     v
 }
@@ -1817,7 +1838,10 @@ fn document_to_psd_nested(doc: &Document, opts: &PsdExportOptions, depth: u32, c
     };
     for a in &extra {
         let s = if a.surface.format() != ex.mask_fmt { a.surface.convert(ex.mask_fmt) } else { a.surface.clone() };
-        let bytes = s.to_interleaved(canvas);
+        let mut bytes = s.to_interleaved(canvas);
+        if a.spot.is_some() {
+            crate::channel_map::photoshop_spot_plane(&mut bytes, sample);
+        }
         planes.extend(deinterleave(&bytes, 1, sample, &[false]).remove(0));
     }
     let channels = (cc + usize::from(has_alpha) + extra.len()) as u16;
@@ -1849,6 +1873,7 @@ fn document_to_psd_nested(doc: &Document, opts: &PsdExportOptions, depth: u32, c
         resources.push(ImageResource::new(1006, pascal_names_resource(&names)));
         resources.push(ImageResource::new(1045, unicode_names_resource(&names)));
         resources.push(ImageResource::new(crate::channel_map::DISPLAY_INFO, crate::channel_map::display_info(&extra, has_alpha)));
+        resources.push(ImageResource::new(crate::channel_map::ALPHA_IDENTIFIERS, crate::channel_map::alpha_identifiers(has_alpha, extra.len())));
     }
     if let Some(id) = quick_mask_id {
         let mut data = id.to_be_bytes().to_vec();
@@ -1900,7 +1925,13 @@ fn document_to_psd_nested(doc: &Document, opts: &PsdExportOptions, depth: u32, c
         if !ex.records.is_empty() && matches!(&key, b"Lr16" | b"Lr32" | b"Layr") {
             continue;
         }
-        global_blocks.push(global_block(block_signature(sig, key, version), key, &data));
+        let block = global_block(block_signature(sig, key, version), key, &data);
+        // A kept merged-transparency marker describes the opened file's composite. Over an opaque
+        // one it would make the first alpha channel read back as the transparency, and vanish.
+        if !has_alpha && block.is_merged_transparency_marker() {
+            continue;
+        }
+        global_blocks.push(block);
     }
     if let Some(txt2) = txt2 {
         let mut tb = TaggedBlock::new(*b"Txt2", txt2.clone());
@@ -1925,6 +1956,9 @@ fn document_to_psd_nested(doc: &Document, opts: &PsdExportOptions, depth: u32, c
         if !keep_imported_resource(doc, *id, data) {
             continue;
         }
+        if *id == crate::channel_map::ALPHA_IDENTIFIERS {
+            continue;
+        }
         let mut r = ImageResource::new(*id, data.to_vec());
         r.name = legacy_name(name);
         resources.push(r);
@@ -1941,10 +1975,10 @@ fn document_to_psd_nested(doc: &Document, opts: &PsdExportOptions, depth: u32, c
     resources.push(version_info_resource(real_merged));
 
     let has_layers = !ex.records.is_empty();
-    // Photoshop writes a merged-transparency marker (`Mtrn`, `Mt16`, `Mt32`) before the layer
-    // block, and won't open a file whose `Lr32` comes first (#5068): the layer block goes right
-    // after the last kept marker, else first.
-    let index = global_blocks.iter().rposition(|b| matches!(&b.key, b"Mtrn" | b"Mt16" | b"Mt32")).map_or(0, |i| i + 1);
+    // Photoshop writes a merged-transparency marker (`Mtrn`, `Mt16`, `Mt32`; `MTrn` in a TIFF)
+    // before the layer block, and won't open a file whose `Lr32` comes first (#5068): the layer
+    // block goes right after the last kept marker, else first.
+    let index = global_blocks.iter().rposition(TaggedBlock::is_merged_transparency_marker).map_or(0, |i| i + 1);
     let placement = match (has_layers, sample) {
         (true, SampleType::U16) => LayerInfoPlacement::GlobalBlock { index, signature: *b"8BIM", key: *b"Lr16", padding: None },
         (true, SampleType::F32) => LayerInfoPlacement::GlobalBlock { index, signature: *b"8BIM", key: *b"Lr32", padding: None },
@@ -2078,7 +2112,12 @@ mod tests {
     /// `transparentbg.psd` re-saved both ways). The layer block follows a kept marker.
     #[test]
     fn layer_block_follows_a_kept_merged_transparency_marker() {
-        for (depth, key, marker) in [(SampleType::F32, *b"Lr32", *b"Mt32"), (SampleType::U16, *b"Lr16", *b"Mt16"), (SampleType::F32, *b"Lr32", *b"Mtrn")] {
+        for (depth, key, marker) in [
+            (SampleType::F32, *b"Lr32", *b"Mt32"),
+            (SampleType::U16, *b"Lr16", *b"Mt16"),
+            (SampleType::F32, *b"Lr32", *b"Mtrn"),
+            (SampleType::F32, *b"Lr32", *b"MTrn"),
+        ] {
             let mut doc = Document::new("t", imagenor_geom::Size::new(8, 6), ColorMode::Rgb, depth);
             let mut s = Surface::new(doc.pixel_format());
             s.fill_rect(imagenor_geom::Rect::new(1, 1, 5, 4), &[0.5, 0.2, 0.9, 1.0]);
@@ -2096,6 +2135,28 @@ mod tests {
         doc.metadata.psd_global_blocks = vec![(*b"8BIM", *b"Patt", std::sync::Arc::new(Vec::new()))];
         let saved = PsdFile::from_bytes(&document_to_psd(&doc).to_bytes().unwrap()).unwrap();
         assert!(matches!(saved.layer_info_placement, LayerInfoPlacement::GlobalBlock { index: 0, .. }));
+    }
+
+    /// A merged-transparency marker kept from the opened file describes that file's composite.
+    /// Saved with an opaque composite, it would make the first alpha channel read back as the
+    /// merged transparency, and the channel would be gone: the save drops it.
+    #[test]
+    fn an_opaque_save_drops_a_kept_merged_transparency_marker() {
+        for (depth, marker) in [(SampleType::U8, *b"MTrn"), (SampleType::U8, *b"Mtrn"), (SampleType::U16, *b"Mt16"), (SampleType::F32, *b"Mt32")] {
+            let case = format!("{depth:?} {}", String::from_utf8_lossy(&marker));
+            let mut doc = Document::new("t", imagenor_geom::Size::new(8, 6), ColorMode::Rgb, depth);
+            let mut s = Surface::new(doc.pixel_format());
+            s.fill_rect(imagenor_geom::Rect::new(0, 0, 8, 6), &[0.5, 0.2, 0.9, 1.0]);
+            doc.layers.push(Layer::new("Layer 1", LayerContent::Raster(s)));
+            doc.channels.push(imagenor_doc::AlphaChannel::new("Alpha 1", Surface::new(PixelFormat::GRAY8)));
+            doc.metadata.psd_global_blocks = vec![(*b"8BIM", marker, std::sync::Arc::new(Vec::new()))];
+            let file = document_to_psd(&doc);
+            assert!(!file.global_blocks.iter().any(TaggedBlock::is_merged_transparency_marker), "{case}");
+            assert!(!file.merged_has_alpha(), "{case}");
+            let back = crate::import("a.psd", &file.to_bytes().unwrap()).unwrap().document;
+            let names: Vec<&str> = back.channels.iter().map(|c| c.name.as_str()).collect();
+            assert_eq!(names, ["Alpha 1"], "{case}");
+        }
     }
 
     #[test]

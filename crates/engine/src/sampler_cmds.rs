@@ -33,26 +33,57 @@ pub fn device_cmyk(r: f32, g: f32, b: f32) -> [i32; 4] {
     imagenor_color::convert::rgb_to_cmyk([unit(r), unit(g), unit(b)]).map(|v| (unit(v) * 100.0).round() as i32)
 }
 
+/// Selected working CMYK, resolved only for RGB readouts.
+pub fn working_cmyk(s: &Session) -> Option<std::sync::Arc<imagenor_cms::Transform>> {
+    imagenor_cms::cached(imagenor_cms::Builtin::Srgb.profile(), &s.color.working(imagenor_doc::ColorMode::Cmyk), imagenor_cms::TransformOptions::default()).ok()
+}
+
+fn working_for_rgb(s: &Session) -> Option<std::sync::Arc<imagenor_cms::Transform>> {
+    (s.active()?.doc.mode == imagenor_doc::ColorMode::Rgb).then(|| working_cmyk(s)).flatten()
+}
+
+pub fn device_cmyk_in(converter: &imagenor_cms::Transform, rgb: [f32; 3]) -> [i32; 4] {
+    let unit = |v: f32| if v.is_nan() { 0.0 } else { v.clamp(0.0, 1.0) };
+    let mut inks = [0.0; 4];
+    converter.eval_fast(&rgb.map(unit), &mut inks);
+    inks.map(|v| (unit(v) * 100.0).round() as i32)
+}
+
 /// The Info-panel values for a sample point at document pixel `pos`: composite RGB 0–255 and
 /// colour-managed CMYK percentages (the document's CMYK profile when it has one). One composite
 /// pixel, no averaging.
 pub fn readout(doc: &Document, pos: [f64; 2]) -> ([i32; 3], [i32; 4]) {
+    readout_in(doc, pos, None)
+}
+
+fn readout_in(doc: &Document, pos: [f64; 2], working: Option<&imagenor_cms::Transform>) -> ([i32; 3], [i32; 4]) {
     let rgba = crate::sample_cmds::sample_color(doc, None, pos[0], pos[1], 1, crate::sample_cmds::SampleLayers::All);
     let q = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as i32;
-    let cmyk = imagenor_color::convert::with_cmyk_space(imagenor_compose::cmyk_space(doc).as_ref(), || device_cmyk(rgba[0], rgba[1], rgba[2]));
+    let native = crate::sample_cmds::sample_cmyk_at(doc, None, pos[0], pos[1], 1, None, crate::sample_cmds::SampleLayers::All);
+    let cmyk = if let Some(inks) = native {
+        inks.map(|v| (v.clamp(0.0, 1.0) * 100.0).round() as i32)
+    } else if let Some(working) = working.filter(|_| doc.mode == imagenor_doc::ColorMode::Rgb) {
+        device_cmyk_in(working, [rgba[0], rgba[1], rgba[2]])
+    } else {
+        imagenor_color::convert::with_cmyk_space(imagenor_compose::cmyk_space(doc).as_ref(), || device_cmyk(rgba[0], rgba[1], rgba[2]))
+    };
     ([q(rgba[0]), q(rgba[1]), q(rgba[2])], cmyk)
 }
 
 /// One point as the list command reports it.
 pub fn point_json(doc: &Document, index: usize, pos: [f64; 2]) -> Value {
-    let (rgb, cmyk) = readout(doc, pos);
+    point_json_in(doc, index, pos, None)
+}
+
+fn point_json_in(doc: &Document, index: usize, pos: [f64; 2], working: Option<&imagenor_cms::Transform>) -> Value {
+    let (rgb, cmyk) = readout_in(doc, pos, working);
     json!({"index": index, "number": index + 1, "position": [pos[0], pos[1]], "rgb": rgb, "cmyk": cmyk})
 }
 
-fn list_json(doc: &Document, points: &[[f64; 2]]) -> Value {
+fn list_json(doc: &Document, points: &[[f64; 2]], working: Option<&imagenor_cms::Transform>) -> Value {
     json!({
         "max": MAX_SAMPLERS,
-        "samplers": points.iter().enumerate().map(|(i, p)| point_json(doc, i, *p)).collect::<Vec<_>>(),
+        "samplers": points.iter().enumerate().map(|(i, p)| point_json_in(doc, i, *p, working)).collect::<Vec<_>>(),
     })
 }
 
@@ -92,6 +123,7 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "view.colorSamplers.add";
     let x = coord(CMD, p, "x")?;
     let y = coord(CMD, p, "y")?;
+    let working = working_for_rgb(s);
     change(s, |st| {
         let pos = pixel(&st.doc, x, y).ok_or_else(|| EngineError::Other("the sample point is outside the canvas".into()))?;
         if st.color_samplers.len() >= MAX_SAMPLERS {
@@ -99,7 +131,7 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
         }
         st.color_samplers.push(pos);
         let i = st.color_samplers.len() - 1;
-        Ok(json!({"index": i, "count": st.color_samplers.len(), "point": point_json(&st.doc, i, pos)}))
+        Ok(json!({"index": i, "count": st.color_samplers.len(), "point": point_json_in(&st.doc, i, pos, working.as_deref())}))
     })
 }
 
@@ -108,6 +140,7 @@ fn move_point(s: &mut Session, p: &Value) -> Result<Value> {
     let i = index_param(CMD, p)?;
     let x = coord(CMD, p, "x")?;
     let y = coord(CMD, p, "y")?;
+    let working = working_for_rgb(s);
     change(s, |st| {
         let n = st.color_samplers.len();
         if i >= n {
@@ -115,7 +148,7 @@ fn move_point(s: &mut Session, p: &Value) -> Result<Value> {
         }
         let pos = pixel(&st.doc, x, y).ok_or_else(|| EngineError::Other("the sample point is outside the canvas".into()))?;
         st.color_samplers[i] = pos;
-        Ok(json!({"index": i, "point": point_json(&st.doc, i, pos)}))
+        Ok(json!({"index": i, "point": point_json_in(&st.doc, i, pos, working.as_deref())}))
     })
 }
 
@@ -142,7 +175,7 @@ fn clear(s: &mut Session, _p: &Value) -> Result<Value> {
 
 fn list(s: &mut Session, _p: &Value) -> Result<Value> {
     let st = s.active().ok_or(EngineError::NoDocument)?;
-    Ok(list_json(&st.doc, &st.color_samplers))
+    Ok(list_json(&st.doc, &st.color_samplers, working_for_rgb(s).as_deref()))
 }
 
 pub fn specs() -> Vec<CommandSpec> {
@@ -554,5 +587,41 @@ mod tests {
         assert_eq!(pixel(&d, 0.0, 0.0), Some([0.0, 0.0]));
         assert_eq!(pixel(&d, 3.9, 3.9), Some([3.0, 3.0]));
         assert_eq!(pixel(&d, 4.0, 0.0), None);
+    }
+}
+
+#[cfg(test)]
+mod working_profile_tests {
+    use super::*;
+    #[test]
+    fn selected_working_profile_drives_add_move_and_list_at_all_rgb_depths() {
+        for depth in [8, 16, 32] {
+            let mut s = Session::new();
+            s.execute("file.new", json!({"width":2,"height":2,"depth":depth,"background":"#0000ff"})).unwrap();
+            let first = s.execute("view.colorSamplers.add", json!({"x":0,"y":0})).unwrap();
+            s.execute("edit.colorSettings", json!({"workingCmyk":"gracol-2013-crpc6"})).unwrap();
+            let transform = working_for_rgb(&s).unwrap();
+            let expected = device_cmyk_in(&transform, [0.0, 0.0, 1.0]);
+            assert_ne!(first["point"]["cmyk"], json!(expected));
+            assert_eq!(s.execute("view.colorSamplers.move", json!({"index":0,"x":1,"y":1})).unwrap()["point"]["cmyk"], json!(expected));
+            assert_eq!(s.execute("view.colorSamplers.list", json!({})).unwrap()["samplers"][0]["cmyk"], json!(expected));
+            for rgb in [[f32::NAN, f32::INFINITY, -1.0], [2.0, 0.5, 0.0]] {
+                assert!(device_cmyk_in(&transform, rgb).iter().all(|v| (0..=100).contains(v)));
+            }
+        }
+    }
+    #[test]
+    fn non_rgb_readouts_do_not_resolve_a_disappeared_working_profile() {
+        let mut s = Session::new();
+        assert!(working_for_rgb(&s).is_none());
+        for mode in ["cmyk", "grayscale", "lab"] {
+            for depth in [8, 16, 32] {
+                s.execute("file.new", json!({"width":2,"height":2,"mode":mode,"depth":depth})).unwrap();
+                let before = s.execute("view.colorSamplers.add", json!({"x":0,"y":0})).unwrap();
+                s.color.settings.working_cmyk = "/missing/unused-working-profile.icc".into();
+                assert!(working_for_rgb(&s).is_none());
+                assert_eq!(s.execute("view.colorSamplers.list", json!({})).unwrap()["samplers"][0]["cmyk"], before["point"]["cmyk"]);
+            }
+        }
     }
 }

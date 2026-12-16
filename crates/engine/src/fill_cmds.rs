@@ -10,7 +10,7 @@ use imagenor_geom::{Rect, TILE_SIZE};
 use imagenor_raster::{Surface, from_rgba_into, to_rgba};
 use serde_json::{Value, json};
 
-use crate::commands::{blend_from_str, color_param, layer_param};
+use crate::commands::{blend_from_str, cmyk_param, color_param, layer_param};
 use crate::{EngineError, Result, Session};
 
 const CMD: &str = "edit.fill";
@@ -104,9 +104,20 @@ pub fn fill(s: &mut Session, p: &Value) -> Result<Value> {
     let mut out = json!({ "contents": contents });
     let restore = contents == "history";
     let source = match contents {
-        "foreground" => color_source(s, s.tools.foreground),
-        "background" => color_source(s, s.tools.background),
-        "color" => color_source(s, color_param(CMD, p, "color", s.tools.foreground)?),
+        "foreground" => color_source(s, s.tools.foreground, 0),
+        "background" => color_source(s, s.tools.background, 1),
+        "color" => {
+            let rgba = color_param(CMD, p, "color", s.tools.foreground)?;
+            match cmyk_param(CMD, p, "colorCmyk")? {
+                Some(cmyk) if rgba[3] >= 1.0 => Source::Cmyk { rgba, cmyk },
+                Some(_) => return Err(bad("`colorCmyk` requires an opaque color")),
+                None if p.get("color").is_none_or(Value::is_null) => color_source(s, rgba, 0),
+                None => match s.tools.matching_cmyk([rgba[0], rgba[1], rgba[2]]) {
+                    Some(cmyk) if rgba[3] >= 1.0 => Source::Cmyk { rgba, cmyk },
+                    _ => Source::Color(rgba),
+                },
+            }
+        }
         "black" => Source::Color([0.0, 0.0, 0.0, 1.0]),
         "gray" => Source::Color([128.0 / 255.0, 128.0 / 255.0, 128.0 / 255.0, 1.0]),
         "white" => Source::Color([1.0; 4]),
@@ -148,7 +159,13 @@ pub fn fill(s: &mut Session, p: &Value) -> Result<Value> {
         s.edit("Fill", |doc, _| {
             let sel = doc.selection.clone();
             let (surf, lock) = crate::channel_cmds::target_surface(doc, id, p)?;
-            blend_into(surf, area, &source, sel.as_ref(), Blend { mode, opacity, keep_alpha: preserve || lock, restore })?;
+            blend_into(
+                surf,
+                area,
+                &source,
+                sel.as_ref(),
+                Blend { mode, opacity, keep_alpha: preserve || lock, restore, mask_target: channel || crate::commands::is_mask_target(p) },
+            )?;
             Ok(())
         })
     })?;
@@ -156,8 +173,8 @@ pub fn fill(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// A fill colour: the inks it was picked as when it was picked as CMYK (#4196), else plain sRGB.
-fn color_source(s: &Session, c: [f32; 4]) -> Source {
-    match s.tools.picked_cmyk([c[0], c[1], c[2]]) {
+fn color_source(s: &Session, c: [f32; 4], role: usize) -> Source {
+    match s.tools.picked_role_cmyk(role) {
         Some(cmyk) if c[3] >= 1.0 => Source::Cmyk { rgba: c, cmyk },
         _ => Source::Color(c),
     }
@@ -193,13 +210,13 @@ fn read_rgba(src: &Surface, area: Rect, purpose: &str) -> Result<Vec<[f32; 4]>> 
 /// a paste into a layer mask or channel, which keeps the pasted pixels' luminosity (#1035).
 pub(crate) fn composite_over(surf: &mut Surface, src: &Surface, area: Rect, limit: Option<&Surface>) -> Result<()> {
     let source = Source::Pixels(area, read_rgba(src, area, "pasting pixels")?);
-    blend_into(surf, area, &source, limit, Blend { mode: BlendMode::Normal, opacity: 1.0, keep_alpha: false, restore: false })
+    blend_into(surf, area, &source, limit, Blend { mode: BlendMode::Normal, opacity: 1.0, keep_alpha: false, restore: false, mask_target: false })
 }
 
 /// `area` of `surf` filled with an opaque `color` (Normal, 100 %), weighted by `sel` when given:
 /// Clear on a targeted alpha channel or the Quick Mask (#2734).
 pub(crate) fn fill_color(surf: &mut Surface, area: Rect, color: [f32; 4], sel: Option<&Surface>) -> Result<()> {
-    blend_into(surf, area, &Source::Color(color), sel, Blend { mode: BlendMode::Normal, opacity: 1.0, keep_alpha: false, restore: false })
+    blend_into(surf, area, &Source::Color(color), sel, Blend { mode: BlendMode::Normal, opacity: 1.0, keep_alpha: false, restore: false, mask_target: false })
 }
 
 /// Reuse Edit › Fill's compositing for Edit › Stroke. The stroke's rasterized band
@@ -220,7 +237,7 @@ pub(crate) fn blend_color_mask(
         Some(cmyk) if color[3] >= 1.0 => Source::Cmyk { rgba: color, cmyk },
         _ => Source::Color(color),
     };
-    blend_into(surf, area, &source, Some(coverage), Blend { mode, opacity, keep_alpha: preserve_transparency, restore: false })
+    blend_into(surf, area, &source, Some(coverage), Blend { mode, opacity, keep_alpha: preserve_transparency, restore: false, mask_target: false })
 }
 
 /// The selection filled from its surroundings (`imagenor_algo::content_aware`), as straight
@@ -345,6 +362,8 @@ struct Blend {
     keep_alpha: bool,
     /// Normal mode replaces the pixels, transparency included (History: back to that state).
     restore: bool,
+    /// A channel or mask target: only its exact 8-bit halves at 50% Fill round down.
+    mask_target: bool,
 }
 
 /// `d` moved towards `c` by `k`, in premultiplied space (straight RGBA in and out).
@@ -437,7 +456,7 @@ impl<'a> Mask<'a> {
 
 /// Blend into one tile's encoded pixels (`bytes`, the tile at `origin`) over `tr`.
 fn blend_tile(bytes: &mut [u8], fmt: &imagenor_color::PixelFormat, origin: Rect, tr: Rect, source: &Source, mask: Option<&Mask>, b: Blend) {
-    let Blend { mode, opacity, keep_alpha, restore } = b;
+    let Blend { mode, opacity, keep_alpha, restore, mask_target } = b;
     let n = fmt.channels();
     let bpp = fmt.bytes_per_pixel();
     let blend = if mode == BlendMode::Dissolve { BlendMode::Normal } else { mode };
@@ -475,6 +494,30 @@ fn blend_tile(bytes: &mut [u8], fmt: &imagenor_color::PixelFormat, origin: Rect,
             for (c, v) in px.iter_mut().enumerate().take(n) {
                 *v = imagenor_color::read_sample(pb, fmt.sample, c);
             }
+            // Normal CMYK fills blend the chosen separation directly. Converting
+            // through the display RGB would discard it at partial opacity/coverage.
+            if fmt.mode == imagenor_color::ColorMode::Cmyk
+                && mode == BlendMode::Normal
+                && let Source::Cmyk { cmyk, .. } = source
+            {
+                let alpha = if fmt.alpha { px[4] } else { 1.0 };
+                let out_alpha = k + alpha * (1.0 - k);
+                let weight = if keep_alpha || !fmt.alpha {
+                    k
+                } else if out_alpha > 0.0 {
+                    k / out_alpha
+                } else {
+                    0.0
+                };
+                for (channel, ink) in cmyk.iter().enumerate() {
+                    enc[channel] = px[channel] * (1.0 - weight) + ink * weight;
+                }
+                if fmt.alpha {
+                    enc[4] = if keep_alpha { alpha } else { out_alpha };
+                }
+                imagenor_raster::encode_pixel(fmt, &enc[..n.min(8)], pb);
+                continue;
+            }
             let d = to_rgba(fmt, &px[..n.min(8)]);
             let mut c = source.at(x, y);
             if mode == BlendMode::Dissolve {
@@ -499,6 +542,11 @@ fn blend_tile(bytes: &mut [u8], fmt: &imagenor_color::PixelFormat, origin: Rect,
                 o[3] = d[3];
             }
             let m = from_rgba_into(fmt, o, &mut enc);
+            // Match the measured 50% Fill tie only for 8-bit mask/channel targets.
+            // Other opacities, selection-weighted near-halves and pixel layers keep their rounding.
+            if mask_target && n == 1 && fmt.sample == imagenor_color::SampleType::U8 && (opacity - 0.5).abs() < 1e-6 && (k - 0.5).abs() < 1e-6 {
+                enc[0] = ((enc[0] * 255.0 - 0.5 - 1e-4).ceil() / 255.0).max(0.0);
+            }
             imagenor_raster::encode_pixel(fmt, enc.get(..m.min(n)).unwrap_or(&[]), pb);
         }
     }
@@ -523,6 +571,47 @@ mod tests {
 
     fn close(a: [f32; 4], b: [f32; 4]) -> bool {
         a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1.5 / 255.0)
+    }
+
+    #[test]
+    fn partial_cmyk_fill_blends_native_inks_and_alpha() {
+        let inks = [0.6_f32, 0.4, 0.4, 1.0];
+        let initial = [0.1_f32, 0.2, 0.3, 0.0];
+        for depth in [8, 16, 32] {
+            for alpha in [0.0_f32, 0.5, 1.0] {
+                for preserve in [false, true] {
+                    let mut s = crate::Session::new();
+                    s.execute("file.new", json!({"width": 4, "height": 4, "mode": "cmyk", "depth": depth, "background": "transparent"})).unwrap();
+                    s.edit("seed", |doc, _| {
+                        let surf = doc.layers[0].surface_mut().unwrap();
+                        surf.write_pixel(1, 1, &[initial[0], initial[1], initial[2], initial[3], alpha]);
+                        let mut selection = Surface::new(imagenor_color::PixelFormat::GRAY8);
+                        selection.write_pixel(1, 1, &[0.5]);
+                        doc.selection = Some(selection);
+                        Ok(())
+                    })
+                    .unwrap();
+                    let before = s.active().unwrap().doc.layers[0].surface().unwrap().read_region(Rect::new(1, 1, 2, 2));
+                    s.execute(CMD, json!({"contents": "color", "color": [0.0, 0.0, 0.0], "colorCmyk": inks, "opacity": 50, "preserveTransparency": preserve}))
+                        .unwrap();
+                    let got = s.active().unwrap().doc.layers[0].surface().unwrap().read_region(Rect::new(1, 1, 2, 2));
+                    let coverage = (128.0_f32 / 255.0) * 0.5;
+                    let out_alpha = coverage + before[4] * (1.0 - coverage);
+                    let weight = if preserve { coverage } else { coverage / out_alpha };
+                    let tolerance = if depth == 8 { 0.005 } else { 0.0001 };
+                    for i in 0..4 {
+                        let expected = before[i] * (1.0 - weight) + inks[i] * weight;
+                        // Preserving fully transparent pixels leaves them untouched.
+                        if !preserve || before[4] > 0.0 {
+                            assert!((got[i] - expected).abs() < tolerance, "depth {depth}, alpha {alpha}, preserve {preserve}: {got:?}");
+                        }
+                    }
+                    assert!((got[4] - if preserve { before[4] } else { out_alpha }).abs() < tolerance);
+                    assert!(s.undo());
+                    assert_eq!(s.active().unwrap().doc.layers[0].surface().unwrap().read_region(Rect::new(1, 1, 2, 2)), before);
+                }
+            }
+        }
     }
 
     #[test]
@@ -824,3 +913,11 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "fill_rounding_tests.rs"]
+mod fill_rounding_tests;
+
+#[cfg(test)]
+#[path = "fill_target_rounding_tests.rs"]
+mod fill_target_rounding_tests;

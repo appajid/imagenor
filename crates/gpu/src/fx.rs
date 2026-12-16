@@ -19,7 +19,9 @@
 //!   threads itself;
 //! - each program re-runs only over the damage grown by its own reach, and only for effects
 //!   whose settings changed; an unrelated edit (another layer, an adjustment, the effect's colour
-//!   or opacity) reuses everything.
+//!   or opacity) reuses everything. The exception is a move: when the kept maps move with the
+//!   layer, every program that samples a pattern by document position re-runs over the whole
+//!   region even though its settings are the same.
 
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
@@ -296,6 +298,13 @@ fn offset(angle: f32, distance: f32) -> (f32, f32) {
 }
 
 /// The map program of one enabled effect (`build_maps`), without pattern sources.
+/// The tiles [`group_key`] hashes, for a cache entry to reserve their addresses.
+pub(crate) fn group_pins(layer: &Layer, light: &GlobalLight) -> Vec<std::sync::Weak<Tile>> {
+    let mut pin = Vec::new();
+    group_key(layer, light, &mut |t| pin.push(Arc::downgrade(t)));
+    pin
+}
+
 #[cfg(test)]
 pub(crate) fn program(e: &Effect, light: &GlobalLight, vector_shape: bool) -> MapProgram {
     program_with(e, light, vector_shape, &[], (0.0, 0.0))

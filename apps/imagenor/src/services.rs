@@ -31,7 +31,9 @@ const SVG_EXTS: &[&str] = &["svg", "svgz"];
 /// (`*.[iI][cC][oO]`). Windows and macOS take literal extensions and ignore case already.
 fn open_filter_extensions(extensions: &[&str]) -> Vec<String> {
     let case_sensitive_globs = cfg!(all(unix, not(target_os = "macos")));
-    let class = |c: char| if c.is_ascii_alphabetic() { format!("[{}{}]", c.to_ascii_lowercase(), c.to_ascii_uppercase()) } else { c.to_string() };
+    let class = |c: char| {
+        if c.is_ascii_alphabetic() { format!("[{}{}]", c.to_ascii_lowercase(), c.to_ascii_uppercase()) } else { c.to_string() }
+    };
     extensions.iter().map(|ext| if case_sensitive_globs { ext.chars().map(class).collect() } else { ext.to_string() }).collect()
 }
 
@@ -142,7 +144,9 @@ fn save_filters(suggested: &str) -> Vec<(String, Vec<String>)> {
 /// is part of the name, and the type's extension is added after it.
 #[cfg(any(target_os = "linux", test))]
 pub(crate) fn with_chosen_type(path: &Path, opened_with: Option<&str>, chosen: &[String]) -> PathBuf {
-    let Some(first) = chosen.first() else { return path.to_path_buf() };
+    let Some(first) = chosen.first() else {
+        return path.to_path_buf();
+    };
     let ext = path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase);
     let opened_ext = opened_with.and_then(|n| Path::new(n).extension()).and_then(|e| e.to_str()).map(str::to_ascii_lowercase);
     match ext {
@@ -175,7 +179,9 @@ pub(crate) fn with_chosen_type(path: &Path, opened_with: Option<&str>, chosen: &
 fn dialog_file_name(suggested: &str, adds_extension: bool) -> Option<String> {
     let path = Path::new(suggested);
     let name = path.file_name()?.to_string_lossy().into_owned();
-    let (Some(stem), Some(ext)) = (path.file_stem(), path.extension().and_then(|e| e.to_str())) else { return Some(name) };
+    let (Some(stem), Some(ext)) = (path.file_stem(), path.extension().and_then(|e| e.to_str())) else {
+        return Some(name);
+    };
     let bare = adds_extension && Path::new(stem).extension().is_none() && !ext.is_empty() && ext == ext.to_ascii_lowercase();
     Some(if bare { stem.to_string_lossy().into_owned() } else { name })
 }
@@ -376,11 +382,15 @@ fn same_entry(a: &Path, b: &Path, same_file: impl Fn(&Path, &Path) -> bool) -> b
     if !same_file(a, b) || !same_file(&folder(a), &folder(b)) {
         return false;
     }
-    let (Some(x), Some(y)) = (a.file_name(), b.file_name()) else { return false };
+    let (Some(x), Some(y)) = (a.file_name(), b.file_name()) else {
+        return false;
+    };
     if x == y {
         return true;
     }
-    let Ok(entries) = std::fs::read_dir(folder(a)) else { return false };
+    let Ok(entries) = std::fs::read_dir(folder(a)) else {
+        return false;
+    };
     let listed: Vec<_> = entries.filter_map(|e| e.ok().map(|e| e.file_name())).collect();
     !(listed.iter().any(|n| n == x) && listed.iter().any(|n| n == y))
 }
@@ -448,7 +458,9 @@ fn recovery_services(dir: Option<PathBuf>) -> Services {
             let _ = with_store(&s2, |s| s.discard(id));
         })),
         recover: Some(Box::new(move || {
-            let Some(dir) = recover_dir.as_ref() else { return Vec::new() };
+            let Some(dir) = recover_dir.as_ref() else {
+                return Vec::new();
+            };
             imagenor_format::list_recovery(dir)
                 .into_iter()
                 .map(|e| Recoverable {
@@ -492,7 +504,9 @@ fn image_from_files(paths: &[PathBuf]) -> Option<(u32, u32, Vec<u8>)> {
         // too before reading what may be a large non-image file.
         let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
         match imagenor_codecs::detect(&head)? {
-            imagenor_codecs::Format::Tga if imagenor_codecs::from_extension(ext) != Some(imagenor_codecs::Format::Tga) => return None,
+            imagenor_codecs::Format::Tga if imagenor_codecs::from_extension(ext) != Some(imagenor_codecs::Format::Tga) => {
+                return None;
+            }
             _ => {}
         }
         let img = imagenor_codecs::decode(&std::fs::read(&path).ok()?).ok()?;
@@ -568,6 +582,7 @@ pub fn native(automation: Option<imagenor_automation::AuthorizedWorkspace>) -> S
     let automation_read = automation.clone().map(|workspace| {
         Box::new(move |path: &str| {
             let bytes = workspace.read(path).map_err(|error| error.to_string())?;
+            workspace.activate_document_fonts(path);
             let name = Path::new(path).file_name().and_then(|name| name.to_str()).unwrap_or(path).to_string();
             Ok((name, bytes))
         }) as imagenor_ui_egui::AutomationReadFn
@@ -578,6 +593,7 @@ pub fn native(automation: Option<imagenor_automation::AuthorizedWorkspace>) -> S
     let automation_open_pcraft = automation.clone().map(|workspace| {
         Box::new(move |path: &str| {
             let name = Path::new(path).file_name().and_then(|name| name.to_str()).unwrap_or(path).to_string();
+            workspace.activate_document_fonts(path);
             let opened = crate::crash_guard::guard("Open", || workspace.open_pcraft(path).map_err(|e| e.to_string()))?;
             Ok(opened.map(|doc| (name, doc)))
         }) as imagenor_ui_egui::AutomationOpenPcraftFn
@@ -1410,3 +1426,7 @@ mod tests {
         assert!(set(1, 1, &[0; 4]).unwrap_err().contains("Copy failed"));
     }
 }
+
+#[cfg(test)]
+#[path = "document_fonts_services_tests.rs"]
+mod document_fonts_services_tests;

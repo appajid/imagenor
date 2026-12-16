@@ -100,15 +100,16 @@ mod tests {
         // Point Sample at (3, 3): white.
         click(&mut app, 3.5, 3.5, egui::Modifiers::NONE);
         assert_eq!(fg(&app), [1.0; 4]);
-        // 3 by 3 Average: one black pixel of nine, rounded to 8 bit.
+        // At 100%, 3 by 3 Average reads a 4x4 screen-pixel box: one black of sixteen.
         app.ui.tool_options.eyedropper_size = 3;
         click(&mut app, 3.5, 3.5, egui::Modifiers::NONE);
-        let want = (255.0f32 * 8.0 / 9.0).round() / 255.0;
+        let want = (255.0f32 * 15.0 / 16.0).round() / 255.0;
         assert_eq!(fg(&app), [want, want, want, 1.0]);
-        // 5 by 5 at the corner: clipped to the black 3×3.
+        // At 100%, the 6x6 box clips to 4x4 at the corner: nine black of sixteen.
         app.ui.tool_options.eyedropper_size = 5;
         click(&mut app, 0.5, 0.5, egui::Modifiers::NONE);
-        assert_eq!(fg(&app), [0.0, 0.0, 0.0, 1.0]);
+        let corner = (255.0f32 * 7.0 / 16.0).round() / 255.0;
+        assert_eq!(fg(&app), [corner, corner, corner, 1.0]);
         // ⌥-click sets the background colour, with the same size.
         app.ui.tool_options.eyedropper_size = 3;
         click(&mut app, 3.5, 3.5, egui::Modifiers::ALT);
@@ -122,8 +123,15 @@ mod tests {
         // The dialog eyedroppers (and the Color Picker's) average the same square.
         app.ui.tool_options.eyedropper_size = 5;
         let c = crate::canvas::composite_color(&mut app, 1.0, 1.0).unwrap();
-        let want = (255.0f32 * 7.0 / 16.0).round() / 255.0;
+        let want = (255.0f32 * 16.0 / 25.0).round() / 255.0;
         assert_eq!(c, [want; 3]);
+        // Above 100%, sampling returns to the centered 3x3 box.
+        app.ui.tool = Tool::Eyedropper;
+        app.ui.views[0].zoom = 2.0;
+        app.ui.tool_options.eyedropper_size = 3;
+        click(&mut app, 3.5, 3.5, egui::Modifiers::NONE);
+        let want = (255.0f32 * 8.0 / 9.0).round() / 255.0;
+        assert_eq!(fg(&app), [want, want, want, 1.0]);
     }
 
     #[test]
@@ -195,9 +203,9 @@ mod tests {
         h.get_by_label("Show Sampling Ring").click();
         h.run_steps(3);
         assert!(!h.state().ui.tool_options.eyedropper_ring);
-        // A click at (1, 3) now averages the 5×5 around it: rows 1..6 × cols 0..4 hold 6 black.
+        // At 100%, 5 by 5 reads 6x6: clipped rows 1..7 x cols 0..5 hold six black of thirty.
         click(h.state_mut(), 1.5, 3.5, egui::Modifiers::NONE);
-        let want = (255.0f32 * 14.0 / 20.0).round() / 255.0;
+        let want = (255.0f32 * 24.0 / 30.0).round() / 255.0;
         assert_eq!(fg(h.state()), [want, want, want, 1.0]);
     }
 }

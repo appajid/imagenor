@@ -175,7 +175,7 @@ fn eyedropper_samples(p: &Value, key: &str, area: Rect, px: &[[f32; 4]], bad: &i
 /// Composite RGB (the compositor's output profile for the document) → CIE Lab D50.
 fn lab_transform(s: &Session) -> Result<std::sync::Arc<imagenor_cms::Transform>> {
     let d = s.active().ok_or(EngineError::NoDocument)?;
-    let src = crate::color_cmds::composite_profile(&d.doc);
+    let src = s.color.composite_profile(&d.doc);
     imagenor_cms::cached(&src, imagenor_cms::Builtin::LabD50.profile(), imagenor_cms::TransformOptions::default())
         .map_err(|e| EngineError::Other(format!("colour management: {e}")))
 }
@@ -412,7 +412,7 @@ fn color_range(s: &mut Session, p: &Value) -> Result<Value> {
             // warning shows them: judged on the composite.
             let d = s.active().ok_or(EngineError::NoDocument)?;
             let pv = s.color.proof(d.doc.id);
-            let (m, _) = crate::color_cmds::gamut_mask(&d.doc, &pv.setup, pv.gamut_threshold)?;
+            let (m, _) = s.color.gamut_mask(&d.doc, &pv.setup, pv.gamut_threshold)?;
             (d.doc.bounds(), m.iter().map(|v| f32::from(*v) / 255.0).collect())
         }
         other => {

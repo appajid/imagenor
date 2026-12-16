@@ -234,3 +234,24 @@ fn invalid_explicit_type_targets_leave_the_whole_batch_unchanged() {
         assert_styles(&text(&s, ids[0]), &before);
     }
 }
+
+#[test]
+fn world_ready_composer_command_is_validated_undoable_and_range_local() {
+    use imagenor_doc::text::Composer;
+    let mut s = Session::new();
+    s.execute("file.new", json!({"width":400,"height":300})).unwrap();
+    let id = LayerId(s.execute("type.create", json!({"text":"తెలుగు క్షి\nहिन्दी क्षि", "x":20,"y":60,"size":24})).unwrap()["layer"].as_u64().unwrap());
+    let before = text(&s, id);
+    s.execute("type.setStyle", json!({"layer":id.0,"range":[0,1],"composer":"worldReady"})).unwrap();
+    let changed = text(&s, id);
+    assert_eq!(changed.paragraphs[0].style.composer, Composer::WorldReady);
+    assert_eq!(changed.paragraphs.last().unwrap().style.composer, Composer::SingleLine);
+    s.execute("edit.undo", json!({})).unwrap();
+    assert_styles(&text(&s, id), &before);
+    s.execute("edit.redo", json!({})).unwrap();
+    assert_styles(&text(&s, id), &changed);
+    for invalid in [json!("bad"), json!(null), json!(3), json!({})] {
+        assert!(s.execute("type.setStyle", json!({"layer":id.0,"composer":invalid,"size":10})).is_err());
+        assert_styles(&text(&s, id), &changed);
+    }
+}

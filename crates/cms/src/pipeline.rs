@@ -99,7 +99,9 @@ impl Stage {
                 3
             }
             Stage::XyzToLab => {
-                let l = math::xyz_to_lab_f32([v[0].max(0.0), v[1].max(0.0), v[2].max(0.0)]);
+                // BPC and wide-gamut matrices can produce signed PCS components. CIE's
+                // linear toe handles them; clipping individual XYZ components shifts hue.
+                let l = math::xyz_to_lab_f32([v[0], v[1], v[2]]);
                 v[..3].copy_from_slice(&l);
                 3
             }

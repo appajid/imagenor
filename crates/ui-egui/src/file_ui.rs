@@ -1047,9 +1047,83 @@ fn print_preview_image(l: imagenor_engine::print_cmds::PrintLayout, page: egui::
     egui::Rect::from_min_size(egui::pos2(page.left() + x as f32 * k, page.bottom() - (y + h) as f32 * k), egui::vec2(w as f32 * k, h as f32 * k))
 }
 
-/// Draws the print controls and paper-clipped preview using the engine's shared layout.
-/// Dragging the visible image updates dialog offsets live from a fixed gesture origin;
-/// the position row stays present while centered so switching to manual cannot move the page.
+/// Colour controls share engine parameters; disabled driver-managed values stay remembered.
+fn print_color_controls(ui: &mut egui::Ui, f: &mut Map<String, Value>, doc: &imagenor_doc::Document) {
+    let t = Tokens::get(ui.ctx());
+    ui.add_space(4.0);
+    ui.label(egui::RichText::new(tl!("Color Management")).font(crate::theme::semibold(12.0)).color(t.text));
+    ui.label(tl!("Color Handling"));
+    dropdown_str(
+        ui,
+        "print-color",
+        f,
+        "colorHandling",
+        &[
+            ("printerManages", tl!("Printer Manages Colors")),
+            ("imagenorManages", tl!("Imagenor Manages Colors")),
+            ("noColorManagement", tl!("No Color Management")),
+        ],
+        240.0,
+    );
+    let handling = s(f, "colorHandling", "");
+    let managed = handling == "imagenorManages";
+    if handling != "noColorManagement" {
+        ui.label(format!("Document Profile: {}", crate::chrome_ui::profile_name(doc)));
+        ui.add_enabled_ui(managed, |ui| {
+            // Photoshop's Printer Profile menu: the built-ins, then every installed printer
+            // (output class) profile by its description.
+            let installed: Vec<_> = imagenor_engine::installed_profiles::installed()
+                .into_iter()
+                .filter(|p| p.is_destination() && p.class == imagenor_cms::ProfileClass::Output)
+                .collect();
+            let mut profiles: Vec<(&str, &str)> = vec![
+                ("coated-cmyk", tl!("Coated CMYK")),
+                ("srgb", "sRGB IEC61966-2.1"),
+                ("adobe-rgb-compat", tl!("Adobe RGB (1998) compatible")),
+                ("display-p3", tl!("Display P3")),
+                ("gray-gamma-2.2", tl!("Gray Gamma 2.2")),
+            ];
+            profiles.extend(installed.iter().map(|p| (p.path.as_str(), p.description.as_str())));
+            // A remembered profile that is no longer installed still shows, by its file name.
+            let cur = s(f, "printerProfile", "coated-cmyk");
+            let stem = std::path::Path::new(&cur).file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            if !profiles.iter().any(|(v, _)| *v == cur) {
+                profiles.push((cur.as_str(), stem.as_str()));
+            }
+            ui.label(tl!("Printer Profile"));
+            dropdown_str(ui, "print-profile", f, "printerProfile", &profiles, 240.0);
+            ui.label(tl!("Rendering Intent"));
+            ui.horizontal(|ui| {
+                dropdown_str(
+                    ui,
+                    "print-intent",
+                    f,
+                    "intent",
+                    &[
+                        ("perceptual", tl!("Perceptual")),
+                        ("relative", tl!("Relative Colorimetric")),
+                        ("saturation", tl!("Saturation")),
+                        ("absolute", tl!("Absolute Colorimetric")),
+                    ],
+                    170.0,
+                );
+                if managed {
+                    check(ui, f, "bpc", tl!("Black Point Compensation"), true);
+                } else {
+                    let mut unchecked = false;
+                    ui.checkbox(&mut unchecked, tl!("Black Point Compensation"));
+                }
+            });
+        });
+        let message = if managed {
+            tl!("Remember to turn off the printer's own colour management in Print Settings…")
+        } else {
+            tl!("Remember to turn on the printer's colour management in Print Settings…")
+        };
+        ui.label(egui::RichText::new(message).color(t.warning).size(11.0));
+    }
+}
+
 fn print_body(app: &mut ImagenorApp, ui: &mut egui::Ui, f: &mut Map<String, Value>, id: u64) {
     let t = Tokens::get(ui.ctx());
     let Some(doc) = app.session.active().map(|d| d.doc.clone()) else { return };
@@ -1232,63 +1306,7 @@ fn print_body(app: &mut ImagenorApp, ui: &mut egui::Ui, f: &mut Map<String, Valu
                 number(ui, f, "copies", tl!("Copies"), 1.0..=999.0, "", 1.0);
                 print_paper_controls(ui, f);
             }
-            head(ui, tl!("Color Management"));
-            dropdown_str(
-                ui,
-                "print-color",
-                f,
-                "colorHandling",
-                &[
-                    ("printerManages", tl!("Printer Manages Colors")),
-                    ("imagenorManages", tl!("Imagenor Manages Colors")),
-                    ("noColorManagement", tl!("No Color Management")),
-                ],
-                240.0,
-            );
-            if s(f, "colorHandling", "") == "imagenorManages" {
-                // Photoshop's Printer Profile menu: the built-ins, then every installed printer
-                // (output class) profile by its description.
-                let installed: Vec<_> = imagenor_engine::installed_profiles::installed()
-                    .into_iter()
-                    .filter(|p| p.is_destination() && p.class == imagenor_cms::ProfileClass::Output)
-                    .collect();
-                let mut profiles: Vec<(&str, &str)> = vec![
-                    ("coated-cmyk", tl!("Coated CMYK")),
-                    ("srgb", "sRGB IEC61966-2.1"),
-                    ("adobe-rgb-compat", tl!("Adobe RGB (1998) compatible")),
-                    ("display-p3", tl!("Display P3")),
-                    ("gray-gamma-2.2", tl!("Gray Gamma 2.2")),
-                ];
-                profiles.extend(installed.iter().map(|p| (p.path.as_str(), p.description.as_str())));
-                // A remembered profile that is no longer installed still shows, by its file name.
-                let cur = s(f, "printerProfile", "coated-cmyk");
-                let stem = std::path::Path::new(&cur).file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                if !profiles.iter().any(|(v, _)| *v == cur) {
-                    profiles.push((cur.as_str(), stem.as_str()));
-                }
-                dropdown_str(ui, "print-profile", f, "printerProfile", &profiles, 240.0);
-                ui.horizontal(|ui| {
-                    dropdown_str(
-                        ui,
-                        "print-intent",
-                        f,
-                        "intent",
-                        &[
-                            ("perceptual", tl!("Perceptual")),
-                            ("relative", tl!("Relative Colorimetric")),
-                            ("saturation", tl!("Saturation")),
-                            ("absolute", tl!("Absolute Colorimetric")),
-                        ],
-                        170.0,
-                    );
-                    check(ui, f, "bpc", tl!("Black Point Compensation"), true);
-                });
-                if printers.is_some() {
-                    ui.label(
-                        egui::RichText::new(tl!("Remember to turn off the printer's own colour management in Print Settings…")).color(t.warning).size(11.0),
-                    );
-                }
-            }
+            print_color_controls(ui, f, &doc);
             head(ui, tl!("Position and Size"));
             dropdown_str(ui, "print-units", f, "units", &[("cm", tl!("Centimeters")), ("mm", tl!("Millimeters")), ("in", tl!("Inches"))], 130.0);
             let units = s(f, "units", "cm");
@@ -2209,5 +2227,50 @@ mod web_clock_tests {
         assert_eq!(advance_preview(usize::MAX, 0, f32::NAN, 0.0, 1.0), (0, 1.0));
         assert_eq!(advance_preview(usize::MAX - 2, usize::MAX, 2.0, 0.0, 1.0), (0, 1.0));
         assert_eq!(advance_preview(2, 3, 2.0, 10.0, 9.0), (2, 9.0));
+    }
+}
+
+#[cfg(test)]
+mod print_color_backport_tests {
+    use super::*;
+    use imagenor_doc::{ColorMode, Document, SampleType, Size};
+
+    #[test]
+    fn print_color_controls_preserve_engine_fields_in_all_modes() {
+        let doc = Document::with_background("Print", Size::new(8, 8), ColorMode::Rgb, SampleType::U8, imagenor_color::Color::rgba(1.0, 1.0, 1.0, 1.0));
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx);
+        for mode in ["printerManages", "imagenorManages", "noColorManagement"] {
+            let mut fields = json!({"colorHandling":mode,"printerProfile":"display-p3","intent":"absolute","bpc":true}).as_object().unwrap().clone();
+            let before = fields.clone();
+            let output = ctx.run_ui(Default::default(), |ui| print_color_controls(ui, &mut fields, &doc));
+            assert_eq!(fields, before, "disabled printer controls must retain remembered settings");
+            fn collect(shape: &egui::Shape, text: &mut String) {
+                match shape {
+                    egui::Shape::Text(t) => {
+                        text.push_str(&t.galley.job.text);
+                        text.push('\n');
+                    }
+                    egui::Shape::Vec(v) => {
+                        for s in v {
+                            collect(s, text);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let mut text = String::new();
+            for shape in output.shapes {
+                collect(&shape.shape, &mut text);
+            }
+            assert_eq!(text.contains("Document Profile"), mode != "noColorManagement", "{text}");
+            assert_eq!(text.contains("Rendering Intent"), mode != "noColorManagement", "{text}");
+            if mode == "printerManages" {
+                assert!(text.contains("turn on"), "{text}");
+            }
+            if mode == "imagenorManages" {
+                assert!(text.contains("turn off"), "{text}");
+            }
+        }
     }
 }

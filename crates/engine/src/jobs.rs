@@ -501,6 +501,7 @@ pub fn import_options(prefs: &crate::prefs::Preferences) -> imagenor_io::ImportO
     imagenor_io::ImportOptions {
         max_group_depth: prefs.file_handling.rasterize_svg_groups_deeper_than as usize,
         demosaic: prefs.raw_defaults.demosaic.method(),
+        ..Default::default()
     }
 }
 
@@ -553,9 +554,12 @@ impl Session {
             false,
             move |ctx| {
                 ctx.progress(0.0, "Reading");
-                let bytes = match source {
-                    OpenSource::Bytes(b) => b,
-                    OpenSource::Path(p) => Arc::new(read_path(&p)?),
+                let (bytes, document_fonts) = match source {
+                    OpenSource::Bytes(b) => (b, Vec::new()),
+                    OpenSource::Path(p) => {
+                        let fonts = crate::document_fonts::activate(std::path::Path::new(&p));
+                        (Arc::new(read_path(&p)?), fonts)
+                    }
                 };
                 ctx.check()?;
                 ctx.progress(0.02, "Decoding");
@@ -575,9 +579,9 @@ impl Session {
                     let _ = imagenor_text::shared();
                     ctx.check()?;
                 }
-                Ok(imported)
+                Ok((imported, document_fonts))
             },
-            move |s, (mut r, damaged): (imagenor_io::ImportResult, bool)| {
+            move |s, ((mut r, damaged), document_fonts): ((imagenor_io::ImportResult, bool), Vec<String>)| {
                 // File Handling's ACEScg option, before the colour prompt looks at the profile.
                 crate::file_cmds::tag_exr_colorspace(s, &name_a, &mut r.document);
                 crate::file_cmds::raw_defaults(s, &r.warnings, &mut r.document);
@@ -588,7 +592,9 @@ impl Session {
                 let question = s.color.open_question(&r.document).filter(|_| !raw);
                 if damaged || question.is_some() {
                     let held = s.hold_open(r.document, r.source_read_only);
-                    return Ok(json!({"held": held, "name": name_a, "warnings": r.warnings, "color": question, "damaged": damaged}));
+                    return Ok(
+                        json!({"held": held, "name": name_a, "warnings": r.warnings, "color": question, "damaged": damaged, "documentFonts":document_fonts}),
+                    );
                 }
                 let (index, color) = s.open_document(r.document, None);
                 // Persisted IDs can collide: report the identity the session actually admitted.
@@ -596,7 +602,7 @@ impl Session {
                 if let Some(st) = s.active_mut() {
                     st.source_read_only = r.source_read_only;
                 }
-                Ok(json!({"document": index, "docId": id.0, "name": name_a, "warnings": r.warnings, "color": color}))
+                Ok(json!({"document": index, "docId": id.0, "name": name_a, "warnings": r.warnings, "color": color, "documentFonts":document_fonts}))
             },
         )
     }
@@ -670,7 +676,9 @@ impl Session {
             self.finish_job(job, r);
         }
         match self.jobs.recent.iter().rev().find(|j| j.id == id) {
-            Some(j) if j.state == "done" => Ok(j.result.clone().unwrap_or(Value::Null)),
+            Some(j) if j.state == "done" || (j.state == "cancelled" && j.command == crate::file_cmds::RAW_SAVE_IMAGES && j.result.is_some()) => {
+                Ok(j.result.clone().unwrap_or(Value::Null))
+            }
             Some(j) if j.state == "cancelled" => Err(EngineError::Cancelled),
             Some(j) => Err(EngineError::Other(j.error.clone().unwrap_or_else(|| "the job failed".into()))),
             None => Err(EngineError::Other(format!("no job {}", id.0))),
@@ -678,13 +686,23 @@ impl Session {
     }
 
     /// Cancel job `id`: it stops at its next check, its result is discarded and the document
-    /// stays unchanged. The document is unlocked at once. False if no such job is running.
+    /// stays unchanged. The document is unlocked at once. RAW Save Images instead stops its
+    /// worker and retains the completed-file report. False if no such job is running.
     pub fn cancel_job(&mut self, id: JobId) -> bool {
-        let Some(i) = self.jobs.running.iter().position(|r| r.id == id) else { return false };
+        let Some(i) = self.jobs.running.iter().position(|r| r.id == id) else {
+            return false;
+        };
         // A print worker can already have handed the job to the OS. Discarding its result
         // would falsely report cancellation; removal belongs to the system print queue.
         if matches!(self.jobs.running[i].command.as_str(), "file.print" | "file.printOneCopy") {
             return false;
+        }
+        if self.jobs.running[i].command == crate::file_cmds::RAW_SAVE_IMAGES {
+            if self.jobs.running[i].ctx.cancelled() {
+                return false;
+            }
+            self.jobs.running[i].ctx.cancel();
+            return true;
         }
         let job = self.jobs.running.remove(i);
         job.ctx.cancel();
@@ -790,6 +808,7 @@ impl Session {
         }
         crate::param_check::check(spec, &params)?;
         crate::filters::validate_params(id, &params)?;
+        crate::color_cmds::check_export_working_profile(self, id, &params)?;
         // A floating selection drops before any other command (Undo puts it back instead).
         if let Some(v) = crate::float_cmds::before_command(self, id)? {
             return Ok(Started::Done(v));
@@ -816,6 +835,7 @@ impl Session {
             None
         };
         let expand_new_fx = crate::commands::layer_panel_option(self, "expandNewEffects", true);
+        self.type_note = None;
         self.coalesce_request = params.get("coalesce").and_then(Value::as_str).map(str::to_string);
         self.color_restrict = crate::channel_cmds::color_restriction(self, id, &run_params);
         self.jobs.spawn = background;
@@ -881,8 +901,12 @@ impl Session {
     /// stroke on a layer with a Gradient Overlay reports the stroke, but the gradient is laid out
     /// again over the whole grown layer (#4053). `before` is the active document before.
     fn add_relayout_damage(&mut self, before: &Arc<Document>) {
-        let Some(st) = self.active_mut().filter(|st| st.doc.id == before.id && !Arc::ptr_eq(&st.doc, before)) else { return };
-        let Some(d) = st.last_damage.filter(|d| !d.is_empty()) else { return };
+        let Some(st) = self.active_mut().filter(|st| st.doc.id == before.id && !Arc::ptr_eq(&st.doc, before)) else {
+            return;
+        };
+        let Some(d) = st.last_damage.filter(|d| !d.is_empty()) else {
+            return;
+        };
         let extra = imagenor_compose::relayout_damage(before, &st.doc);
         if !extra.is_empty() {
             st.last_damage = Some(d.union(&extra));
@@ -917,11 +941,16 @@ impl Session {
         crate::automate_cmds::after_command(self, id);
         self.sync_preset_store();
         if !journal {
+            crate::type_edit_steps::attach_entry(self, None);
             return;
         }
         if let Some(from) = nested_from.filter(|_| crate::actions_cmds::replayable(id)) {
+            if from < self.journal.len() {
+                crate::type_edit_steps::forget(self);
+            }
             self.journal.truncate(from);
         }
+        let mut type_entry = None;
         if !crate::brush_cmds::coalesce_journal(self, id, &params) {
             let params = match id {
                 _ if self.actions.recording.is_none() => params,
@@ -930,7 +959,9 @@ impl Session {
                 _ => crate::layer_multi_cmds::recorded_step(self, id, params, pre_selected),
             };
             self.journal.push((id.to_string(), params));
+            type_entry = self.journal.len().checked_sub(1);
         }
+        crate::type_edit_steps::attach_entry(self, type_entry);
     }
 
     /// Apply (or report the failure of) a job whose worker has delivered `r`.
@@ -939,9 +970,18 @@ impl Session {
         let outcome = match r {
             Err(EngineError::Cancelled) => JobOutcome::Cancelled,
             Err(e) => JobOutcome::Failed(e.to_string()),
-            Ok(_) if job.ctx.cancelled() => JobOutcome::Cancelled,
+            Ok(_) if job.ctx.cancelled() && job.command != crate::file_cmds::RAW_SAVE_IMAGES => JobOutcome::Cancelled,
             Ok(payload) => match self.apply_job(&job, apply, payload) {
-                Ok(v) => JobOutcome::Done(v),
+                Ok(mut v) => {
+                    if job.command == crate::file_cmds::RAW_SAVE_IMAGES
+                        && job.ctx.cancelled()
+                        && let Some(result) = v.as_object_mut()
+                    {
+                        result.insert("stopped".into(), true.into());
+                        result.insert("cancelled".into(), true.into());
+                    }
+                    JobOutcome::Done(v)
+                }
                 Err(EngineError::Cancelled) => JobOutcome::Cancelled,
                 Err(e) => JobOutcome::Failed(e.to_string()),
             },
@@ -984,6 +1024,7 @@ impl Session {
             }),
             _ => None,
         };
+        self.type_note = None;
         self.coalesce_request = coalesce.clone();
         self.color_restrict = *color_restrict;
         // Apply-time hooks can dispatch commands too. Keep the same single-step recording
@@ -1028,6 +1069,9 @@ impl Session {
 
     fn end_job(&mut self, job: &Running, outcome: JobOutcome) {
         let (state, result, error) = match &outcome {
+            JobOutcome::Done(v) if job.command == crate::file_cmds::RAW_SAVE_IMAGES && v.get("stopped").and_then(Value::as_bool) == Some(true) => {
+                ("cancelled", Some(v.clone()), None)
+            }
             JobOutcome::Done(v) => ("done", Some(v.clone()), None),
             JobOutcome::Failed(e) => ("failed", None, Some(e.clone())),
             JobOutcome::Cancelled => ("cancelled", None, None),

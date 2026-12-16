@@ -165,9 +165,13 @@ pub fn unreadable_reason(key: &[u8; 4], data: &[u8]) -> Option<String> {
 /// (modern brightness/contrast parameters). Levels/Curves store the
 /// composite record first, then one per document channel (see [`Channels`]).
 pub fn parse(key: &[u8; 4], data: &[u8], cged: Option<&[u8]>, channels: Channels) -> Adjustment {
-    // A CMYK Channel Mixer (any record using the fourth, black, source) has no RGB meaning:
-    // keep it raw. Mixers written by `write` leave that source at 0 and map in every mode.
-    if key == b"mixr" && matches!(channels, Channels::Cmyk | Channels::Other) && (0..).map_while(|r| bei16(data, 4 + r * 10 + 6)).any(|k| k != 0) {
+    // A CMYK document's mixer has Photoshop's four ink outputs.
+    if key == b"mixr" && channels == Channels::Cmyk {
+        return parse_cmyk_mixer(data).unwrap_or_else(|| unsupported(key, data));
+    }
+    // In other modes a mixer using the fourth (black) source has no RGB meaning: keep it raw.
+    // Mixers written by `write` from RGB outputs leave that source at 0.
+    if key == b"mixr" && channels != Channels::Cmyk && (0..).map_while(|r| bei16(data, 4 + r * 10 + 6)).any(|k| k != 0) {
         return unsupported(key, data);
     }
     let mut a = parse_any(key, data, cged);
@@ -605,7 +609,37 @@ fn parse_channel_mixer(d: &[u8]) -> Option<Adjustment> {
     let first = rec(0)?;
     // A monochrome block may carry only the gray record.
     let (g, b) = if monochrome { (rec(1).unwrap_or([0.0; 4]), rec(2).unwrap_or([0.0; 4])) } else { (rec(1)?, rec(2)?) };
-    Some(Adjustment::ChannelMixer { matrix: [first, g, b], monochrome })
+    Some(Adjustment::ChannelMixer { matrix: [first, g, b], monochrome, cmyk: None })
+}
+
+/// `mixr` in a CMYK document: the same layout with four output records (cyan, magenta,
+/// yellow, black), each using all four sources (cyan, magenta, yellow, black) and the constant,
+/// on ink amounts. Photoshop writes exactly these four records (photoshop corpus cmyk8 and
+/// cmyk16 channel-mixer.psd: a 44-byte block whose black record is all zeros, and whose merged
+/// image has no black ink). A monochrome block may carry only its first record (the mix the
+/// black ink gets); no Photoshop sample of one exists yet, and an unedited one is saved back as
+/// it was read.
+fn parse_cmyk_mixer(d: &[u8]) -> Option<Adjustment> {
+    if be16(d, 0)? != 1 {
+        return None;
+    }
+    let monochrome = be16(d, 2)? != 0;
+    let rec = |r: usize| -> Option<[f32; 5]> {
+        let at = 4 + r * 10;
+        let v = |k: usize| bei16(d, at + k * 2).map(|x| f32::from(x).clamp(-200.0, 200.0) / 100.0);
+        Some([v(0)?, v(1)?, v(2)?, v(3)?, v(4)?])
+    };
+    let identity = imagenor_doc::adjust::CMYK_MIXER_IDENTITY;
+    let mut rows = identity;
+    for (r, row) in rows.iter_mut().enumerate() {
+        *row = match rec(r) {
+            Some(v) => v,
+            None if monochrome && r > 0 => identity[r],
+            None => return None,
+        };
+    }
+    let matrix = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]];
+    Some(Adjustment::ChannelMixer { matrix, monochrome, cmyk: Some(rows) })
 }
 
 fn put16(v: &mut Vec<u8>, x: u16) {
@@ -624,6 +658,44 @@ fn levels_write(v: &mut Vec<u8>, c: &LevelsChannel) {
     put16(v, q255(c.out_black));
     put16(v, q255(c.out_white));
     put16(v, (c.gamma * 100.0).round().clamp(1.0, 999.0) as u16);
+}
+
+/// The Channel Mixer `adj` reshaped for a document whose `mixr` records are `channels`, or None
+/// when it already has that shape (or is not a mixer). A PSD stores no output shape: a CMYK
+/// document reads four ink records and every other mode three RGB records, so a mixer of the
+/// other shape could not be read back as it is. An RGB mixer in a CMYK document becomes ink
+/// outputs (cyan from the red row, magenta from green, yellow from blue, sources red, green,
+/// blue as cyan, magenta, yellow) with black passed through; a CMYK mixer elsewhere keeps its
+/// cyan, magenta and yellow rows as red, green and blue without the black source. A CMYK mixer
+/// mixes ink amounts and an RGB one light (ink = 1 - light, ignoring black), so each row keeps
+/// its sources and its constant becomes `complement_constant`. Either is an approximation, so
+/// the caller warns.
+pub fn mixer_for(adj: &Adjustment, channels: Channels) -> Option<Adjustment> {
+    let Adjustment::ChannelMixer { matrix, monochrome, cmyk } = adj else { return None };
+    match (cmyk, channels == Channels::Cmyk) {
+        (None, true) => {
+            let mut rows = imagenor_doc::adjust::CMYK_MIXER_IDENTITY;
+            for (row, m) in rows.iter_mut().zip(matrix) {
+                *row = [m[0], m[1], m[2], 0.0, complement_constant(m[0], m[1], m[2], m[3])];
+            }
+            let matrix = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]];
+            Some(Adjustment::ChannelMixer { matrix, monochrome: *monochrome, cmyk: Some(rows) })
+        }
+        (Some(rows), false) => {
+            let matrix = std::array::from_fn(|i| rows.get(i).map_or([0.0; 4], |r| [r[0], r[1], r[2], complement_constant(r[0], r[1], r[2], r[4])]));
+            Some(Adjustment::ChannelMixer { matrix, monochrome: *monochrome, cmyk: None })
+        }
+        _ => None,
+    }
+}
+
+/// The constant of a mixer row with sources `a`, `b`, `c` and constant `k` once it mixes the
+/// complements of its inputs and output (ink for light, or light for ink): 1 - a - b - c - k,
+/// since 1 - (a(1 - x) + b(1 - y) + c(1 - z) + k) = ax + by + cz + (1 - a - b - c - k). It is
+/// rounded to the whole percent a `mixr` record stores and kept to its -200..200 %, so the saved
+/// block reads back the same.
+fn complement_constant(a: f32, b: f32, c: f32, k: f32) -> f32 {
+    ((1.0 - a - b - c - k) * 100.0).round().clamp(-200.0, 200.0) / 100.0
 }
 
 /// Serializes an adjustment into its PSD blocks: `(key, data)` pairs
@@ -815,7 +887,8 @@ pub fn write(adj: &Adjustment) -> Vec<([u8; 4], Vec<u8>)> {
             v.extend_from_slice(&[0, 0, 0]);
             return vec![(*b"phfl", v)];
         }
-        Adjustment::ChannelMixer { matrix, monochrome } => {
+        Adjustment::ChannelMixer { cmyk: Some(rows), monochrome, .. } => return vec![(*b"mixr", channel_mixer_cmyk(rows, *monochrome))],
+        Adjustment::ChannelMixer { matrix, monochrome, cmyk: None } => {
             put16(&mut v, 1);
             put16(&mut v, u16::from(*monochrome));
             // Red, green, blue, then the gray record (the first row, which monochrome uses).
@@ -838,6 +911,17 @@ pub fn write(adj: &Adjustment) -> Vec<([u8; 4], Vec<u8>)> {
     }
     // Only an `Unsupported` block whose key is not four bytes has no encoding.
     Vec::new()
+}
+
+/// Four native ink output records, plus the version and monochrome words.
+fn channel_mixer_cmyk(rows: &[[f32; 5]; 4], monochrome: bool) -> Vec<u8> {
+    let mut v = vec![0, 1, 0, u8::from(monochrome)];
+    for row in rows {
+        for x in row {
+            v.extend_from_slice(&clamp_i16((x * 100.0).clamp(-200.0, 200.0)).to_be_bytes());
+        }
+    }
+    v
 }
 
 #[cfg(test)]
@@ -1065,8 +1149,8 @@ mod tests {
         let q = |v: u16| f32::from(v) / 65535.0;
         rt(Adjustment::PhotoFilter { color: [q(60000), q(30000), q(0)], density: 0.25, preserve_luminosity: true });
         rt(Adjustment::PhotoFilter { color: [q(0), q(40000), q(65535)], density: 1.0, preserve_luminosity: false });
-        rt(Adjustment::ChannelMixer { matrix: [[0.5, 0.3, 0.2, 0.0], [0.1, 0.8, 0.1, 0.05], [0.0, 0.2, 0.9, -0.05]], monochrome: false });
-        rt(Adjustment::ChannelMixer { matrix: [[0.4, 0.4, 0.2, 0.1], [0.0, 1.0, 0.0, 0.0], [-2.0, 0.0, 2.0, 0.0]], monochrome: true });
+        rt(Adjustment::ChannelMixer { matrix: [[0.5, 0.3, 0.2, 0.0], [0.1, 0.8, 0.1, 0.05], [0.0, 0.2, 0.9, -0.05]], monochrome: false, cmyk: None });
+        rt(Adjustment::ChannelMixer { matrix: [[0.4, 0.4, 0.2, 0.1], [0.0, 1.0, 0.0, 0.0], [-2.0, 0.0, 2.0, 0.0]], monochrome: true, cmyk: None });
         let id = imagenor_cms::lutfile::LutFile::identity(5);
         rt(Adjustment::ColorLookup { name: "Look.cube".into(), lut: Some(std::sync::Arc::new(id.data)), size: 5, tetrahedral: false, dither: true });
     }
@@ -1180,15 +1264,16 @@ mod tests {
         assert!(matches!(parse(b"vibA", &[0, 0, 0, 15, 0], None, Channels::Rgb), Adjustment::Unsupported { .. }));
         assert!(matches!(parse(b"blwh", &[], None, Channels::Rgb), Adjustment::Unsupported { .. }));
         assert!(matches!(parse(b"mixr", &[0, 2, 0, 0], None, Channels::Rgb), Adjustment::Unsupported { .. }));
-        // A CMYK mixer (black source used) stays raw in CMYK documents; our own RGB layout maps.
+        // CMYK documents read all four ink records; other modes reject a used black source.
         let mut cmyk = i16s(&[1, 0]);
         for r in 0..4 {
             cmyk.extend(i16s(&std::array::from_fn::<i16, 5, _>(|k| if k == r { 100 } else { 0 })));
         }
-        assert!(matches!(parse(b"mixr", &cmyk, None, Channels::Cmyk), Adjustment::Unsupported { .. }));
+        assert!(matches!(parse(b"mixr", &cmyk, None, Channels::Cmyk), Adjustment::ChannelMixer { cmyk: Some(_), .. }));
         assert!(matches!(parse(b"mixr", &cmyk, None, Channels::Other), Adjustment::Unsupported { .. }));
-        let ours = write(&Adjustment::ChannelMixer { matrix: [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]], monochrome: false });
-        assert!(matches!(parse(b"mixr", &ours[0].1, None, Channels::Cmyk), Adjustment::ChannelMixer { .. }));
+        let ours =
+            write(&Adjustment::ChannelMixer { matrix: [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]], monochrome: false, cmyk: None });
+        assert!(matches!(parse(b"mixr", &ours[0].1, None, Channels::Cmyk), Adjustment::ChannelMixer { cmyk: Some(_), .. }));
         assert!(matches!(parse(b"mixr", &ours[0].1, None, Channels::Other), Adjustment::ChannelMixer { .. }));
         assert!(matches!(parse(b"mixr", &[0, 1, 0, 0, 0, 100], None, Channels::Rgb), Adjustment::Unsupported { .. }));
         // Photo Filter: unknown version, HSB colour space, out-of-range version-3 XYZ, truncated.
@@ -1332,7 +1417,7 @@ mod tests {
         let mut d = i16s(&[1, 0]);
         d.extend(i16s(&[100, 0, 0, 0, 20, 50, 50, 0, 0, 0, 0, -50, 150, 0, -10]));
         let a = parse(b"mixr", &d, None, Channels::Rgb);
-        assert_eq!(a, Adjustment::ChannelMixer { matrix: [[1.0, 0.0, 0.0, 0.2], [0.5, 0.5, 0.0, 0.0], [0.0, -0.5, 1.5, -0.1]], monochrome: false });
+        assert_eq!(a, Adjustment::ChannelMixer { matrix: [[1.0, 0.0, 0.0, 0.2], [0.5, 0.5, 0.0, 0.0], [0.0, -0.5, 1.5, -0.1]], monochrome: false, cmyk: None });
         // Written with the trailing gray record (a copy of the first row).
         let w = write(&a);
         assert_eq!(w[0].1[..d.len()], d[..]);
@@ -1340,8 +1425,77 @@ mod tests {
         // Monochrome with only the gray record: 30/59/11.
         let mut m = i16s(&[1, 1]);
         m.extend(i16s(&[30, 59, 11, 0, 0]));
-        let Adjustment::ChannelMixer { matrix, monochrome: true } = parse(b"mixr", &m, None, Channels::Rgb) else { panic!() };
+        let Adjustment::ChannelMixer { matrix, monochrome: true, .. } = parse(b"mixr", &m, None, Channels::Rgb) else { panic!() };
         assert_eq!(matrix[0], [0.3, 0.59, 0.11, 0.0]);
+    }
+
+    /// CMYK `mixr` blocks hold four ink records (cyan, magenta, yellow, black), each C, M, Y, K and
+    /// constant, and are written back in Photoshop's own 44-byte layout (photoshop corpus cmyk8 and
+    /// cmyk16 channel-mixer.psd), monochrome or not.
+    #[test]
+    fn cmyk_channel_mixer_blocks_round_trip_with_four_ink_outputs() {
+        // Cyan = 100 % C + 20 % K - 10 % const; magenta = 50 % M + 50 % Y; yellow = 100 % Y;
+        // black = 30 % C + 30 % M + 30 % Y + 100 % K.
+        let rows = [[1.0, 0.0, 0.0, 0.2, -0.1], [0.0, 0.5, 0.5, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0, 0.0], [0.3, 0.3, 0.3, 1.0, 0.0]];
+        let mut d = i16s(&[1, 0]);
+        d.extend(i16s(&[100, 0, 0, 20, -10, 0, 50, 50, 0, 0, 0, 0, 100, 0, 0, 30, 30, 30, 100, 0]));
+        let a = parse(b"mixr", &d, None, Channels::Cmyk);
+        let Adjustment::ChannelMixer { cmyk: Some(got), monochrome: false, .. } = &a else { panic!("{a:?}") };
+        assert_eq!(*got, rows);
+        // Written as the same four ink records, and read back.
+        let w = write(&a);
+        assert_eq!(w[0].0, *b"mixr");
+        assert_eq!(w[0].1, d);
+        assert_eq!(parse(b"mixr", &w[0].1, None, Channels::Cmyk), a);
+        // Photoshop's block (photoshop corpus cmyk8 channel-mixer.psd, set to cyan 80/30/-10,
+        // magenta 10/90/0 +5, yellow 0/20/70 and no black record): read as four ink rows, the black
+        // one empty (the file's merged image has no black ink), and written back byte for byte.
+        let mut ps = i16s(&[1, 0]);
+        ps.extend(i16s(&[80, 30, -10, 0, 0, 10, 90, 0, 0, 5, 0, 20, 70, 0, 0, 0, 0, 0, 0, 0]));
+        assert_eq!(ps.len(), 44);
+        let a = parse(b"mixr", &ps, None, Channels::Cmyk);
+        let Adjustment::ChannelMixer { cmyk: Some(got), monochrome: false, .. } = &a else { panic!("{a:?}") };
+        assert_eq!(*got, [[0.8, 0.3, -0.1, 0.0, 0.0], [0.1, 0.9, 0.0, 0.0, 0.05], [0.0, 0.2, 0.7, 0.0, 0.0], [0.0; 5]]);
+        assert_eq!(write(&a)[0].1, ps);
+        for mono in [false, true] {
+            let m = Adjustment::ChannelMixer {
+                matrix: [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]],
+                monochrome: mono,
+                cmyk: Some([[0.3, 0.3, 0.3, 1.0, 0.05], [0.0, 1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0, 0.0], [-2.0, 0.0, 0.0, 2.0, 0.0]]),
+            };
+            let b = write(&m);
+            assert_eq!(parse(&b[0].0, &b[0].1, None, Channels::Cmyk), m, "monochrome {mono}");
+        }
+    }
+
+    /// A mixer whose outputs don't match the document's mode is reshaped to the mode's own before it
+    /// is written, so the reopened `mixr` block reads back as what was saved (no black output
+    /// borrowed from the gray record, no CMYK block kept raw in an RGB file).
+    #[test]
+    fn channel_mixers_are_reshaped_to_the_document_mode() {
+        let rgb = Adjustment::ChannelMixer { matrix: [[0.0, 1.0, 0.0, 0.1], [1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 1.0, -0.2]], monochrome: false, cmyk: None };
+        let Some(ink) = mixer_for(&rgb, Channels::Cmyk) else { panic!("an RGB mixer in CMYK is reshaped") };
+        let Adjustment::ChannelMixer { cmyk: Some(rows), .. } = &ink else { panic!("{ink:?}") };
+        // Ink = 1 - light, so each constant becomes 1 - sources - constant.
+        assert_eq!(*rows, [[0.0, 1.0, 0.0, 0.0, -0.1], [1.0, 0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0, 0.2], [0.0, 0.0, 0.0, 1.0, 0.0]]);
+        let b = write(&ink);
+        assert_eq!(parse(&b[0].0, &b[0].1, None, Channels::Cmyk), ink);
+        let cmyk = Adjustment::ChannelMixer {
+            matrix: [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]],
+            monochrome: true,
+            cmyk: Some([[0.3, 0.3, 0.2, 1.0, 0.05], [0.0, 1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0, 0.0]]),
+        };
+        let Some(screen) = mixer_for(&cmyk, Channels::Rgb) else { panic!("a CMYK mixer in RGB is reshaped") };
+        assert_eq!(
+            screen,
+            Adjustment::ChannelMixer { matrix: [[0.3, 0.3, 0.2, 0.15], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]], monochrome: true, cmyk: None }
+        );
+        let b = write(&screen);
+        assert_eq!(parse(&b[0].0, &b[0].1, None, Channels::Rgb), screen);
+        // Matching shapes and other adjustments are left alone.
+        assert_eq!(mixer_for(&rgb, Channels::Rgb), None);
+        assert_eq!(mixer_for(&cmyk, Channels::Cmyk), None);
+        assert_eq!(mixer_for(&Adjustment::Invert, Channels::Cmyk), None);
     }
 
     fn vdesc(d: Descriptor) -> Vec<u8> {

@@ -21,6 +21,13 @@ pub fn sample_for_depth(depth: u16) -> SampleType {
     }
 }
 
+/// Complement complete native-endian samples, leaving a partial tail untouched.
+pub(crate) fn invert_plane(bytes: &mut [u8], sample: SampleType) {
+    for part in bytes.chunks_exact_mut(sample.bytes().max(1)) {
+        invert_sample(part, sample);
+    }
+}
+
 fn invert_sample(bytes: &mut [u8], s: SampleType) {
     match s {
         SampleType::U8 => bytes[0] = 255 - bytes[0],

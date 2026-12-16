@@ -51,7 +51,7 @@ fn always(_: &Session) -> std::result::Result<(), String> {
 /// Largest stroke coordinate accepted (a few times the largest document side, 300 000 px).
 pub(crate) const MAX_COORD: f64 = 1_000_000.0;
 
-/// Parse `points`: arrays `[x, y, pressure?, tiltX?, tiltY?, rotation?, timeMs?, wheel?]` or
+/// Parse `points`: arrays `[x, y, pressure?, tiltX?, tiltY?, rotation?, timeMs?, wheel?, pen? (0 mouse/1 pen)]` or
 /// objects `{"x":…, "y":…, "pressure":…, "tiltX":…, …, "time":…}`.
 pub fn parse_points(p: &Value, cmd: &str) -> Result<Vec<StrokePoint>> {
     let arr = p.get("points").and_then(Value::as_array).ok_or_else(|| bad(cmd, "missing `points`"))?;
@@ -61,6 +61,7 @@ pub fn parse_points(p: &Value, cmd: &str) -> Result<Vec<StrokePoint>> {
             Value::Array(a) => {
                 let g = |i: usize| a.get(i).and_then(Value::as_f64);
                 let mut sp = StrokePoint::new(g(0)?, g(1)?, g(2).unwrap_or(1.0) as f32);
+                sp.pressure_present = g(8).map_or(g(2).is_some(), |v| v != 0.0);
                 sp.tilt_x = g(3).unwrap_or(0.0) as f32;
                 sp.tilt_y = g(4).unwrap_or(0.0) as f32;
                 sp.rotation = g(5).unwrap_or(0.0) as f32;
@@ -68,7 +69,13 @@ pub fn parse_points(p: &Value, cmd: &str) -> Result<Vec<StrokePoint>> {
                 sp.wheel = g(7).unwrap_or(1.0) as f32;
                 Some(sp)
             }
-            Value::Object(_) => serde_json::from_value(v.clone()).ok(),
+            Value::Object(_) => {
+                let mut point: StrokePoint = serde_json::from_value(v.clone()).ok()?;
+                if v.get("pressurePresent").is_none() {
+                    point.pressure_present = v.get("pressure").and_then(Value::as_f64).is_some();
+                }
+                Some(point)
+            }
             _ => None,
         })
         .collect();
@@ -192,6 +199,10 @@ fn find_preset<'a>(s: &'a Session, name: &str, cmd: &str) -> Result<&'a BrushPre
 
 /// Resolve the brush for a stroke command: session brush ← `preset` ← `brush` ← legacy scalar
 /// params; colours from the session; seed from `seed` or the points.
+pub(crate) fn has_smoothing(cmd: &str) -> bool {
+    !matches!(cmd, "paint.cloneStamp" | "paint.healingBrush" | "paint.spotHealing" | "paint.colorReplacement" | "paint.backgroundEraser")
+}
+
 pub fn resolve_brush(s: &Session, p: &Value, cmd: &str) -> Result<BrushSettings> {
     let mut b = s.tools.brush.clone();
     if let Some(name) = p.get("preset").and_then(Value::as_str) {
@@ -217,12 +228,19 @@ pub fn resolve_brush(s: &Session, p: &Value, cmd: &str) -> Result<BrushSettings>
     if let Some(v) = num(p, "spacing") {
         b.spacing = v.clamp(0.01, 10.0);
     }
-    if let Some(v) = num(p, "smoothing") {
+    if p.get("smoothing") == Some(&Value::Bool(false)) {
+        b.smoothing.enabled = false;
+    } else if let Some(v) = num(p, "smoothing") {
         b.smoothing.enabled = true;
         b.smoothing.amount = v.clamp(0.0, 1.0);
     }
+    if !has_smoothing(cmd) {
+        b.smoothing.enabled = false;
+    }
     b.color = color(p.get("color"), s.tools.foreground);
-    b.color_cmyk = s.tools.picked_cmyk([b.color[0], b.color[1], b.color[2]]).map(|k| ([b.color[0], b.color[1], b.color[2]], k));
+    let rgb = [b.color[0], b.color[1], b.color[2]];
+    b.color_cmyk =
+        if p.get("color").is_none_or(Value::is_null) { s.tools.picked_role_cmyk(0).map(|k| (rgb, k)) } else { s.tools.matching_cmyk(rgb).map(|k| (rgb, k)) };
     b.background = s.tools.background;
     b.erase = flag(p, "erase", false);
     b.seed = match p.get("seed").and_then(Value::as_u64) {
@@ -258,10 +276,11 @@ fn stroke_target(s: &Session, p: &Value, brush: BrushSettings) -> Result<(Option
 
 /// Erasing a layer with locked transparency (e.g. the Background) can't remove opacity, so it
 /// paints the background colour instead (Photoshop).
-fn erase_locked(brush: &mut BrushSettings, lock: bool, bg: [f32; 4]) {
+fn erase_locked(brush: &mut BrushSettings, lock: bool, bg: [f32; 4], bg_inks: Option<[f32; 4]>) {
     if brush.erase && lock {
         brush.erase = false;
         brush.color = bg;
+        brush.color_cmyk = bg_inks.map(|inks| ([bg[0], bg[1], bg[2]], inks));
     }
 }
 
@@ -275,6 +294,7 @@ pub(crate) fn doc_cmyk_space(s: &Session) -> Option<std::sync::Arc<imagenor_colo
 /// Stroke with a resolved brush onto the target layer (pixels or mask).
 fn stroke_with(s: &mut Session, cmd: &str, p: &Value, label: &str, brush: BrushSettings, pts: Vec<StrokePoint>, auto_erase: bool) -> Result<Value> {
     let bg = s.tools.background;
+    let bg_inks = s.tools.picked_role_cmyk(1);
     let fg = brush.color;
     let symmetry = s.active().and_then(|st| st.symmetry.clone());
     let (id, brush, zoom) = stroke_target(s, p, brush)?;
@@ -293,9 +313,9 @@ fn stroke_with(s: &mut Session, cmd: &str, p: &Value, label: &str, brush: BrushS
             let sel = doc.selection.clone();
             let (surf, lock) = crate::channel_cmds::target_surface(doc, id, p)?;
             let mut brush = brush;
-            erase_locked(&mut brush, lock, bg);
+            erase_locked(&mut brush, lock, bg, bg_inks);
             if auto_erase {
-                apply_auto_erase(&mut brush, surf, pts.first(), fg, bg);
+                apply_auto_erase(&mut brush, surf, pts.first(), fg, bg, bg_inks);
             }
             let damage = if let Some(axis) = &symmetry {
                 let reflected = axis.reflected_passes(&pts);
@@ -333,11 +353,31 @@ fn stroke_with(s: &mut Session, cmd: &str, p: &Value, label: &str, brush: BrushS
 
 /// Pencil Auto Erase: a stroke that starts on a pixel of the foreground colour paints the
 /// background colour instead (Photoshop).
-fn apply_auto_erase(brush: &mut BrushSettings, surf: &Surface, start: Option<&StrokePoint>, fg: [f32; 4], bg: [f32; 4]) {
+fn apply_auto_erase(brush: &mut BrushSettings, surf: &Surface, start: Option<&StrokePoint>, fg: [f32; 4], bg: [f32; 4], bg_inks: Option<[f32; 4]>) {
     let Some(p0) = start else { return };
-    let c = surf.rgba(p0.x.floor() as i32, p0.y.floor() as i32);
-    if c[3] > 0.0 && (0..3).all(|i| (c[i] - fg[i]).abs() < 1.5 / 255.0) {
+    let x = p0.x.floor() as i32;
+    let y = p0.y.floor() as i32;
+    let fmt = surf.format();
+    let matches = if fmt.mode == imagenor_color::ColorMode::Cmyk {
+        brush.color_cmyk.filter(|(rgb, _)| *rgb == [fg[0], fg[1], fg[2]]).map(|(_, inks)| {
+            (!fmt.alpha || surf.sample_channel(x, y, 4) > 0.0)
+                && inks.into_iter().enumerate().all(|(i, ink)| {
+                    let mut encoded = [0u8; 4];
+                    imagenor_color::write_sample(&mut encoded, fmt.sample, 0, ink);
+                    let expected = imagenor_color::read_sample(&encoded, fmt.sample, 0);
+                    (surf.sample_channel(x, y, i) - expected).abs() <= 1e-5
+                })
+        })
+    } else {
+        None
+    }
+    .unwrap_or_else(|| {
+        let c = surf.rgba(x, y);
+        c[3] > 0.0 && (0..3).all(|i| (c[i] - fg[i]).abs() < 1.5 / 255.0)
+    });
+    if matches {
         brush.color = bg;
+        brush.color_cmyk = bg_inks.map(|inks| ([bg[0], bg[1], bg[2]], inks));
     }
 }
 
@@ -515,9 +555,10 @@ impl LiveStroke {
         let mut doc = (*st.doc).clone();
         let sel = doc.selection.clone();
         let (surf, lock) = crate::channel_cmds::target_surface(&mut doc, layer, p)?;
-        erase_locked(&mut brush, lock, s.tools.background);
+        let bg_inks = s.tools.picked_role_cmyk(1);
+        erase_locked(&mut brush, lock, s.tools.background, bg_inks);
         if pencil && flag(p, "autoErase", false) {
-            apply_auto_erase(&mut brush, surf, pts.first(), fg, s.tools.background);
+            apply_auto_erase(&mut brush, surf, pts.first(), fg, s.tools.background, bg_inks);
         }
         let renderer = StrokeRenderer::new(&brush, Some(surf.format()), zoom);
         let symmetry = s.active().and_then(|st| st.symmetry.clone());
@@ -739,6 +780,7 @@ fn color_replacement_setup(s: &Session, p: &Value) -> Result<(Stroke, ReplaceSet
         tolerance: pct(p, "tolerance", 30.0),
         anti_alias: flag(p, "antiAlias", true),
         color: brush.color,
+        color_inks: brush.color_cmyk.map(|(_, inks)| inks),
         background: s.tools.background,
     };
     let id = layer_id(s, p)?;
@@ -747,11 +789,14 @@ fn color_replacement_setup(s: &Session, p: &Value) -> Result<(Stroke, ReplaceSet
 
 fn color_replacement(s: &mut Session, p: &Value) -> Result<Value> {
     let (stroke, rs, id) = color_replacement_setup(s, p)?;
-    let dmg = s.edit("Color Replacement", |doc, _| {
-        let sel = doc.selection.clone();
-        let lock = doc.effective_locks(id).transparency;
-        let surf = paint_surface(doc, id, &json!({}))?;
-        Ok(apply_color_replacement(surf, &stroke, &rs, sel.as_ref(), lock))
+    let cmyk = doc_cmyk_space(s);
+    let dmg = imagenor_color::convert::with_cmyk_space(cmyk.as_ref(), || {
+        s.edit("Color Replacement", |doc, _| {
+            let sel = doc.selection.clone();
+            let lock = doc.effective_locks(id).transparency;
+            let surf = paint_surface(doc, id, &json!({}))?;
+            Ok(apply_color_replacement(surf, &stroke, &rs, sel.as_ref(), lock))
+        })
     })?;
     Ok(damage_json(s, dmg))
 }
@@ -760,8 +805,11 @@ fn color_replacement(s: &mut Session, p: &Value) -> Result<Value> {
 /// recolouring per dab as the commit, so the preview at the last point is the committed result.
 pub fn live_color_replacement(s: &Session, p: &Value) -> Result<crate::retouch_cmds::LiveDab> {
     let (stroke, rs, id) = color_replacement_setup(s, p)?;
-    crate::retouch_cmds::LiveDab::with_effect(s, "paint.colorReplacement", &json!({}), stroke, Some(id), 0, |pre| {
-        Box::new(color_replacement_effect(pre.clone(), rs))
+    let cmyk = doc_cmyk_space(s);
+    imagenor_color::convert::with_cmyk_space(cmyk.as_ref(), || {
+        crate::retouch_cmds::LiveDab::with_effect(s, "paint.colorReplacement", &json!({}), stroke, Some(id), 0, |pre| {
+            Box::new(color_replacement_effect(pre.clone(), rs))
+        })
     })?
     .with_tail_preview()
 }
@@ -1171,6 +1219,10 @@ pub fn coalesce_journal(s: &mut Session, id: &str, params: &Value) -> bool {
     if gk != key {
         return false;
     }
+    // A gesture begun before recording must add its next change inside the action (#23989).
+    if s.actions.recording.is_some_and(|(start, _)| s.journal.len() <= start) {
+        return false;
+    }
     let patch = brush_patch(start, &s.tools.brush);
     match s.journal.last_mut() {
         Some((last, lp)) if last == id && lp.get("coalesce").and_then(Value::as_str) == Some(key) => {
@@ -1193,7 +1245,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "paint.pencil",
             "Pencil",
-            r##"{"points":[[x,y,pressure?,tiltX?,tiltY?,rotation?,timeMs?,wheel?],…],"brush":{…}?,"preset":name?,"size":0.5..5000 px?,"opacity":0..1?,"color":"#rrggbb"?=foreground,"mode":"normal|multiply|screen|…|clear (erases with this brush)"="normal","erase":bool?,"block":bool=false (a hard 16×16 screen-px square, 16/zoom doc px; size, opacity, flow, hardness and dynamics ignored: the Eraser's Block mode),"zoom":view zoom=1,"autoErase":bool=false,"seed":u64?,"target":"pixels"|"mask"|"quickMask"|{"channel":i}=Channels panel target}"##,
+            r##"{"points":[[x,y,pressure?,tiltX?,tiltY?,rotation?,timeMs?,wheel?,pen? (0 mouse/1 pen)],…],"brush":{…}?,"preset":name?,"size":0.5..5000 px?,"opacity":0..1?,"color":"#rrggbb"?=foreground,"mode":"normal|multiply|screen|…|clear (erases with this brush)"="normal","erase":bool?,"block":bool=false (a hard 16×16 screen-px square, 16/zoom doc px; size, opacity, flow, hardness and dynamics ignored: the Eraser's Block mode),"zoom":view zoom=1,"autoErase":bool=false,"seed":u64?,"target":"pixels"|"mask"|"quickMask"|{"channel":i}=Channels panel target}"##,
             has_paintable,
             pencil,
             true
@@ -1250,3 +1302,32 @@ pub fn specs() -> Vec<CommandSpec> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+#[path = "cmyk_color_replacement_tests.rs"]
+mod cmyk_color_replacement_tests;
+
+#[cfg(test)]
+mod native_cmyk_auto_erase_tests {
+    use super::*;
+    #[test]
+    fn auto_erase_matches_quantized_native_inks_instead_of_rgb_standin() {
+        for depth in imagenor_color::SampleType::ALL {
+            let format = imagenor_color::PixelFormat::new(imagenor_color::ColorMode::Cmyk, depth, true);
+            let mut surface = Surface::new(format);
+            let fg = [0., 0., 0., 1.];
+            let bg = [1., 1., 1., 1.];
+            let ink = [0.95, 0.1, 0., 0.];
+            let bg_ink = [0., 0., 0., 0.9];
+            surface.fill_rect(imagenor_geom::Rect::new(0, 0, 2, 2), &[ink[0], ink[1], ink[2], ink[3], 1.]);
+            let mut brush = BrushSettings { color: fg, color_cmyk: Some(([0., 0., 0.], ink)), ..Default::default() };
+            let start = StrokePoint { x: 0.5, y: 0.5, ..Default::default() };
+            apply_auto_erase(&mut brush, &surface, Some(&start), fg, bg, Some(bg_ink));
+            assert_eq!(brush.color_cmyk, Some(([1., 1., 1.], bg_ink)), "{depth:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "smoothing_native_tests.rs"]
+mod smoothing_native_tests;

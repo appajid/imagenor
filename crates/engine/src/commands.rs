@@ -608,7 +608,7 @@ fn build() -> Vec<CommandSpec> {
             "Fill…",
             ["Edit"],
             Some("Shift+F5"),
-            r##"{"contents":"foreground|background|color|contentAware|pattern|history|black|gray|white"="color","color":"#rrggbb|[r,g,b,a]"=foreground (contents=color),"pattern":id|name (contents=pattern),"scale":%=100,"angle":deg,"state":row?,"snapshot":id? (contents=history: a History panel row as history.setSource, redo rows last, or a snapshot; default the History Brush source),"colorAdaptation":bool=true (contents=contentAware),"mode":"normal|multiply|…"="normal","opacity":0..100=100,"preserveTransparency":bool=false,"target":"pixels"|"mask"|"quickMask"|{"channel":i}?}"##,
+            r##"{"contents":"foreground|background|color|contentAware|pattern|history|black|gray|white"="color","color":"#rrggbb|[r,g,b,a]"=foreground (contents=color),"colorCmyk":[c,m,y,k]? (native inks 0..1 for an opaque color),"pattern":id|name (contents=pattern),"scale":%=100,"angle":deg,"state":row?,"snapshot":id? (contents=history: a History panel row as history.setSource, redo rows last, or a snapshot; default the History Brush source),"colorAdaptation":bool=true (contents=contentAware),"mode":"normal|multiply|…"="normal","opacity":0..100=100,"preserveTransparency":bool=false,"target":"pixels"|"mask"|"quickMask"|{"channel":i}?}"##,
             has_pixel_or_channel,
             crate::fill_cmds::fill
         ),
@@ -1056,13 +1056,27 @@ fn build() -> Vec<CommandSpec> {
             "Solid Color…",
             ["Layer", "New Fill Layer"],
             None,
-            r##"{"color":"#rrggbb"=foreground,"path":"work"|saved path name|{…path}? (the active path: becomes the vector mask, making a shape; else the selection is the layer mask)}"##,
+            r##"{"color":"#rrggbb"|[r,g,b,a]|{mode,c:[f32;4],alpha:f32}=foreground,"path":"work"|saved path name|{…path}? (the active path: becomes the vector mask, making a shape; else the selection is the layer mask)}"##,
             has_doc,
             |s, p| {
-                let c = color_param("layer.newFillLayer.solidColor", p, "color", s.tools.foreground)?;
+                let cmd = "layer.newFillLayer.solidColor";
+                let mode = s.active().ok_or(EngineError::NoDocument)?.doc.mode;
+                let c = if let Some(value) = p.get("color").filter(|v| v.is_object()) {
+                    crate::solid_fill_cmds::color_param(value, Color::BLACK, mode)?
+                } else {
+                    let rgba = color_param(cmd, p, "color", s.tools.foreground)?;
+                    let native = if p.get("color").is_none() { s.tools.picked_role_cmyk(0) } else { s.tools.matching_cmyk([rgba[0], rgba[1], rgba[2]]) };
+                    if mode == imagenor_doc::ColorMode::Cmyk
+                        && let Some(inks) = native
+                    {
+                        Color { mode, c: inks, alpha: rgba[3] }
+                    } else {
+                        Color::rgba(rgba[0], rgba[1], rgba[2], rgba[3])
+                    }
+                };
                 let default_mask = layer_panel_option(s, "useDefaultMasksOnFillLayers", true);
                 let id = s.edit("New Color Fill Layer", |doc, active| {
-                    let fill = Fill::Solid(Color::rgba(c[0], c[1], c[2], c[3])).in_mode(doc.mode);
+                    let fill = Fill::Solid(c).in_mode(doc.mode);
                     let mut l = Layer::new(doc.next_layer_name("Color Fill"), LayerContent::Fill(fill));
                     mask_new_layer(doc, &mut l, p, "layer.newFillLayer.solidColor", default_mask)?;
                     let id = doc.insert_above(*active, l);
@@ -1183,7 +1197,7 @@ fn build() -> Vec<CommandSpec> {
             "Brush Stroke",
             [],
             None,
-            r##"{"points":[[x,y,pressure?,tiltX?,tiltY?,rotation?,timeMs?,wheel?],…],"brush":{…BrushSettings}?,"preset":name?,"size":0.5..5000 px?,"hardness":0..1?,"opacity":0..1?,"flow":0..1?,"spacing":0..10?,"color":"#rrggbb"?=foreground,"mode":"normal|multiply|screen|…|clear (erases with this brush)"="normal","erase":bool?,"smoothing":0..1?,"zoom":number=1,"seed":u64?,"target":"pixels"|"mask"|"quickMask"|{"channel":i}=Channels panel target}"##,
+            r##"{"points":[[x,y,pressure?,tiltX?,tiltY?,rotation?,timeMs?,wheel?,pen? (0 mouse/1 pen)],…],"brush":{…BrushSettings}?,"preset":name?,"size":0.5..5000 px?,"hardness":0..1?,"opacity":0..1?,"flow":0..1?,"spacing":0..10?,"color":"#rrggbb"?=foreground,"mode":"normal|multiply|screen|…|clear (erases with this brush)"="normal","erase":bool?,"smoothing":0..1|false? (false: off),"zoom":number=1,"seed":u64?,"target":"pixels"|"mask"|"quickMask"|{"channel":i}=Channels panel target}"##,
             has_paintable,
             crate::brush_cmds::paint_stroke
         ),
@@ -1195,35 +1209,31 @@ fn build() -> Vec<CommandSpec> {
             r##"{"foreground":"#rrggbb"|[r,g,b,a?]?,"background":same?,"foregroundCmyk":[c,m,y,k]? (inks 0..1 the foreground was picked as: a CMYK document is filled with exactly these),"backgroundCmyk":same?}"##,
             always,
             |s, p| {
-                let cmyk = |key: &str| -> Result<Option<[f32; 4]>> {
-                    let Some(v) = p.get(key).filter(|v| !v.is_null()) else { return Ok(None) };
-                    let inks: Option<Vec<f32>> = v
-                        .as_array()
-                        .filter(|a| a.len() == 4)
-                        .and_then(|a| a.iter().map(|x| x.as_f64().filter(|x| x.is_finite()).map(|x| x.clamp(0.0, 1.0) as f32)).collect());
-                    match inks.as_deref() {
-                        Some(&[c, m, y, k]) => Ok(Some([c, m, y, k])),
-                        _ => Err(bad("tools.setColors", format!("`{key}` must be [c, m, y, k] numbers 0..1"))),
-                    }
-                };
-                let (fg_cmyk, bg_cmyk) = (cmyk("foregroundCmyk")?, cmyk("backgroundCmyk")?);
+                let (fg_cmyk, bg_cmyk) = (cmyk_param("tools.setColors", p, "foregroundCmyk")?, cmyk_param("tools.setColors", p, "backgroundCmyk")?);
                 let foreground = color_param("tools.setColors", p, "foreground", s.tools.foreground)?;
                 let background = color_param("tools.setColors", p, "background", s.tools.background)?;
                 s.tools.foreground = foreground;
                 s.tools.background = background;
-                if let Some(k) = fg_cmyk {
-                    let [r, g, b, _] = s.tools.foreground;
-                    s.tools.remember_cmyk([r, g, b], k);
+                if p.get("foreground").is_some_and(|v| !v.is_null()) || fg_cmyk.is_some() {
+                    s.tools.clear_role_cmyk(0);
+                    if let Some(inks) = fg_cmyk {
+                        s.tools.remember_role_cmyk(0, inks);
+                        s.tools.remember_cmyk([foreground[0], foreground[1], foreground[2]], inks);
+                    }
                 }
-                if let Some(k) = bg_cmyk {
-                    let [r, g, b, _] = s.tools.background;
-                    s.tools.remember_cmyk([r, g, b], k);
+                if p.get("background").is_some_and(|v| !v.is_null()) || bg_cmyk.is_some() {
+                    s.tools.clear_role_cmyk(1);
+                    if let Some(inks) = bg_cmyk {
+                        s.tools.remember_role_cmyk(1, inks);
+                        s.tools.remember_cmyk([background[0], background[1], background[2]], inks);
+                    }
                 }
                 Ok(Value::Null)
             }
         ),
         cmd!("tools.swapColors", "Switch Foreground and Background Colors", [], Some("X"), "{}", always, |s, _| {
             std::mem::swap(&mut s.tools.foreground, &mut s.tools.background);
+            s.tools.cmyk_roles[0].swap(0, 1);
             Ok(Value::Null)
         }),
         cmd!("tools.defaultColors", "Default Foreground and Background Colors", [], Some("D"), "{}", always, |s, _| {
@@ -1234,6 +1244,8 @@ fn build() -> Vec<CommandSpec> {
                 s.tools.foreground = [0.0, 0.0, 0.0, 1.0];
                 s.tools.background = [1.0, 1.0, 1.0, 1.0];
             }
+            s.tools.clear_role_cmyk(0);
+            s.tools.clear_role_cmyk(1);
             Ok(Value::Null)
         }),
         // Queries (not journaled)
@@ -1372,7 +1384,7 @@ fn build() -> Vec<CommandSpec> {
         (
             "hueSaturation",
             "Hue/Saturation…",
-            r##"{"hue":-180..180=0,"saturation":-100..100=0,"lightness":-100..100=0,"colorize":bool=false,"reds":json,"yellows":json,"greens":json,"cyans":json,"blues":json,"magentas":json} (per range {"hue","saturation","lightness","range":[4 hue degrees]}; colorize: hue 0..360, saturation 0..100)"##,
+            r##"{"hue":-180..180|0..360=0,"saturation":-100..100=0,"lightness":-100..100=0,"colorize":bool=false,"reds":json,"yellows":json,"greens":json,"cyans":json,"blues":json,"magentas":json} (per range {"hue","saturation","lightness","range":[4 hue degrees]}; colorize: hue 0..360, saturation 0..100)"##,
         ),
         (
             "colorBalance",
@@ -1392,7 +1404,7 @@ fn build() -> Vec<CommandSpec> {
         (
             "channelMixer",
             "Channel Mixer…",
-            r##"{"red":json,"green":json,"blue":json,"gray":json,"monochrome":bool=false} (per output channel [red %, green %, blue %, constant %] in -200..200; gray = the monochrome mix)"##,
+            r##"{"red":json,"green":json,"blue":json,"cyan":json,"magenta":json,"yellow":json,"black":json,"gray":json,"monochrome":bool=false} (per output channel [red %, green %, blue %, constant %] in -200..200; CMYK documents (or cyan/magenta/yellow/black keys): per ink output [cyan %, magenta %, yellow %, black %, constant %]; gray = the monochrome mix; monochrome is unsupported for CMYK outputs)"##,
         ),
         ("invert", "Invert", "{}"),
         ("posterize", "Posterize…", r##"{"levels":2..255=4}"##),
@@ -1493,6 +1505,7 @@ fn build() -> Vec<CommandSpec> {
     v.extend(crate::solid_fill_cmds::specs());
     v.extend(crate::pattern_fill_cmds::specs());
     v.extend(crate::type_cmds::specs());
+    v.extend(crate::type_edit_steps::specs());
     v.extend(crate::type_mask_cmds::specs());
     v.extend(crate::transform_cmds::specs());
     v.extend(crate::float_cmds::specs());
@@ -1798,6 +1811,22 @@ fn merge_group(s: &mut Session, id: LayerId) -> Result<Value> {
         Ok(())
     })?;
     Ok(json!({ "layer": id.0 }))
+}
+
+/// Optional CMYK ink amounts; reject malformed values before commands mutate any state.
+pub fn cmyk_param(cmd: &str, p: &Value, key: &str) -> Result<Option<[f32; 4]>> {
+    let Some(value) = p.get(key).filter(|value| !value.is_null()) else { return Ok(None) };
+    let Some(values) = value.as_array().filter(|values| values.len() == 4) else {
+        return Err(bad(cmd, format!("`{key}` must be [c, m, y, k] numbers 0..1")));
+    };
+    let mut inks = [0.0; 4];
+    for (ink, value) in inks.iter_mut().zip(values) {
+        let Some(value) = value.as_f64().filter(|value| value.is_finite()) else {
+            return Err(bad(cmd, format!("`{key}` must be [c, m, y, k] numbers 0..1")));
+        };
+        *ink = value.clamp(0.0, 1.0) as f32;
+    }
+    Ok(Some(inks))
 }
 
 #[cfg(test)]

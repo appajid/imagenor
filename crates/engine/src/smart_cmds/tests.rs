@@ -1309,3 +1309,5 @@ fn clouds_and_fibers_move_with_the_smart_object() {
         }
     }
 }
+
+mod edge_coverage;

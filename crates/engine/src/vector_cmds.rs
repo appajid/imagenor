@@ -149,6 +149,14 @@ fn radii(p: &Value) -> Option<[f64; 4]> {
 }
 
 pub(crate) fn color(v: &Value) -> Option<Color> {
+    if v.is_object() {
+        let color: Color = serde_json::from_value(v.clone()).ok()?;
+        return (color.c.iter().all(|v| v.is_finite())
+            && color.alpha.is_finite()
+            && (0.0..=1.0).contains(&color.alpha)
+            && (color.mode != imagenor_color::ColorMode::Cmyk || color.c.iter().all(|v| (0.0..=1.0).contains(v))))
+        .then_some(color);
+    }
     match v {
         Value::Array(a) if a.len() >= 3 => {
             let c: Vec<f32> = a.iter().map(|x| x.as_f64().unwrap_or(0.0) as f32).collect();
@@ -246,7 +254,13 @@ pub fn path_json(p: &Path) -> Value {
 
 fn fill_json(f: &Fill) -> Value {
     match f {
-        Fill::Solid(c) => json!(hex(c)),
+        Fill::Solid(c) => {
+            if c.mode == imagenor_color::ColorMode::Cmyk {
+                json!(c)
+            } else {
+                json!(hex(c))
+            }
+        }
         Fill::Gradient { stops, angle, scale, style, reverse, .. } => json!({ "gradient": {
             "stops": stops.iter().map(|(t, c)| json!([t, hex(c)])).collect::<Vec<_>>(),
             "angle": angle, "scale": scale * 100.0, "style": format!("{style:?}").to_ascii_lowercase(), "reverse": reverse } }),
@@ -716,6 +730,61 @@ fn shape_create(s: &mut Session, p: &Value) -> Result<Value> {
         refresh_shape(doc, &mut sh);
         let name = name.unwrap_or_else(|| doc.next_layer_name(default_name(kind)));
         let id = doc.insert_above(*active, Layer::new(name, LayerContent::Shape(sh)));
+        *active = Some(id);
+        Ok(id)
+    })?;
+    shape_info(s, id)
+}
+
+/// Make the work, saved or inline path into one undoable shape layer.
+fn path_to_shape(s: &mut Session, p: &Value) -> Result<Value> {
+    const CMD: &str = "path.toShape";
+    let name = match p.get("name") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(name)) => Some(name.as_str()),
+        Some(_) => return Err(bad(CMD, "`name` must be a path name")),
+    };
+    let consume_flag = match p.get("consumeWorkPath") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(value)) => *value,
+        Some(_) => return Err(bad(CMD, "`consumeWorkPath` must be true or false")),
+    };
+    let (path, consume) = match p.get("path").filter(|v| !v.is_null()) {
+        Some(_) if name.is_some() => return Err(bad(CMD, "give `name` or `path`, not both")),
+        Some(path) => (parse_path(path).map_err(|e| bad(CMD, e))?, consume_flag),
+        None if is_work(name) => {
+            let st = s.active().ok_or(EngineError::NoDocument)?;
+            (st.doc.work_path.clone().ok_or_else(|| bad(CMD, "there is no Work Path"))?, true)
+        }
+        None => (resolve_path(s, name)?, false),
+    };
+    if !path.subpaths.iter().any(|subpath| subpath.knots.len() >= 2) {
+        return Err(bad(CMD, "the path has no segment to make a shape from"));
+    }
+    let foreground = s.tools.foreground;
+    let foreground = Color::rgba(foreground[0], foreground[1], foreground[2], foreground[3]);
+    let fill = match p.get("fill") {
+        Some(value) => parse_fill(value).map_err(|e| bad(CMD, e))?,
+        None => Some(Fill::Solid(foreground)),
+    };
+    let stroke = match p.get("stroke") {
+        Some(value) => parse_stroke(value, None, foreground).map_err(|e| bad(CMD, e))?,
+        None => None,
+    };
+    vector::flatten::validate_shape(&path, stroke.as_ref()).map_err(|e| bad(CMD, e))?;
+    let layer_name = match p.get("layerName") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(name)) if !name.trim().is_empty() => Some(name.clone()),
+        Some(_) => return Err(bad(CMD, "`layerName` must be a nonempty name")),
+    };
+    let mut shape = ShapeLayer { path, fill, stroke, ..Default::default() };
+    let id = s.edit("Make shape from path", |doc, active| {
+        refresh_shape(doc, &mut shape);
+        let name = layer_name.unwrap_or_else(|| doc.next_layer_name(default_name("path")));
+        let id = doc.insert_above(*active, Layer::new(name, LayerContent::Shape(shape)));
+        if consume {
+            doc.work_path = None;
+        }
         *active = Some(id);
         Ok(id)
     })?;
@@ -1365,6 +1434,7 @@ fn path_stroke(s: &mut Session, p: &Value) -> Result<Value> {
         ..base
     };
     // The path is the exact geometry: stroke smoothing (a hand-drawing aid) would cut its corners.
+    brush.smoothing.enabled = false;
     brush.smoothing.amount = 0.0;
     match tool {
         "pencil" => brush.hardness = 1.0,
@@ -1755,7 +1825,7 @@ pub(crate) fn leak(s: String) -> &'static str {
 
 pub fn specs() -> Vec<CommandSpec> {
     let stroke = r##""stroke":{"width":px,"color":"#rrggbb"|fill,"opacity":0..100,"align":"inside|center|outside","cap":"butt|round|square","join":"miter|round|bevel","miterLimit":n,"dashes":[multiples of width],"dashOffset":n}|null"##;
-    let fill = r##""fill":"#rrggbb"|[r,g,b,a]|{"gradient":{"stops":[[t,"#hex"]],"angle":deg,"scale":%,"style":"linear|radial|angle|reflected|diamond","reverse":bool}}|{"pattern":name}|null (no fill)"##;
+    let fill = r##""fill":"#rrggbb"|[r,g,b,a]|{mode,c:[f32;4],alpha:f32}|{"gradient":{"stops":[[t,"#hex"]],"angle":deg,"scale":%,"style":"linear|radial|angle|reflected|diamond","reverse":bool}}|{"pattern":name}|null (no fill)"##;
     vec![
         spec!(
             "shape.create",
@@ -1824,6 +1894,16 @@ pub fn specs() -> Vec<CommandSpec> {
             )),
             has_doc,
             path_set
+        ),
+        spec!(
+            "path.toShape",
+            "Make Shape from Path",
+            [],
+            leak(format!(
+                r##"{{"name":str|"work"|"layer"="work","path":{{…}}? (inline; not with name),"consumeWorkPath":bool=false,{fill}=foreground,{stroke}=none,"layerName":str?}} → shape.info"##
+            )),
+            has_doc,
+            path_to_shape
         ),
         spec!("path.delete", "Delete Path", [], r##"{"name":str|"work"="work"}"##, has_doc, path_delete),
         spec!(
@@ -1975,7 +2055,16 @@ pub fn specs() -> Vec<CommandSpec> {
             has_layer,
             merge_components
         ),
-        spec!("select.convertToShape", "Convert to Shape", [], r##"{"tolerance":0.5..10 px=2} → shape.info"##, has_selection, selection_to_shape),
+        spec!(
+            "select.convertToShape",
+            "Convert to Shape",
+            [],
+            leak(format!(
+                r##"{{"tolerance":0.5..10 px=2,"simplifyTolerance":px? (alias when tolerance is omitted),{fill}?,{stroke}?,"name":str?}} → shape.info"##
+            )),
+            has_selection,
+            selection_to_shape
+        ),
         CommandSpec {
             id: "layer.vectorMask.info",
             label: "Vector Mask Info",

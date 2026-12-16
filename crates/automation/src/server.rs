@@ -181,6 +181,9 @@ pub struct SaveParams {
     /// alpha, 24 none. Unset: 32 with an alpha channel or transparency, else 24.
     #[serde(default, rename = "tgaBits")]
     pub tga_bits: Option<u8>,
+    /// Headless PDF save: include named Separation plates (default true).
+    #[serde(default, rename = "pdfSpotPlates")]
+    pub pdf_spot_plates: Option<bool>,
     /// DPX: 8, 10, 12 or 16 bits per sample. Unset: 8 for an 8-bit document, else 16.
     #[serde(default, rename = "dpxBits")]
     pub dpx_bits: Option<u8>,
@@ -335,7 +338,7 @@ pub struct UiSetParams {
     /// brushPickerName, brushPickerStroke, brushPickerTip (the picker card's parts, at least one
     /// on), brushPickerScale (the picker footer's card-scale slider, 0.15 to 2, 1 the standard),
     /// brushSize, gradientBlendMode
-    /// (a blend mode name, for the Gradient tool), gradientClassic (bool), eyedropperSampleSize
+    /// (a blend mode name, for the Gradient tool), gradientClassic (bool), pathSelectLayers (active|all), eyedropperSampleSize
     /// ("point" or 1, 3, 5, 11, 31, 51, 101), eyedropperSample (current, currentAndBelow, all,
     /// allNoAdjustments, currentAndBelowNoAdjustments), eyedropperRing (bool), cropOverlay (thirds,
     /// grid, diagonal, triangle, goldenRatio, goldenSpiral), cropOverlayShow (auto, always, never),
@@ -1072,6 +1075,7 @@ impl ImagenorMcp {
                 p.quality.is_some().then_some("quality"),
                 p.tiff_layers.then_some("tiffLayers"),
                 dpx_bits.is_some().then_some("dpxBits"),
+                p.pdf_spot_plates.is_some().then_some("pdfSpotPlates"),
                 p.index.is_some().then_some("index"),
             ]
             .into_iter()
@@ -1097,7 +1101,12 @@ impl ImagenorMcp {
         }
         let Some(r) = self
             .headless_op(move |h| {
-                let mut opts = imagenor_io::ExportOptions { tiff_layers: p.tiff_layers, tga_bits, ..Default::default() };
+                let mut opts = imagenor_io::ExportOptions {
+                    tiff_layers: p.tiff_layers,
+                    tga_bits,
+                    pdf_spot_plates: p.pdf_spot_plates.unwrap_or(true),
+                    ..Default::default()
+                };
                 opts.encode.dpx_bits = dpx_bits;
                 opts.encode.dds = imagenor_io::DdsOptions { compression: dds_compression.unwrap_or_default(), mipmaps: p.dds_mipmaps };
                 if let Some(q) = p.quality {

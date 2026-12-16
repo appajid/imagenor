@@ -1379,7 +1379,7 @@ fn front(app: &mut ImagenorApp, ctx: &egui::Context, id: &str, params: &Value) -
             let (_, _, name) = doc?;
             dialog(
                 app,
-                json!({"dir": dir, "prefix": name.rsplit_once('.').map_or(name.as_str(), |(a, _)| a), "format": "png", "visibleOnly": true}),
+                json!({"dir": dir, "prefix": name.rsplit_once('.').map_or(name.as_str(), |(a, _)| a), "format": "png", "visibleOnly": true, "iccProfile": true, "__labels": {"iccProfile": tl!("Include ICC Profile")}}),
                 json!({"format": ["png", "jpg", "psd", "tiff", "webp", "bmp"]}),
             )
         }
@@ -1389,7 +1389,7 @@ fn front(app: &mut ImagenorApp, ctx: &egui::Context, id: &str, params: &Value) -
             let fields = if id == "file.export.layerCompsToFiles" {
                 json!({"dir": dir, "prefix": prefix, "format": "png", "selectedOnly": false})
             } else {
-                json!({"dir": dir, "prefix": prefix, "format": "png"})
+                json!({"dir": dir, "prefix": prefix, "format": "png", "iccProfile": true, "__labels": {"iccProfile": tl!("Include ICC Profile")}})
             };
             dialog(app, fields, json!({"format": ["png", "jpg", "psd", "tiff", "webp", "bmp"]}))
         }
@@ -1563,6 +1563,10 @@ fn save_a_copy(app: &mut ImagenorApp) -> Result<Value, String> {
                 crate::dds_options_ui::park(app, path.clone(), true, "file.saveACopy")?;
                 return Ok(true);
             }
+            if crate::pdf_options_ui::is_pdf_path(&path) {
+                crate::pdf_options_ui::park(app, path.clone(), true, "file.saveACopy")?;
+                return Ok(true);
+            }
             if crate::jpeg_options_ui::wants_prompt(app, &path) {
                 crate::jpeg_options_ui::park(app, path.clone(), true, "file.saveACopy")?;
                 return Ok(true);
@@ -1582,7 +1586,11 @@ fn save_a_copy(app: &mut ImagenorApp) -> Result<Value, String> {
 /// path and saved state are untouched. `choices` are the Targa, DDS and JPEG answers, when there
 /// are any.
 pub(crate) fn write_copy(app: &mut ImagenorApp, doc: &imagenor_doc::Document, path: &str, choices: crate::FormatChoices) -> Result<Value, String> {
-    let settings = choices.apply(app.save_settings());
+    let mut settings = choices.apply(app.save_settings());
+    if let Some(pdf) = &choices.pdf {
+        let request = imagenor_engine::file_cmds::PdfRequest::resolve_for_session(&app.session, pdf).map_err(|e| e.to_string())?;
+        settings.pdf = request.options_for(doc);
+    }
     let export = app.services.export.as_ref().ok_or("no exporter configured")?;
     let (bytes, warnings) = export(doc, path, &settings)?;
     let write = app.services.write.as_mut().ok_or("no writer configured")?;

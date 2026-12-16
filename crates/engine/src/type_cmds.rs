@@ -10,8 +10,8 @@ use std::sync::Arc;
 
 use imagenor_color::{Color, PixelFormat};
 use imagenor_doc::text::{
-    AntiAlias, Caps, CharStyle, FontBaseline, FontFeature, FontVariation, Kerning, Orientation, ParagraphRun, ParagraphStyle, TextAlign, TextDirection,
-    TextRun, TextShape,
+    AntiAlias, Caps, CharStyle, Composer, FontBaseline, FontFeature, FontVariation, Kerning, Orientation, ParagraphRun, ParagraphStyle, TextAlign,
+    TextDirection, TextRun, TextShape,
 };
 use imagenor_doc::{Affine, Document, Layer, LayerContent, LayerId, TextLayer};
 use serde_json::{Value, json};
@@ -242,6 +242,27 @@ fn step_char_metrics(t: &mut TextLayer, a: usize, b: usize, p: &Value) -> bool {
     true
 }
 
+/// Full native character styles for an atomic styled paste. Validate before replacing any text.
+fn clipboard_run_style(run: &Value) -> Result<Option<CharStyle>> {
+    let Some(value) = run.get("characterStyle") else { return Ok(None) };
+    let mut style: CharStyle = serde_json::from_value(value.clone()).map_err(|e| bad("type.edit", format!("characterStyle: {e}")))?;
+    let metrics = json!({"size":style.size_pt,"tracking":style.tracking,"leading":style.leading_pt,
+        "baselineShift":style.baseline_shift_pt,"horizontalScale":style.horizontal_scale*100.,
+        "verticalScale":style.vertical_scale*100.,"kerning":style.kern});
+    check_size_tracking(&metrics).map_err(|m| bad("type.edit", m))?;
+    check_kerning(&metrics).map_err(|m| bad("type.edit", m))?;
+    if !(1..=1000).contains(&style.weight)
+        || !style.color.alpha.is_finite()
+        || style.color.c.iter().any(|c| !c.is_finite())
+        || style.variations.iter().any(|v| !v.value.is_finite())
+    {
+        return Err(bad("type.edit", "characterStyle contains invalid weight or non-finite color/variation"));
+    }
+    // Style-sheet ids belong to the source document; resolved attributes travel between documents.
+    style.style_sheet = None;
+    Ok(Some(style))
+}
+
 /// Applies character-style keys from JSON. Returns true if any key was present.
 pub fn apply_char_props(s: &mut CharStyle, p: &Value) -> bool {
     let mut any = false;
@@ -420,9 +441,26 @@ pub fn apply_char_props(s: &mut CharStyle, p: &Value) -> bool {
     any
 }
 
+pub(crate) fn check_composer(p: &Value) -> std::result::Result<(), String> {
+    if let Some(v) = p.get("composer")
+        && !matches!(v.as_str(), Some("singleLine" | "worldReady" | "worldReadyParagraph"))
+    {
+        return Err("composer must be singleLine or worldReady".into());
+    }
+    Ok(())
+}
+
 /// Applies paragraph-style keys from JSON. Returns true if any key was present.
 pub fn apply_para_props(s: &mut ParagraphStyle, p: &Value) -> bool {
     let mut any = false;
+    if let Some(composer) = p.get("composer").and_then(Value::as_str).and_then(|v| match v {
+        "singleLine" => Some(Composer::SingleLine),
+        "worldReady" | "worldReadyParagraph" => Some(Composer::WorldReady),
+        _ => None,
+    }) {
+        s.composer = composer;
+        any = true;
+    }
     if let Some(v) = p.get("align").and_then(Value::as_str) {
         s.align = match v {
             "center" => TextAlign::Center,
@@ -626,15 +664,19 @@ pub fn replace_text(t: &mut TextLayer, a: usize, b: usize, new: &str) {
 
 /// Re-renders the layer's pixels and regenerates its PSD `TySh` data.
 pub fn refresh(doc: &Document, t: &mut TextLayer) {
-    refresh_at(doc.resolution_dpi, doc.pixel_format(), t);
+    refresh_at_with_icc(doc.resolution_dpi, doc.pixel_format(), doc.icc_profile.as_deref().map(Vec::as_slice), t);
 }
 
-/// [`refresh`] given only the two things it reads from the document: its resolution and its
-/// pixel format. A caller holding the layer mutably reads them first instead of cloning the whole
+/// Legacy refresh without an explicit document ICC profile, given its resolution and
+/// pixel format. Document edit paths use [`refresh_at_with_icc`]. A caller holding the layer mutably reads them first instead of cloning the whole
 /// document to pass it, once per keystroke and pointer move while typing (#7092).
 pub fn refresh_at(dpi: f32, format: PixelFormat, t: &mut TextLayer) {
+    refresh_at_with_icc(dpi, format, None, t);
+}
+/// Refresh with a borrowed document profile; callers clone only its Arc before mutable layer access.
+pub fn refresh_at_with_icc(dpi: f32, format: PixelFormat, icc: Option<&[u8]>, t: &mut TextLayer) {
     let mut eng = imagenor_text::shared().lock().unwrap_or_else(|e| e.into_inner());
-    let (layout, r) = eng.render(t, dpi, format);
+    let (layout, r) = eng.render_with_icc(t, dpi, format, icc);
     t.cache = Some(r.surface);
     t.psd_raw = Some(Arc::new(imagenor_text::psd::build_tysh(t, dpi, layout.bounds())));
 }
@@ -657,6 +699,7 @@ fn with_text_layer<R>(s: &mut Session, p: &Value, label: &str, f: impl FnOnce(&m
     check_text_unlocked(&s.active().ok_or(EngineError::NoDocument)?.doc, id)?;
     let (r, damage) = s.edit(label, |doc, _| {
         let (dpi, format) = (doc.resolution_dpi, doc.pixel_format());
+        let glyph_profile = doc.icc_profile.clone();
         let l = doc.layer_mut(id).ok_or(EngineError::NoLayer(id))?;
         let auto_named = is_auto_named(l);
         let LayerContent::Text(t) = &mut l.content else {
@@ -665,7 +708,7 @@ fn with_text_layer<R>(s: &mut Session, p: &Value, label: &str, f: impl FnOnce(&m
         let before = t.cache.as_ref().map(|c| c.tile_bounds());
         let mut rename = None;
         let r = f(t, dpi, &mut rename)?;
-        refresh_at(dpi, format, t);
+        crate::type_cmds::refresh_at_with_icc(dpi, format, glyph_profile.as_deref().map(Vec::as_slice), t);
         // Only this layer's pixels changed: the canvas recomposites their old and new area
         // instead of the whole document (#124). Unknown old pixels mean a full refresh.
         let damage = before.zip(t.cache.as_ref().map(|c| c.tile_bounds())).map(|(a, b)| a.union(&b));
@@ -733,13 +776,14 @@ pub(crate) fn with_text_targets(
     }
     let damage = s.edit(label, |doc, _| {
         let (dpi, format) = (doc.resolution_dpi, doc.pixel_format());
+        let glyph_profile = doc.icc_profile.clone();
         let mut damage = Some(imagenor_geom::Rect::EMPTY);
         for id in &ids {
             let Some(LayerContent::Text(t)) = doc.layer_mut(*id).map(|l| &mut l.content) else { return Err(EngineError::NoLayer(*id)) };
             let before = t.cache.as_ref().map(|c| c.tile_bounds());
             let range = if p.get("layers").is_none() || p.get("layer").is_some() { range_param(&t.text, p) } else { (0, t.text.len()) };
             f(t, range)?;
-            refresh_at(dpi, format, t);
+            crate::type_cmds::refresh_at_with_icc(dpi, format, glyph_profile.as_deref().map(Vec::as_slice), t);
             // An unknown old/new cache retains Session.edit's full-refresh fallback.
             damage = damage.zip(before).zip(t.cache.as_ref().map(|c| c.tile_bounds())).map(|((all, a), b)| all.union(&a).union(&b));
         }
@@ -926,7 +970,7 @@ pub fn specs() -> Vec<CommandSpec> {
             label: "Edit Type",
             menu: &[],
             shortcut: None,
-            params: r##"{"layer":id?,"text":str? (replace all, styles kept),"replace":{"start":char,"end":char,"text":str}?,"runs":[{"start":char,"end":char,…character keys}]?,"box":[x,y,w,h]? (to paragraph text),"point":[x,y]? (to point text),"move":[dx,dy]?,"transform":[a,b,c,d,e,f]?,"antialias":"none|sharp|crisp|strong|smooth"?,"name":str?,"kerning":1/1000em|"metrics"|"optical"|"off"? (with "range":[startChar,endChar]?, default all),"kernPair":{"at":caretChar,"by":1/1000em}? (Alt+←/→: the pair before the caret becomes manual, its current kerning + by)}"##,
+            params: r##"{"layer":id?,"text":str? (replace all, styles kept),"replace":{"start":char,"end":char,"text":str}?,"runs":[{"start":char,"end":char,…character keys,"characterStyle":native CharStyle?}]?,"box":[x,y,w,h]? (to paragraph text),"point":[x,y]? (to point text),"move":[dx,dy]?,"transform":[a,b,c,d,e,f]?,"antialias":"none|sharp|crisp|strong|smooth"?,"name":str?,"kerning":1/1000em|"metrics"|"optical"|"off"? (with "range":[startChar,endChar]?, default all),"kernPair":{"at":caretChar,"by":1/1000em}? (Alt+←/→: the pair before the caret becomes manual, its current kerning + by)}"##,
             enabled: has_doc,
             journal: true,
             run: |s, p| {
@@ -934,8 +978,10 @@ pub fn specs() -> Vec<CommandSpec> {
                 let name = p.get("name").and_then(Value::as_str).map(str::to_string);
                 check_kerning(p).map_err(|m| bad("type.edit", m))?;
                 check_size_tracking(p).map_err(|m| bad("type.edit", m))?;
+                let mut clipboard_styles = Vec::new();
                 if let Some(Value::Array(runs)) = p.get("runs") {
                     for (i, r) in runs.iter().enumerate() {
+                        clipboard_styles.push(clipboard_run_style(r)?);
                         check_kerning(r).map_err(|m| bad("type.edit", m))?;
                         // Checked before anything changes, so a bad run leaves the layer untouched (#714).
                         let start = r.get("start").and_then(Value::as_u64).unwrap_or(0);
@@ -1001,10 +1047,11 @@ pub fn specs() -> Vec<CommandSpec> {
                         replace_text(t, a, b.max(a), new);
                     }
                     if let Some(Value::Array(runs)) = p.get("runs") {
-                        for r in runs {
+                        for (r, style) in runs.iter().zip(&clipboard_styles) {
                             let a = byte_at(&t.text, r.get("start").and_then(Value::as_u64).unwrap_or(0) as usize);
                             let b = byte_at(&t.text, r.get("end").and_then(Value::as_u64).map_or(usize::MAX, |x| x as usize));
                             style_range(t, a, b, &|st| {
+                                if let Some(style) = style { *st = style.clone(); }
                                 apply_char_props(st, r);
                             });
                         }
@@ -1050,7 +1097,7 @@ pub fn specs() -> Vec<CommandSpec> {
             menu: &[],
             shortcut: None,
             params: Box::leak(
-                format!(r##"{{"layer":id? or "layers":[id,…]? (default selected Type layers),"range":[startChar,endChar]? (single layer; default all),"metricsAsShown":bool=false (size/leading/leadingBy include each layer's transform scale), {CHAR_PARAMS}, relative steps from each character's own value: "leadingBy":pt (auto leading starts from its laid-out value; result 0.01..=5000),"baselineShiftBy":pt (result -5000..=5000),"trackingBy":1/1000 em (result -1000..=10000), paragraph keys: "align":"left|center|right|justify|justifyCenter|justifyRight|justifyAll","firstLineIndent":pt,"startIndent":pt,"endIndent":pt,"spaceBefore":pt,"spaceAfter":pt,"autoLeading":%,"direction":"auto|ltr|rtl","hyphenate":bool}}"##)
+                format!(r##"{{"layer":id? or "layers":[id,…]? (default selected Type layers),"range":[startChar,endChar]? (single layer; default all),"metricsAsShown":bool=false (size/leading/leadingBy include each layer's transform scale), {CHAR_PARAMS}, relative steps from each character's own value: "leadingBy":pt (auto leading starts from its laid-out value; result 0.01..=5000),"baselineShiftBy":pt (result -5000..=5000),"trackingBy":1/1000 em (result -1000..=10000), paragraph keys: "composer":"singleLine|worldReady","align":"left|center|right|justify|justifyCenter|justifyRight|justifyAll","firstLineIndent":pt,"startIndent":pt,"endIndent":pt,"spaceBefore":pt,"spaceAfter":pt,"autoLeading":%,"direction":"auto|ltr|rtl","hyphenate":bool}}"##)
                     .into_boxed_str(),
             ),
             enabled: has_doc,
@@ -1058,6 +1105,7 @@ pub fn specs() -> Vec<CommandSpec> {
             run: |s, p| {
                 check_kerning(p).map_err(|m| bad("type.setStyle", m))?;
                 check_steps(p).map_err(|m| bad("type.setStyle", m))?;
+                check_composer(p).map_err(|m| bad("type.setStyle", m))?;
                 let ids = with_text_targets(s, p, "Set Type Style", |t, (a, b)| {
                     let props = shown_style_params(t, p)?;
                     check_size_tracking(&props).map_err(|m| bad("type.setStyle", m))?;
@@ -1092,12 +1140,13 @@ pub fn specs() -> Vec<CommandSpec> {
                 let id = layer_id(s, p)?;
                 s.edit("Rasterize Type", |doc, _| {
                     let (dpi, format) = (doc.resolution_dpi, doc.pixel_format());
+        let glyph_profile=doc.icc_profile.clone();
                     let l = doc.layer_mut(id).ok_or(EngineError::NoLayer(id))?;
                     let LayerContent::Text(t) = &mut l.content else {
                         return Err(EngineError::Other(format!("layer {} is not a type layer", id.0)));
                     };
                     if t.cache.is_none() {
-                        refresh_at(dpi, format, t);
+                        crate::type_cmds::refresh_at_with_icc(dpi,format,glyph_profile.as_deref().map(Vec::as_slice),t);
                     }
                     let surface = t.cache.take().unwrap_or_else(|| imagenor_raster::Surface::new(format));
                     let surface = if surface.format() == format { surface } else { surface.convert(format) };

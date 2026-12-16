@@ -6,7 +6,7 @@ use imagenor_doc::{Layer, LayerContent, Size};
 use imagenor_geom::Rect;
 use imagenor_raster::Surface;
 
-fn solid(fmt: PixelFormat, x0: i32, y0: i32, x1: i32, y1: i32, px: &[f32]) -> Surface {
+pub(super) fn solid(fmt: PixelFormat, x0: i32, y0: i32, x1: i32, y1: i32, px: &[f32]) -> Surface {
     let mut s = Surface::new(fmt);
     let (w, h) = ((x1 - x0) as usize, (y1 - y0) as usize);
     let data: Vec<f32> = px.iter().copied().cycle().take(w * h * px.len()).collect();
@@ -23,7 +23,7 @@ fn paper(mode: ColorMode) -> Vec<f32> {
     }
 }
 
-fn doc(mode: ColorMode) -> Document {
+pub(super) fn doc(mode: ColorMode) -> Document {
     let fmt = PixelFormat::new(mode, SampleType::F32, true);
     let bg = paper(mode);
     let mut d = Document::new("t.pdf", Size { width: 4, height: 2 }, mode, SampleType::F32);
@@ -32,7 +32,7 @@ fn doc(mode: ColorMode) -> Document {
 }
 
 /// The bytes of the stream following `marker` (e.g. "/Subtype /Image"), inflated.
-fn stream_after(pdf: &[u8], marker: &str) -> Vec<u8> {
+pub(super) fn stream_after(pdf: &[u8], marker: &str) -> Vec<u8> {
     let at = pdf.windows(marker.len()).position(|w| w == marker.as_bytes()).expect("marker");
     let body = &pdf[at..];
     let len_at = body.windows(8).position(|w| w == b"/Length ").expect("length") + 8;
@@ -44,11 +44,11 @@ fn stream_after(pdf: &[u8], marker: &str) -> Vec<u8> {
     out
 }
 
-fn has(pdf: &[u8], needle: &str) -> bool {
+pub(super) fn has(pdf: &[u8], needle: &str) -> bool {
     pdf.windows(needle.len()).any(|w| w == needle.as_bytes())
 }
 
-fn check_structure(pdf: &[u8]) {
+pub(super) fn check_structure(pdf: &[u8]) {
     assert!(pdf.starts_with(b"%PDF-1."), "PDF header");
     assert!(pdf.ends_with(b"%%EOF\n"), "EOF marker");
     let start = pdf.windows(9).rposition(|w| w == b"startxref").unwrap() + 9;
@@ -129,3 +129,65 @@ fn other_modes_are_refused_with_an_actionable_error() {
     assert!(e.contains("RGB") && e.contains("Mode"), "{e}");
     assert!(crate::export(&d, "x.pdf", &crate::ExportOptions::default()).is_err());
 }
+
+/// Local adaptation of upstream #17242 for this fork's single-page PDF writer.
+#[test]
+fn export_profile_flag_changes_tagging_without_changing_samples_or_source() {
+    use imagenor_cms::Builtin;
+    for (mode, profile, device) in [
+        (ColorMode::Rgb, Builtin::DisplayP3, "DeviceRGB"),
+        (ColorMode::Grayscale, Builtin::SGray, "DeviceGray"),
+        (ColorMode::Cmyk, Builtin::CoatedCmyk, "DeviceCMYK"),
+    ] {
+        for depth in [SampleType::U8, SampleType::U16, SampleType::F32] {
+            let mut d = Document::new("Profile flag", Size::new(4, 2), mode, depth);
+            let samples = match mode {
+                ColorMode::Grayscale => vec![0.31, 0.7],
+                ColorMode::Cmyk => vec![0.2, 0.6, 0.8, 0.1, 0.7],
+                _ => vec![0.2, 0.6, 0.8, 0.7],
+            };
+            let mut surface = Surface::new(d.pixel_format());
+            surface.fill_rect(d.bounds(), &samples);
+            d.layers.push(Layer::new("Samples", LayerContent::Raster(surface)));
+            let profile = profile.profile().to_bytes();
+            d.icc_profile = Some(profile.clone());
+            let before = d.clone();
+            let mut off = crate::ExportOptions::default();
+            off.encode.embed_icc = false;
+            let tagged = crate::export(&d, "out.pdf", &crate::ExportOptions::default()).unwrap();
+            let untagged = crate::export(&d, "out.pdf", &off).unwrap();
+            check_structure(&tagged.bytes);
+            check_structure(&untagged.bytes);
+            assert!(has(&tagged.bytes, "[/ICCBased "), "{mode:?} {depth:?}");
+            let marker = format!("/N {} /Alternate", mode.color_channels());
+            assert_eq!(stream_after(&tagged.bytes, &marker), *profile);
+            assert!(!has(&untagged.bytes, "/ICCBased"));
+            assert!(!has(&untagged.bytes, "/Alternate"));
+            assert!(has(&untagged.bytes, &format!("/ColorSpace /{device}")));
+            assert_eq!(
+                stream_after(&tagged.bytes, "/Subtype /Image"),
+                stream_after(&untagged.bytes, "/Subtype /Image"),
+                "{mode:?} {depth:?}: tagging must not change samples"
+            );
+            assert_eq!(d, before, "source pixels, profile and layers remain unchanged");
+            assert_eq!(export(&d).unwrap().bytes, tagged.bytes, "convenience API keeps embedding by default");
+        }
+    }
+}
+
+#[test]
+fn export_profile_flag_does_not_invent_a_profile_for_untagged_documents() {
+    for mode in [ColorMode::Rgb, ColorMode::Grayscale, ColorMode::Cmyk] {
+        let d = doc(mode);
+        assert!(d.icc_profile.is_none());
+        let mut off = crate::ExportOptions::default();
+        off.encode.embed_icc = false;
+        let on = crate::export(&d, "out.pdf", &crate::ExportOptions::default()).unwrap();
+        let off = crate::export(&d, "out.pdf", &off).unwrap();
+        assert_eq!(on.bytes, off.bytes);
+        assert!(!has(&on.bytes, "/ICCBased"));
+    }
+}
+
+#[path = "spot_tests.rs"]
+mod spot_tests;

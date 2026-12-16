@@ -141,6 +141,11 @@ pub fn stroke_brush(base: &BrushSettings, p: &Value) -> BrushSettings {
         // Brush Settings › Brush Tip Shape › Spacing, as the Brush uses it (#2140).
         spacing: pct("spacing", base.spacing * 100.0, 1.0, 1000.0),
         erase: false,
+        smoothing: match p.get("smoothing") {
+            Some(Value::Bool(false)) => imagenor_paint::Smoothing { enabled: false, ..base.smoothing.clone() },
+            Some(Value::Number(_)) => imagenor_paint::Smoothing { enabled: true, amount: pct("smoothing", 0.0, 0.0, 100.0), ..base.smoothing.clone() },
+            _ => base.smoothing.clone(),
+        },
         ..base.clone()
     }
 }
@@ -162,7 +167,10 @@ fn parse_brush(s: &Session, p: &Value, cmd: &str) -> Result<(Stroke, Option<Laye
         return Err(bad(cmd, "`points` is empty"));
     }
     crate::brush_cmds::check_coords(&pts, cmd)?;
-    let brush = stroke_brush(&s.tools.brush, p);
+    let mut brush = stroke_brush(&s.tools.brush, p);
+    if !crate::brush_cmds::has_smoothing(cmd) {
+        brush.smoothing.enabled = false;
+    }
     crate::brush_cmds::validate_brush(&brush, cmd)?;
     if crate::channel_cmds::is_channel_target(p) {
         return Ok((Stroke { brush, points: pts }, None));
@@ -345,7 +353,31 @@ fn clone_result(dmg: Rect, off: (i32, i32), aligned: bool, p: &Value, stroke: &S
     json!({ "damage": damage_json(dmg), "offset": [off.0, off.1], "aligned": aligned, "nextSource": if aligned { Value::Null } else { json!([source.0, source.1]) } })
 }
 
+fn clone_behind(p: &Value) -> bool {
+    p.get("mode").and_then(Value::as_str).is_some_and(|m| m.eq_ignore_ascii_case("behind"))
+}
+#[allow(clippy::too_many_arguments)]
+fn stamp_coverage(
+    surf: &mut Surface,
+    rect: Rect,
+    cov: &[f32],
+    opacity: f32,
+    selection: Option<&Surface>,
+    lock: bool,
+    paint: &Region,
+    mode: BlendMode,
+    behind: bool,
+) -> Rect {
+    if behind {
+        imagenor_paint::retouch::apply_coverage_behind(surf, rect, cov, opacity, selection, lock, paint)
+    } else {
+        apply_coverage(surf, rect, cov, opacity, selection, lock, paint, mode)
+    }
+}
 fn blend_param(p: &Value, cmd: &str) -> Result<BlendMode> {
+    if cmd == "paint.cloneStamp" && clone_behind(p) {
+        return Ok(BlendMode::Normal);
+    }
     match p.get("mode").and_then(Value::as_str) {
         None => Ok(BlendMode::Normal),
         Some(m) => blend_from_str(m).ok_or_else(|| bad(cmd, format!("unknown blend mode `{m}`"))),
@@ -382,26 +414,34 @@ fn clone_stamp(s: &mut Session, p: &Value) -> Result<Value> {
     let from_live = live.is_some();
     let map = clone_mapping(s, p, &stroke, CMD)?;
     let off = map.offset();
-    let dmg =
-        run_stroke(s, "Clone Stamp", id, p, |pre, surf, sel, lock| {
-            if let Some(l) = live {
-                *surf = l.surface;
-                return Ok(l.bounds);
+    let dmg = run_stroke(s, "Clone Stamp", id, p, |pre, surf, sel, lock| {
+        if let Some(l) = live {
+            *surf = l.surface;
+            return Ok(l.bounds);
+        }
+        if flag(p, "wrap", false) {
+            let mut renderer = imagenor_paint::StrokeRenderer::new(&stroke.brush, None, 1.0);
+            renderer.push(&stroke.points);
+            renderer.finish();
+            let before = surf.clone();
+            let bounds = renderer.bounds();
+            return periodic::Composite {
+                target: surf,
+                before: &before,
+                tile: pre.bounds(),
+                opacity: stroke.brush.opacity,
+                selection: sel,
+                lock,
+                mode,
+                behind: clone_behind(p),
             }
-            if flag(p, "wrap", false) {
-                let mut renderer = imagenor_paint::StrokeRenderer::new(&stroke.brush, None, 1.0);
-                renderer.push(&stroke.points);
-                renderer.finish();
-                let before = surf.clone();
-                let bounds = renderer.bounds();
-                return periodic::Composite { target: surf, before: &before, tile: pre.bounds(), opacity: stroke.brush.opacity, selection: sel, lock, mode }
-                    .draw(bounds, &stroke.brush, &stroke.points, |r| clone_sample(pre, id, &before, which, r, &map, true, CMD));
-            }
-            let (bounds, cov) = coverage(CMD, &stroke)?;
-            // Samples come from the pre-stroke state, so pixels painted earlier in the stroke are never re-cloned.
-            let paint = clone_sample(pre, id, surf, which, bounds, &map, flag(p, "wrap", false), CMD)?;
-            Ok(apply_coverage(surf, bounds, &cov, stroke.brush.opacity, sel, lock, &paint, mode))
-        })?;
+            .draw(bounds, &stroke.brush, &stroke.points, |r| clone_sample(pre, id, &before, which, r, &map, true, CMD));
+        }
+        let (bounds, cov) = coverage(CMD, &stroke)?;
+        // Samples come from the pre-stroke state, so pixels painted earlier in the stroke are never re-cloned.
+        let paint = clone_sample(pre, id, surf, which, bounds, &map, flag(p, "wrap", false), CMD)?;
+        Ok(stamp_coverage(surf, bounds, &cov, stroke.brush.opacity, sel, lock, &paint, mode, clone_behind(p)))
+    })?;
     let mut r = clone_result(dmg, off, aligned, p, &stroke);
     if from_live {
         r["fromLive"] = json!(true);
@@ -435,6 +475,7 @@ pub struct LiveRetouch {
     params: Value,
     paint: LivePaint,
     mode: BlendMode,
+    behind: bool,
     opacity: f32,
     sel: Option<Surface>,
     lock: bool,
@@ -474,7 +515,9 @@ impl LiveRetouch {
                 }
             }
             "paint.historyBrush" => LivePaint::History(history_source(s, id, p, cmd)?),
-            other => return Err(bad(other, "live retouching strokes are the Clone Stamp, Healing Brush, History Brush and Pattern Stamp")),
+            other => {
+                return Err(bad(other, "live retouching strokes are the Clone Stamp, Healing Brush, History Brush and Pattern Stamp"));
+            }
         };
         Self::with_paint(s, cmd, p, stroke, id, paint, mode)
     }
@@ -504,6 +547,7 @@ impl LiveRetouch {
             id,
             params: p.clone(),
             paint,
+            behind: cmd == "paint.cloneStamp" && clone_behind(p),
             mode,
             opacity,
             sel,
@@ -544,7 +588,9 @@ impl LiveRetouch {
                 crate::presets::clone_source::resolve(s, &self.params, (f.x, f.y), &self.cmd)?.0 == *map
             }
             LivePaint::History(_) if self.cmd == "paint.historyBrush" => true,
-            _ => return Err(bad(&self.cmd, "only Clone Stamp and History Brush strokes commit their live pixels")),
+            _ => {
+                return Err(bad(&self.cmd, "only Clone Stamp and History Brush strokes commit their live pixels"));
+            }
         };
         if !source_unchanged || *self.brush != stroke.brush || id != self.id {
             return Err(bad(&self.cmd, "the brush, layer or clone source changed during the stroke"));
@@ -608,6 +654,7 @@ impl LiveRetouch {
             selection: self.sel.as_ref(),
             lock: self.lock,
             mode: self.mode,
+            behind: self.behind,
         }
         .draw(dirty, &self.brush, &self.points, |r| clone_sample(&self.pre, self.id, &self.pre_surf, *which, r, map, true, cmd))
     }
@@ -626,7 +673,7 @@ impl LiveRetouch {
         };
         let (surf, _) = crate::channel_cmds::target_surface(std::sync::Arc::make_mut(&mut self.doc), self.id, &self.params)?;
         surf.write_region(r, &self.pre_surf.read_region(r));
-        Ok(apply_coverage(surf, r, cov, self.opacity, self.sel.as_ref(), self.lock, &paint, self.mode).union(&r))
+        Ok(stamp_coverage(surf, r, cov, self.opacity, self.sel.as_ref(), self.lock, &paint, self.mode, self.behind).union(&r))
     }
 }
 
@@ -855,7 +902,9 @@ fn spot_healing(s: &mut Session, p: &Value) -> Result<Value> {
         "contentAware" => SpotType::ContentAware,
         "createTexture" => SpotType::CreateTexture,
         "proximityMatch" => SpotType::ProximityMatch,
-        o => return Err(bad(CMD, format!("unknown type `{o}` (contentAware|createTexture|proximityMatch)"))),
+        o => {
+            return Err(bad(CMD, format!("unknown type `{o}` (contentAware|createTexture|proximityMatch)")));
+        }
     };
     let all = sample_all_layers(p);
     let dmg = run_stroke(s, "Spot Healing Brush", id, p, |pre, surf, sel, lock| spot_heal_surface(surf, pre, &stroke, kind, all, sel, lock))?;
@@ -940,7 +989,9 @@ fn tone_stroke(fmt: PixelFormat, toned: impl Fn([f32; 3]) -> [f32; 3] + 'static)
                             continue;
                         }
                         let i = ((y - cr.y0) * CELL + (x - cr.x0)) as usize;
-                        let (Some(prev), Some(src)) = (cell.cov.get_mut(i), cell.orig.get_mut(i * n..i * n + n)) else { continue };
+                        let (Some(prev), Some(src)) = (cell.cov.get_mut(i), cell.orig.get_mut(i * n..i * n + n)) else {
+                            continue;
+                        };
                         if *prev < 0.0 {
                             // First touch: the working pixel is still the original.
                             src.copy_from_slice(work.px(x, y));
@@ -1041,7 +1092,9 @@ impl DabTool {
                 let saturate = match string(p, "mode", "desaturate") {
                     "desaturate" => false,
                     "saturate" => true,
-                    o => return Err(bad(cmd, format!("unknown mode `{o}` (desaturate|saturate)"))),
+                    o => {
+                        return Err(bad(cmd, format!("unknown mode `{o}` (desaturate|saturate)")));
+                    }
                 };
                 (Self::Sponge { saturate, vibrance: flag(p, "vibrance", true) }, "Sponge Tool")
             }
@@ -1535,7 +1588,7 @@ pub fn specs() -> Vec<CommandSpec> {
             menu: &[],
             shortcut: None,
             params: brush_params!(
-                r#","source":[sx,sy] (sampled under the first point) | "offset":[dx,dy],"aligned":bool=true,"sampleLayer":"current|currentAndBelow|all"="current","mode":"normal|multiply|…"="normal","wrap":bool=false (repeat source and stroke at document edges for Pattern Preview) → {"damage","offset","aligned","nextSource"}"#
+                r#","source":[sx,sy] (sampled under the first point) | "offset":[dx,dy],"aligned":bool=true,"sampleLayer":"current|currentAndBelow|all"="current","mode":"behind|normal|multiply|…"="normal","wrap":bool=false (repeat source and stroke at document edges for Pattern Preview) → {"damage","offset","aligned","nextSource"}"#
             ),
             enabled: has_pixel_layer,
             run: clone_stamp,

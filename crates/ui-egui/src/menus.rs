@@ -99,6 +99,12 @@ pub(crate) fn invoke_unguarded(app: &mut ImagenorApp, ctx: &egui::Context, id: &
     if let Some(r) = crate::tool_reset::invoke(app, id, &params) {
         return r;
     }
+    if let Some(result) = crate::convert_layers_filters_prompt::intercept(app, id, &params) {
+        return result;
+    }
+    if let Some(result) = crate::grayscale_mode_prompt::intercept(app, id, &params) {
+        return result;
+    }
     // A filter on a type layer asks to rasterize it first (#4303).
     if let Some(r) = crate::rasterize_prompt::intercept_filter(app, id, &params) {
         return r;
@@ -206,6 +212,11 @@ pub(crate) fn invoke_unguarded(app: &mut ImagenorApp, ctx: &egui::Context, id: &
         "path.toSelection" if params.get("name").is_none() => crate::vector_ui::path_to_selection(app, params),
         // Layer › Rename Layer from a menu starts in-place renaming in the Layers panel.
         "layer.renameLayer" if params.get("name").is_none() => {
+            if params.get("layer").is_none()
+                && let Some(id) = crate::dialogs::rename_layers_ui::open(app)
+            {
+                return Ok(json!({"dialog": id}));
+            }
             let st = app.session.active().ok_or("no document")?;
             let id = params.get("layer").and_then(Value::as_u64).or(st.active_layer.map(|l| l.0)).ok_or("no active layer")?;
             let name = st.doc.layer(imagenor_doc::LayerId(id)).map(|l| l.name.clone()).ok_or("no such layer")?;
@@ -416,7 +427,9 @@ pub(crate) fn invoke_unguarded(app: &mut ImagenorApp, ctx: &egui::Context, id: &
             && params.get("layers").is_none()
             && params.get("range").is_none() =>
         {
-            let Some(mut p) = crate::type_tool::formatting_params(app) else { return app.run(id, params) };
+            let Some(mut p) = crate::type_tool::formatting_params(app) else {
+                return app.run(id, params);
+            };
             if let Some(props) = params.as_object() {
                 for (key, value) in props {
                     p[key] = value.clone();
@@ -500,6 +513,15 @@ pub(crate) fn invoke_unguarded(app: &mut ImagenorApp, ctx: &egui::Context, id: &
         "select.transformSelection" if params.as_object().is_none_or(|o| o.is_empty()) => {
             crate::transform_tool::begin_selection(app, ctx).map(|_| json!({"transform": app.ui.transform}))
         }
+        // A focused panel field owns its clipboard commands even while a canvas type session is open.
+        "edit.copy" | "edit.cut" | "edit.paste" if app.ui.text_edit.is_some() && ctx.text_edit_focused() && params.as_object().is_none_or(|o| o.is_empty()) => {
+            ctx.send_viewport_cmd(match id {
+                "edit.copy" => egui::ViewportCommand::RequestCopy,
+                "edit.cut" => egui::ViewportCommand::RequestCut,
+                _ => egui::ViewportCommand::RequestPaste,
+            });
+            Ok(Value::Null)
+        }
         // While editing type, the clipboard rows and Select > All work on the text (#1355, #2893).
         "edit.cut" if app.ui.text_edit.is_some() => {
             crate::type_tool::cut_selection(app, ctx);
@@ -509,7 +531,7 @@ pub(crate) fn invoke_unguarded(app: &mut ImagenorApp, ctx: &egui::Context, id: &
             crate::type_tool::copy_selection(app, ctx);
             Ok(Value::Null)
         }
-        "edit.paste" if app.ui.text_edit.is_some() => {
+        "edit.paste" if app.ui.text_edit.is_some() && params.as_object().is_none_or(|o| o.is_empty()) => {
             crate::type_tool::request_paste(ctx);
             Ok(Value::Null)
         }
@@ -677,8 +699,19 @@ pub(crate) fn invoke_unguarded(app: &mut ImagenorApp, ctx: &egui::Context, id: &
             let kind = &ls["layer.layerStyle.".len()..];
             crate::layer_style::open(app, Some(kind)).map(|d| json!({"dialog": d})).ok_or_else(|| "no active layer".to_string())
         }
+        "select.editInQuickMaskMode" => quick_mask(app, params),
         _ => app.run(id, params),
     }
+}
+
+/// All UI exits from Quick Mask use the same empty-selection notice.
+pub(crate) fn quick_mask(app: &mut ImagenorApp, params: Value) -> Result<Value, String> {
+    let was_on = app.session.active().is_some_and(|st| st.doc.quick_mask.is_some());
+    let out = app.run("select.editInQuickMaskMode", params)?;
+    if was_on && app.session.active().is_some_and(|st| st.doc.quick_mask.is_none() && st.doc.selection.is_none()) {
+        app.ui.open_dialog(DialogKind::Error, json!({"message": "No pixels are selected."}).as_object().cloned().unwrap_or_default());
+    }
+    Ok(out)
 }
 
 fn open_path(app: &mut ImagenorApp, path: &str) -> Result<Value, String> {
@@ -728,6 +761,9 @@ pub fn is_enabled(app: &ImagenorApp, id: &str) -> bool {
     }
     if let Some(e) = crate::crop_ui::is_enabled(app, id) {
         return e;
+    }
+    if let Some(enabled) = crate::type_tool::edit_steps::is_enabled(app, id) {
+        return enabled;
     }
     match id {
         "window.panel.activate" | "window.panel.layout" => true,
@@ -822,7 +858,9 @@ fn checked(app: &ImagenorApp, id: &str) -> Option<bool> {
         return Some(app.session.active().is_some_and(|d| !d.isolated_layers.is_empty()));
     }
     if id == "view.proofColors" || id == "view.gamutWarning" {
-        let Some(d) = app.session.active() else { return Some(false) };
+        let Some(d) = app.session.active() else {
+            return Some(false);
+        };
         let pv = app.session.color.proof(d.doc.id);
         return Some(if id == "view.proofColors" { pv.enabled } else { pv.gamut_warning });
     }
@@ -1367,10 +1405,14 @@ fn pointer_reaches_title(ctx: &egui::Context, response: &egui::Response, p: egui
 /// top-level title opens that menu instead.
 fn switch_on_hover(ctx: &egui::Context, buttons: &[egui::Response]) {
     let ids: Vec<egui::Id> = buttons.iter().map(egui::Popup::default_response_id).collect();
-    let Some(open) = ids.iter().position(|id| egui::Popup::is_id_open(ctx, *id)) else { return };
+    let Some(open) = ids.iter().position(|id| egui::Popup::is_id_open(ctx, *id)) else {
+        return;
+    };
     // `Response::hovered` is false while the menu's popup layer is open. Hit-test the title
     // rect manually, but only when its own layer is top-most at the pointer.
-    let Some(p) = ctx.pointer_hover_pos() else { return };
+    let Some(p) = ctx.pointer_hover_pos() else {
+        return;
+    };
     // Only a moving pointer switches: a pointer resting on a title must not undo ← / → .
     if ctx.input(|i| i.pointer.delta() == egui::Vec2::ZERO) {
         return;

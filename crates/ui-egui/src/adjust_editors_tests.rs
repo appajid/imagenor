@@ -866,3 +866,23 @@ fn row_values_round_to_their_own_decimals() {
     assert!((row_value(1.234, 0.01, 9.99, None) - 1.23).abs() < 1e-6, "small ranges keep two decimals");
     assert!(row_value(f32::NAN, -20.0, 20.0, Some(u32::MAX)).is_nan(), "no panic on odd input");
 }
+
+#[test]
+fn cmyk_channel_mixer_properties_edit_native_ink_constant_as_one_step() {
+    let mut h = app_harness("channelMixer", "cmyk", 16);
+    for text in ["Cyan", "Magenta", "Yellow", "Black"] {
+        assert!(label_rect(&h, text).is_some(), "native ink control {text}");
+    }
+    let (_, before) = layer(&h);
+    let Adjustment::ChannelMixer { cmyk: Some(rows), .. } = before else { panic!("native mixer") };
+    let steps = h.state().session.active().unwrap().history.past_len();
+    let r = label_rect(&h, "Constant").unwrap();
+    let y = r.bottom() + 14.0;
+    drag(&mut h, Pos2::new(r.left() + 40.0, y), Pos2::new(r.left() + 120.0, y));
+    let (_, after) = layer(&h);
+    let Adjustment::ChannelMixer { cmyk: Some(got), monochrome: false, .. } = after else { panic!("native mixer after edit") };
+    assert_ne!(got[0][4], rows[0][4]);
+    assert_eq!(got[0][..4], rows[0][..4]);
+    assert_eq!(got[1..], rows[1..]);
+    assert_eq!(h.state().session.active().unwrap().history.past_len(), steps + 1);
+}

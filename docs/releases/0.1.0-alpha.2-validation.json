@@ -1,0 +1,45 @@
+{
+  "validation_date": "2026-12-16",
+  "suite": {
+    "passed": 11641,
+    "failed": 0,
+    "ignored": 92,
+    "binaries": 51,
+    "log": "verified-native-suites.log"
+  },
+  "checks": {
+    "raw-native-suites": "0",
+    "raw-native-clippy-current": "0",
+    "raw-native-native-clippy": "0",
+    "raw-native-panic": "0",
+    "raw-native-examples": "0",
+    "raw-native-parity": "0",
+    "raw-native-wasm": "0",
+    "raw-native-native": "0",
+    "raw-native-layers": "0",
+    "raw-native-format": "0",
+    "raw-native-whitespace": "0",
+    "raw-native-windows-tablet-check": "0",
+    "raw-native-windows-tablet-clippy": "0",
+    "quick-perf": "0",
+    "scorecard": "0"
+  },
+  "upstream_prs": {
+    "applied": [
+      24010,
+      24024
+    ],
+    "partially_applied": {
+      "23989": "brush recording-boundary coalescing only"
+    },
+    "catalogued_new": 820
+  },
+  "source_hashes": {
+    "crates/engine/src/brush_cmds.rs": "6201a250b869f9b4ae7a07362d748caa751b9cd1cdb1e1a0f89c36f2c485e463",
+    "crates/engine/src/actions_cmds.rs": "3ef1147c418468e0f1dc36a06a4ab178b1d342dfc473d594fcae696424ce35dd",
+    "crates/ui-egui/src/brush_resize.rs": "23400376f0ac8c042de3407aa1c196aee0735f6440382c0261c585b79d63a5e0",
+    "crates/ui-egui/src/retouch_ui.rs": "75af9712e4bdd183e43349c4d91ac52b01265dbda324366dfd956af772eb0990",
+    "crates/ui-egui/src/preset_panels.rs": "d95ea732e9ee84c311eec41fdb8da3ed71aa571326519b45434dcd2a6dfc70a4"
+  },
+  "scope": "Local pre-release source verification before version-only alpha.2 bump; not a full-workspace or cross-platform CI claim."
+}

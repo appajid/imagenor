@@ -20,16 +20,20 @@ pub(crate) enum Coverage {
 type DetailResult = Result<(u64, Surface), String>;
 type OverlayKey = (u64, bool, PixelRect, crate::camera_raw_scope_ui::ClippingMode, crate::theme::ThemeKind);
 
+#[cfg(not(target_arch = "wasm32"))]
+static DETAIL_WORKER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 pub(crate) struct DetailPreview {
     source: Surface,
     /// The open-time dialog's camera tone curve: Shadows, Highlights, Clarity, Texture and Dehaze
-    /// then act on the raw data, in linear light before it (see [`develop`]).
+    /// then act on the raw data, in linear light before it (see [`develop_until`]).
     pub(crate) raw_curve: Option<Arc<Vec<[f32; 2]>>>,
     area: PixelRect,
     coverage: Coverage,
     result: Option<(u64, Surface)>,
     pending: Option<(u64, Receiver<DetailResult>)>,
     cancel: Arc<AtomicBool>,
+    asked: Option<CameraRaw>,
     pub(crate) error: Option<String>,
     failed_revision: Option<u64>,
     crop: Option<(u64, bool, PixelRect, u64)>,
@@ -55,6 +59,7 @@ impl DetailPreview {
             result: None,
             pending: None,
             cancel: Arc::new(AtomicBool::new(false)),
+            asked: None,
             error: None,
             failed_revision: None,
             crop: None,
@@ -72,12 +77,18 @@ impl DetailPreview {
     fn poll(&mut self, revision: u64) {
         let Some((requested_revision, rx)) = &self.pending else { return };
         let requested_revision = *requested_revision;
+        if requested_revision != revision {
+            self.cancel.store(true, Ordering::Relaxed);
+        }
         let result = match rx.try_recv() {
             Ok(result) => result,
             Err(TryRecvError::Empty) => return,
             Err(TryRecvError::Disconnected) => Err("Camera Raw detail preview worker stopped".into()),
         };
         self.pending = None;
+        if self.cancel.load(Ordering::Relaxed) {
+            return;
+        }
         match result {
             Ok((r, surface)) if r == revision => {
                 self.result = Some((r, surface));
@@ -94,10 +105,25 @@ impl DetailPreview {
         }
     }
 
+    fn sync_settings(&mut self, params: &CameraRaw) {
+        if self.asked.as_ref().is_some_and(|asked| asked != params) {
+            self.cancel.store(true, Ordering::Relaxed);
+            self.result = None;
+            self.crop = None;
+            self.overlay_key = None;
+            self.error = None;
+            self.failed_revision = None;
+            self.ready = false;
+        }
+    }
+
     fn request(&mut self, ctx: &Context, revision: u64, params: &CameraRaw) {
+        self.sync_settings(params);
         if self.pending.is_some() || self.result.as_ref().is_some_and(|(r, _)| *r == revision) || self.failed_revision == Some(revision) {
             return;
         }
+        self.asked = Some(params.clone());
+        self.cancel = Arc::new(AtomicBool::new(false));
         self.result = None;
         self.crop = None;
         self.error = None;
@@ -121,22 +147,30 @@ impl DetailPreview {
             if cancel.load(Ordering::Relaxed) {
                 return;
             }
-            let result =
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| develop(&source, raw_curve.as_deref().map(Vec::as_slice), area, &params, &coverage)))
-                    .map(|surface| (revision, surface))
-                    .map_err(|_| "Camera Raw detail preview failed; the proxy remains available".into());
-            if !cancel.load(Ordering::Relaxed) {
-                let _ = tx.send(result);
-                ctx.request_repaint();
+            let stopped = || cancel.load(Ordering::Relaxed);
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                develop_until(&source, raw_curve.as_deref().map(Vec::as_slice), area, &params, &coverage, &stopped)
+            }))
+            .map_err(|_| "Camera Raw detail preview failed; the proxy remains available".to_string());
+            if !stopped() {
+                match result {
+                    Ok(Some(surface)) => {
+                        let _ = tx.send(Ok((revision, surface)));
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        let _ = tx.send(Err(error));
+                    }
+                }
             }
+            ctx.request_repaint();
         };
         #[cfg(not(target_arch = "wasm32"))]
         {
             // A closed dialog can leave one non-interruptible engine stage finishing. Serialize
             // that work with the next dialog instead of multiplying its peak memory.
-            static WORKER: std::sync::Mutex<()> = std::sync::Mutex::new(());
             match std::thread::Builder::new().name("camera-raw-preview".into()).spawn(move || {
-                let _guard = WORKER.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let _guard = DETAIL_WORKER.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 work();
             }) {
                 Ok(_) => self.pending = Some((revision, rx)),
@@ -171,6 +205,7 @@ impl DetailPreview {
         display: &imagenor_engine::display_color::CanvasDisplay,
     ) -> bool {
         self.ready = false;
+        self.sync_settings(params);
         self.poll(revision);
         if !needed {
             return false;
@@ -212,6 +247,9 @@ impl DetailPreview {
         true
     }
     pub(crate) fn sample(&self, p: [f32; 2], revision: u64, before: bool, params: &CameraRaw) -> Option<[f32; 4]> {
+        if !before && !params.is_identity() && self.asked.as_ref().is_some_and(|asked| asked != params) {
+            return None;
+        }
         if !self.ready || !p.iter().all(|v| v.is_finite() && (0.0..=1.0).contains(v)) {
             return None;
         }
@@ -302,7 +340,22 @@ impl DetailPreview {
 /// ([`imagenor_io::raw::retone`]), then the rest of the pipeline: at 1:1 the preview shows close
 /// to what Open will make. It retones the developed pixels, which already carry the black point,
 /// so it differs from Open only in the deepest shadows, as `retone` documents.
+#[cfg(test)]
 fn develop(source: &Surface, curve: Option<&[[f32; 2]]>, area: PixelRect, params: &CameraRaw, coverage: &Coverage) -> Surface {
+    develop_until(source, curve, area, params, coverage, &|| false).unwrap_or_else(|| source.clone())
+}
+
+fn develop_until(
+    source: &Surface,
+    curve: Option<&[[f32; 2]]>,
+    area: PixelRect,
+    params: &CameraRaw,
+    coverage: &Coverage,
+    stop: &dyn Fn() -> bool,
+) -> Option<Surface> {
+    if stop() {
+        return None;
+    }
     let tone = imagenor_io::raw::Tone {
         shadows: params.shadows,
         highlights: params.highlights,
@@ -315,6 +368,9 @@ fn develop(source: &Surface, curve: Option<&[[f32; 2]]>, area: PixelRect, params
             let (w, h) = (area.width() as usize, area.height() as usize);
             let mut px = vec![[0.0f32; 4]; w * h];
             source.read_rgba_into(area, &mut px);
+            if stop() {
+                return None;
+            }
             imagenor_io::raw::retone(&mut px, w, h, curve, tone);
             let fmt = source.format();
             let n = fmt.channels();
@@ -325,6 +381,9 @@ fn develop(source: &Surface, curve: Option<&[[f32; 2]]>, area: PixelRect, params
             let band = (65_536 / w.max(1)).max(1);
             let mut data = Vec::new();
             for (b, rows) in px.chunks(band * w.max(1)).enumerate() {
+                if stop() {
+                    return None;
+                }
                 let y0 = area.y0 + (b * band) as i32;
                 let rect = PixelRect::new(area.x0, y0, area.x1, y0 + (rows.len() / w.max(1)) as i32);
                 source.read_region_into(rect, &mut data);
@@ -343,15 +402,18 @@ fn develop(source: &Surface, curve: Option<&[[f32; 2]]>, area: PixelRect, params
         _ => (None, params.clone()),
     };
     let base = retoned.as_ref().unwrap_or(source);
-    let mut result = imagenor_engine::lens_cmds::camera_raw_surface(base, area, &params);
+    let mut result = imagenor_engine::lens_cmds::camera_raw_surface_until(base, area, &params, stop)?;
     if matches!(coverage, Coverage::None) {
-        return result;
+        return (!stop()).then_some(result);
     }
     let width = area.width() as usize;
     let channels = source.channels();
     let mut original = Vec::new();
     let mut row = Vec::new();
     for y in area.y0..area.y1 {
+        if stop() {
+            return None;
+        }
         let rect = PixelRect::new(area.x0, y, area.x1, y + 1);
         source.read_region_into(rect, &mut original);
         result.read_region_into(rect, &mut row);
@@ -369,7 +431,7 @@ fn develop(source: &Surface, curve: Option<&[[f32; 2]]>, area: PixelRect, params
         }
         result.write_region(rect, &row);
     }
-    result
+    (!stop()).then_some(result)
 }
 
 fn visible_pixels(image: Rect, viewport: Rect, area: PixelRect, max_side: usize) -> Option<PixelRect> {
@@ -509,8 +571,9 @@ mod tests {
         preview.pending = Some((1, rx));
         tx.send(Err("old failure".into())).unwrap();
         preview.poll(2);
-        assert_eq!(preview.failed_revision, Some(1), "a failure must not suppress the new revision");
+        assert_eq!(preview.failed_revision, None, "a cancelled old request is not a failure");
         let (tx, rx) = std::sync::mpsc::channel();
+        preview.cancel = Arc::new(AtomicBool::new(false));
         preview.pending = Some((2, rx));
         tx.send(Ok((2, source))).unwrap();
         preview.poll(2);
@@ -631,3 +694,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "camera_raw_detail_cancel_tests.rs"]
+mod cancellation_tests;

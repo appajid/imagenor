@@ -1,6 +1,8 @@
 //! Edit › Free Transform / Transform: projective transforms of layers (and the selection).
 
-use imagenor_algo::transform::{Homography, Interp, WARP_REACH, warp_output_clipped, warp_output_size, warp_surface, warp_surface_with};
+use imagenor_algo::transform::{
+    Homography, Interp, WARP_REACH, warp_output_clipped, warp_output_size, warp_surface, warp_surface_in_canvas, warp_surface_in_canvas_with, warp_surface_with,
+};
 use imagenor_color::PixelFormat;
 #[cfg(test)]
 use imagenor_color::{ColorMode, SampleType};
@@ -71,6 +73,10 @@ pub(crate) fn whole_layer_bounds(doc: &Document, layer: &Layer) -> Rect {
 /// Warp a surface whose pixels outside the content read as `default` (masks, selections):
 /// warp the content with alpha, then flatten back onto the default value.
 pub(crate) fn warp_gray(s: &Surface, h: &Homography, interp: Interp) -> Result<Surface> {
+    warp_gray_in(s, h, interp, None)
+}
+
+fn warp_gray_in(s: &Surface, h: &Homography, interp: Interp, canvas: Option<Rect>) -> Result<Surface> {
     let default = s.default_pixel().first().copied().unwrap_or(0.0);
     let fmt = s.format();
     let src = s.content_bounds();
@@ -89,7 +95,10 @@ pub(crate) fn warp_gray(s: &Surface, h: &Homography, interp: Interp) -> Result<S
         px.copy_from_slice(&[*g, 1.0]);
     }
     tmp.try_write_region(src, &lifted)?;
-    let w = warp_surface(&tmp, src, h, interp)?;
+    let w = match canvas {
+        Some(canvas) => warp_surface_in_canvas(&tmp, src, h, interp, canvas)?,
+        None => warp_surface(&tmp, src, h, interp)?,
+    };
     // Clear the old content region, then composite the warped content over it. These are written as
     // two sparse regions rather than one dense `src ∪ warped` block: a transform that moves the
     // content far away (e.g. a huge translation) would otherwise allocate a buffer spanning both and
@@ -392,7 +401,19 @@ fn transform_layer_with(
     ctl: &Interrupt,
 ) -> Result<()> {
     check_layer_budget(doc_sel, l, h)?;
-    apply_transform(doc_sel, group, l, h, affine, interp, ctl)
+    apply_transform(doc_sel, group, l, h, affine, LayerSampling { interp, canvas: None }, ctl)
+}
+
+/// Sampling of unpacked contents shares the smart object's source canvas.
+#[derive(Clone, Copy)]
+struct LayerSampling {
+    interp: Interp,
+    canvas: Option<Rect>,
+}
+
+pub(crate) fn transform_layer_in_canvas(l: &mut Layer, h: &Homography, affine: Option<Affine>, interp: Interp, canvas: Rect) -> Result<()> {
+    check_layer_budget(None, l, h)?;
+    apply_transform(None, Locks::default(), l, h, affine, LayerSampling { interp, canvas: Some(canvas) }, &Interrupt::NONE)
 }
 
 fn apply_transform(
@@ -401,9 +422,10 @@ fn apply_transform(
     l: &mut Layer,
     h: &Homography,
     affine: Option<Affine>,
-    interp: Interp,
+    sampling: LayerSampling,
     ctl: &Interrupt,
 ) -> Result<()> {
+    let LayerSampling { interp, canvas } = sampling;
     crate::allocation::checkpoint("transforming pixels")?;
     let locks = transform_locks(l, group, false);
     if locks.position || locks.all {
@@ -412,7 +434,7 @@ fn apply_transform(
     if h.is_identity() {
         if let LayerContent::Group(g) = &mut l.content {
             for c in g.children.iter_mut() {
-                apply_transform(None, locks, c, h, affine, interp, ctl)?;
+                apply_transform(None, locks, c, h, affine, sampling, ctl)?;
             }
         }
         return Ok(());
@@ -426,7 +448,7 @@ fn apply_transform(
     match &mut l.content {
         LayerContent::Group(g) => {
             for c in g.children.iter_mut() {
-                apply_transform(None, locks, c, h, affine, interp, ctl)?;
+                apply_transform(None, locks, c, h, affine, sampling, ctl)?;
             }
         }
         LayerContent::Text(t) => {
@@ -471,7 +493,11 @@ fn apply_transform(
                     }
                     None => {
                         let src = surf.content_bounds();
-                        warp_surface_with(surf, src, h, interp, ctl)?.ok_or(EngineError::Cancelled)?
+                        match canvas {
+                            Some(canvas) => warp_surface_in_canvas_with(surf, src, h, interp, canvas, ctl)?,
+                            None => warp_surface_with(surf, src, h, interp, ctl)?,
+                        }
+                        .ok_or(EngineError::Cancelled)?
                     }
                 };
             }
@@ -482,7 +508,7 @@ fn apply_transform(
     {
         m.surface = match mask_sel {
             Some(sel) => warp_gray_selected(&m.surface, sel, h, interp)?,
-            None => warp_gray(&m.surface, h, interp)?,
+            None => warp_gray_in(&m.surface, h, interp, canvas)?,
         };
     }
     if let Some(vm) = l.vector_mask.as_mut()
@@ -841,7 +867,7 @@ fn transform_doc(
     let layer_sel = if is_group { None } else { sel.as_ref() };
     check_layer_budget(layer_sel, l, h)?;
     let taken = if h.is_identity() { Vec::new() } else { crate::smart_cmds::take_caches(std::slice::from_mut(l)) };
-    apply_transform(layer_sel, group, l, h, affine, interp, ctl)?;
+    apply_transform(layer_sel, group, l, h, affine, LayerSampling { interp, canvas: None }, ctl)?;
     if !h.is_identity() {
         // Type layers re-render from their new transform.
         let snapshot = doc.clone();

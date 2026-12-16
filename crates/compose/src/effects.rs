@@ -1265,6 +1265,42 @@ fn paint_pattern(
     );
 }
 
+/// Gradient Overlay's document-anchored dither, at the document's quantization depth.
+fn paint_gradient(dst: &mut Buffer, map: &Map, gradient: &Gradient, dither: Option<Option<f32>>, bounds: Rect, blend: BlendMode, opacity: f32) {
+    let prepared = PreparedGradient::new(gradient);
+    let (angle, scale, offset) = crate::fill_layout::gradient_layout(gradient.style, gradient.angle, gradient.scale, gradient.offset, bounds);
+    let rect = dst.rect;
+    let width = rect.width() as usize;
+    paint(
+        dst,
+        map,
+        |i| {
+            let (x, y) = (rect.x0 + (i % width) as i32, rect.y0 + (i / width) as i32);
+            let mut color = prepared.sample(gradient_t(gradient.style, angle, scale, gradient.reverse, offset, bounds, x as f32 + 0.5, y as f32 + 0.5));
+            if let Some(quantum) = dither {
+                crate::gradient_fill::dither_to(&mut color, x, y, quantum);
+            }
+            color
+        },
+        blend,
+        opacity,
+    );
+}
+
+/// Explicit document-depth variant; the existing public helper retains its float behavior.
+pub fn composite_with_effects_quantized(
+    layer: &Layer,
+    content: &Buffer,
+    backdrop: &mut Buffer,
+    maps: &FxMaps,
+    bounds: Rect,
+    patterns: &[Pattern],
+    quantum: Option<f32>,
+) {
+    let patterns = PreparedPatterns::new(patterns, PREPARED_PATTERN_BYTES);
+    composite_with_effects_prepared(layer, content, backdrop, maps, bounds, &patterns, (None, quantum));
+}
+
 #[allow(clippy::too_many_arguments)]
 fn paint_fx(
     dst: &mut Buffer,
@@ -1279,21 +1315,7 @@ fn paint_fx(
 ) {
     match p {
         FxPaint::Color(c) => paint_color(dst, m, rgb(c), blend, opacity),
-        FxPaint::Gradient(g) => {
-            let prepared = PreparedGradient::new(g);
-            let (angle, scale, offset) = crate::fill_layout::gradient_layout(g.style, g.angle, g.scale, g.offset, shape_bounds);
-            let w = big.width() as usize;
-            paint(
-                dst,
-                m,
-                |i| {
-                    let (x, y) = ((big.x0 + (i % w) as i32) as f32 + 0.5, (big.y0 + (i / w) as i32) as f32 + 0.5);
-                    prepared.sample(gradient_t(g.style, angle, scale, g.reverse, offset, shape_bounds, x, y))
-                },
-                blend,
-                opacity,
-            )
-        }
+        FxPaint::Gradient(g) => paint_gradient(dst, m, g, None, shape_bounds, blend, opacity),
         FxPaint::Pattern { name, id, scale } => {
             paint_pattern(dst, m, patterns, name, id, Placement::anchored(anchor, true, (0.0, 0.0), *scale, 0.0), big, blend, opacity)
         }
@@ -2014,7 +2036,7 @@ fn blends_inside(layer: &Layer) -> bool {
 /// masked, clipped layers applied) plus its effects into `backdrop`.
 pub fn composite_with_effects(layer: &Layer, content: &Buffer, backdrop: &mut Buffer, maps: &FxMaps, layer_bounds: Rect, patterns: &[Pattern]) {
     let prepared = PreparedPatterns::new(patterns, PREPARED_PATTERN_BYTES);
-    composite_with_effects_prepared(layer, content, backdrop, maps, layer_bounds, &prepared, None);
+    composite_with_effects_prepared(layer, content, backdrop, maps, layer_bounds, &prepared, (None, None));
 }
 
 pub(crate) fn composite_with_effects_prepared(
@@ -2024,8 +2046,9 @@ pub(crate) fn composite_with_effects_prepared(
     maps: &FxMaps,
     layer_bounds: Rect,
     patterns: &PreparedPatterns<'_>,
-    vstroke: Option<VectorStroke<'_>>,
+    preparation: (Option<VectorStroke<'_>>, Option<f32>),
 ) {
+    let (vstroke, quantum) = preparation;
     let big = content.rect;
     let (w, h) = (big.width() as usize, big.height() as usize);
     // The effect shape: the content's alpha (with a split-off vector stroke, `content` is the
@@ -2126,8 +2149,8 @@ pub(crate) fn composite_with_effects_prepared(
         }
     }
     for (_, e) in rev() {
-        if let Effect::GradientOverlay { common, gradient, .. } = e {
-            paint_fx(&mut lay, &full, &FxPaint::Gradient(gradient.clone()), sb, anchor, big, common.blend, common.opacity, patterns)
+        if let Effect::GradientOverlay { common, gradient, dither, .. } = e {
+            paint_gradient(&mut lay, &full, gradient, dither.then_some(quantum), sb, common.blend, common.opacity);
         }
     }
     for (_, e) in rev() {
@@ -2162,7 +2185,10 @@ pub(crate) fn composite_with_effects_prepared(
     if let Some(vs) = &vstroke {
         for (i, ((p, s), a)) in lay.px.iter_mut().zip(&vs.stroke.px).zip(&shape.v).enumerate() {
             if s[3] > 0.0 && inside(*a) {
-                *p = psblend::composite(BlendMode::Normal, *p, [s[0], s[1], s[2], fill * (kmask(i) * s[3] / a).min(1.0)], 1.0);
+                // The vector stroke belongs to the layer, even when its fill was premerged.
+                let rgb =
+                    if premerge { work.px.get(i).map_or(*s, |w| psblend::composite_gamma(layer.blend, *w, [s[0], s[1], s[2], 1.0], 1.0, gamma)) } else { *s };
+                *p = psblend::composite(BlendMode::Normal, *p, [rgb[0], rgb[1], rgb[2], fill * (kmask(i) * s[3] / a).min(1.0)], 1.0);
             }
         }
     }
@@ -3505,3 +3531,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "effects/gradient_overlay_dither_tests.rs"]
+mod gradient_overlay_dither_tests;

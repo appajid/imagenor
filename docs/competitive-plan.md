@@ -1,6 +1,6 @@
 # Competing with Photoshop: Imagenor execution list
 
-Last reviewed/updated: 2026-10-25. Status: active local work. Owner: Appaji Ambarisha.
+Last reviewed/updated: 2026-12-12. Status: active local work. Owner: Appaji Ambarisha.
 
 Success means reliable completion of real image-editing workflows, with strong Indian-language document editing and direct agent automation. Menu count and inherited parity percentages do not establish competitiveness. UI remains English-only. Use public specifications/documentation and original synthetic fixtures; never run or inspect Adobe software. No upload or publication without an explicit owner request.
 
@@ -128,3 +128,311 @@ Searched 95 distinct recent merged PR candidates across ICC, CMYK, filter, crash
 Verified source heads and merge SHAs are recorded in ignored plan/verification/upstream-pr-review-2026-11-11.json. Current evidence: paint127 tests pass, Average10 and eraser10 engine tests pass (one unrelated eraser benchmark ignored). No inherited parity scores changed; broader baseline failures remain separately tracked.
 
 Backport batch final checks: 147 paint/related engine tests pass, one benchmark ignored; strict Clippy, layers31, WASM24+HEIF, formatting/diff and adversarial command sweep (65.76s) pass. Full workspace CI has earlier baseline blockers and is not claimed green. Evidence: plan/verification/upstream-pr-review-2026-11-11.json and adjacent logs (local/ignored). No upload or commit.
+
+
+## Colour backports (2026-12-11)
+
+Locally adapted three merged upstream fixes to Imagenor's pre-reorganisation engine and egui shell:
+
+| Upstream source | Local behaviour |
+|---|---|
+| [#19405](https://github.com/storytold/photocraft/pull/19405), `83ef8c6fc519f185f60f968e65a9a0adabfd20e5` | Quick Export encodes untagged linear RGB32 JPEGs as sRGB when conversion is enabled, after compositing transparency onto the matte. Includes its earlier PNG transfer prerequisite, absent from this fork. Tagged images and conversion-off retain their existing colour routes. Quick Export uses standard Huffman tables because this fork's pinned JPEG decoder misreads optimized baseline scans, including uniform gray at 4:4:4; quality is unchanged, but files can be larger. |
+| [#19079](https://github.com/storytold/photocraft/pull/19079), `dbd5e4eec41837cc5b20d1826356d828ae9693b7` | RGB Info and Color Sampler CMYK percentages use the selected working CMYK profile. Pointer converters and sampler values are cached and refresh after working-profile changes. Other document modes retain the existing conversion route. Uses Imagenor's cached CMS Transform API in place of upstream's newer converter. |
+| [#21032](https://github.com/storytold/photocraft/pull/21032), `09233aa1670f79fbf9fdccd5c41c9e36611e4659` | Color Settings and Proof Setup offer Load for ICC/ICM files. Import validates size, supported class/space and usable transforms; stores exact bytes under a safe name in the app's Profiles folder without overwriting; refreshes menus and selects a compatible field. Capability-scoped automation rejects the ambient filesystem write, including base64 imports. |
+
+Profile defaults, bundled profile bytes, authorised spot-library scope and `.ignr` storage remain unchanged. No physical screen-to-print accuracy claim is implied. Validation results are recorded in the local dev log and `plan/verification/upstream-colour-backports-2026-12-11.json`.
+
+Validation: **63 focused tests pass**, strict all-target Clippy (engine/UI/automation/desktop), adversarial command sweep, layers (31 crates), WASM (24 crates plus HEIF), formatting and whitespace checks pass. Both Load dialogs were rendered offscreen and inspected. The wider export suite retains three PNG failures; the same failures reproduce with the unchanged export module (41 pass/3 fail before, 44 pass/3 fail after adding the three regressions). Full workspace CI is not claimed green.
+
+
+## Five reliability/export backports — 2026-12-12
+
+| Upstream | Local result |
+|---|---|
+| [#10757](https://github.com/storytold/photocraft/pull/10757) | Motion Blur and Emboss halo arithmetic saturates on extreme float inputs. |
+| [#21116](https://github.com/storytold/photocraft/pull/21116) | ICC imports explain successful installation when working-space selection is unavailable. |
+| [#20990](https://github.com/storytold/photocraft/pull/20990) | Quick PNG preserves print resolution independently of descriptive metadata choices. |
+| [#13916](https://github.com/storytold/photocraft/pull/13916) | PNG-24 respects Embed Color Profile; Quick PNG retains its no-ICC choice. |
+| [#17303](https://github.com/storytold/photocraft/pull/17303) | Selected working RGB/Gray profiles describe untagged export copies; existing tags win. Export As, Layers to Files, preserving Save for Web and non-converting Quick WebP covered. Profile reads are gated before floating moves commit. |
+
+The older Layers to Files seam now has explicit ICC option support and a checked Include ICC Profile control. PSD/PSB exports honor the same explicit omission flag. Native `.ignr` documents and profile defaults retain their existing behavior. Picker continuations retain the captured source interpretation; preview caches refresh when working settings change.
+
+**Validation:** 50 focused tests plus 62 IO round trips pass; strict affected-crate/app Clippy, adversarial sweep, layers31 and WASM24+HEIF pass. Final UI/WASM checks cover the checkbox; Export As and Layers to Files were visually inspected. Parity regenerated without menu changes; formatting/whitespace pass.
+
+**Historical verification limitation (corrected below):** that run used an opt-level=0 release harness with ThinLTO and reported PNG decode failures, including Display P3 iCCP. It checked ICC separately with zlib and stripped iCCP only from test decoder input. The subsequent investigation traced those failures to the local build configuration; the old record remains an audit of that run, not the current decoder status. Source heads and original results: `plan/verification/five-upstream-fixes-2026-12-12.json` (local).
+
+
+## PNG/ICC verification correction — 2026-12-12
+
+The earlier diagnosis of decoder defects was incorrect. An independent fdeflate-only
+reproducer reading identical, preverified Python-zlib streams fails with a level-0
+harness plus optimized dependencies and ThinLTO on the installed Rust 1.99.0,
+Apple silicon toolchain. The same streams decode exactly with a level-1 harness,
+normal release optimization, or LTO disabled. Registry source bytes match their
+published crate archives; no dependency or production decoder change is needed.
+
+Added `scripts/check-png.sh` using level-1 engine/UI harnesses and normal optimized
+release dependencies. Restored the complex 64×48 web fixture, removed the test-only
+iCCP stripping, and require complete PNG decoding to agree with an independent
+zlib ICC oracle. New IO regressions cover 224 profile/depth/alpha/compression/Adam7
+combinations and Display P3 PNG → `.ignr` → PNG preservation at both depths.
+
+The three formerly failing exports and all 46 web tests pass. The script passes
+994 tests (897 codec, 37 PNG IO, 54 engine export, 6 UI); the pinned PngSuite test
+compares 162 valid images, and all 62 IO round trips pass. Full workspace CI and
+physical print matching are outside this result. Final lint/build checks and
+reproducer details: `plan/verification/png-decoder-2026-12-12/results.json` (local).
+
+
+## Next ICC and CMYK backports — 2026-12-12
+
+| Upstream | Local result |
+|---|---|
+| [#19312](https://github.com/storytold/photocraft/pull/19312), `7056e8ae62340ba15fea25c88d7a989d65f8ce5c` | Artboards to Files can embed the session working RGB/Gray profile on an untagged export copy. Tagged sources win. Include ICC Profile is checked in the dialog; off omits the file tag while retaining source interpretation. Working-profile reads are authorized before floating moves commit. |
+| [#16653](https://github.com/storytold/photocraft/pull/16653), `13a3c3acaae86a44ae43cd82833eeddab72fbe52` | Completed the missing mode-specific Layers to Files behavior: untagged CMYK exports use the working CMYK profile when ICC is requested; CMYK PNG exports carry no ICC with that option on. Off retains the source profile for rendering and omits it only from output. Existing PSD/PSB omission and checked Layers control are reused; Indexed output and layered TIFF omission are covered. |
+| [#9246](https://github.com/storytold/photocraft/pull/9246), `ed876f35d6defb5fd998e753c5a9b4e26c23c849` | Split Channels uses the native CMYK composite when supported, retaining exact process inks. Ported the missing polarity prerequisite: process channels are grayscale white-paper/dark-ink; Merge CMYK applies the inverse. Extra alpha/spot sample polarity and non-CMYK behavior stay as before; unsupported stacks retain the RGB composite fallback. |
+
+These are adaptations to the older unified engine and its available export formats.
+The newer Artboard PNG-8/PNG-24 aliases and advanced export-options dialog are not
+introduced. Split/Merge preserves process samples; this change does not add
+original-CMYK-profile provenance across the separate grayscale documents.
+No bundled profile bytes, defaults, dependencies or `.ignr` schema were changed.
+Official Pantone datasets remain unbundled; authorised imports only.
+
+Regression coverage includes RGB/Gray at 8/16-bit, CMYK layer exports at 8/16-bit,
+Split/Merge at 8/16/32-bit, exact ICC bytes, embedding choices, source immutability,
+Gray-to-RGB WebP interpretation, invalid flags, and denied working-profile reads
+with floating selections and zero writes. The Artboards checkbox was rendered
+offscreen and visually inspected. Final counts, build checks and the 24 MP read
+benchmark are recorded in `plan/verification/icc-cmyk-batch-2026-12-12/results.json`
+(local). Full workspace CI and physical print matching are not claimed.
+
+Validation: **9 new regression tests pass** (8 engine, 1 UI), with 1,250 successful test executions across the focused batch, existing command suites, artboard integration, PNG/ICC/UI suite, IO round trips, automation, adversarial sweep and benchmark. This execution count includes overlapping filters. Strict engine/UI/automation Clippy, layers31, WASM24+HEIF, formatting and whitespace checks pass; release parity regeneration changes no menu data. In one 6000×4000 read-path comparison, the old RGB route took 2.05 s and native inks 0.33 s. The benchmark uses release dependencies and the documented level-1 verification harness; it excludes complete Split/Merge and does not establish an application-wide throughput claim. All work remains local.
+
+
+## ICC depth conversion and CMYK painting — 2026-12-12
+
+| Upstream | Local result |
+|---|---|
+| [#16571](https://github.com/storytold/photocraft/pull/16571), `e0534fcbcb679cc6e5a794a85a3865604db933aa` | RGB/Gray conversions across 32-bit depth use the document's tone curve and a matching linear ICC profile. Already-linear samples are not decoded twice. Narrowing encodes before quantization and assigns a matching profile. EXR, PNG and BMP regressions verify sample interpretation; P3, per-channel curves, alpha, channels and history covered. |
+| [#16533](https://github.com/storytold/photocraft/pull/16533), `7242b84e344e9e598ac156ebdb3a1ed8543b30c1` | Color Replacement tolerance and foreground conversions use the document CMYK profile, including live dabs after construction. CMYK/8 Color blends complemented CMY directly, retaining backdrop K and alpha and honoring picked CMYK inks. Other CMYK depths/modes retain the RGB formula through the correct profile. |
+| [#19217](https://github.com/storytold/photocraft/pull/19217), `af919b17384ac46ef909412d9a5d981db40a5306` | Gradient's supported blend modes work on four process inks at 8/16-bit. Source inks are rounded to stored levels for exact Hard Mix ties; non-separable K rules and source-over/locked-alpha behavior are covered. Normal, Dissolve, buckets, masks, other models and 32-bit CMYK retain the earlier route. |
+
+Adapted the newer engine split and FillMode API to this older unified engine and
+BlendMode interface. Kept the previous Lab/8 replacement rule and history label.
+Tests use original ink patches and the already licensed GRACoL/SWOP profiles; no
+FOGRA dataset or application-authored image fixtures were added.
+
+One deliberate safety adaptation: depth conversion now returns an error when a
+required RGB ICC transform cannot be constructed, before modifying samples. Its
+smart-object caller propagates the error. This avoids assigning a new profile to
+fallback samples with a different interpretation. The regression checks both
+unchanged pixels/profile and unchanged history on failure.
+
+**15 new regression tests pass.** Full color/paint/algo library and integration
+tests pass (830 active tests, with existing ignored benchmarks); affected engine
+suites, previous ICC/PNG/UI regressions, 62 IO round trips and automation checks
+pass. Strict all-target Clippy, adversarial command sweep, layers31, WASM24+HEIF,
+formatting and whitespace checks pass. A single release-mode 6000×4000 CMYK
+Multiply gradient run improved from 437.62 ms to 229.93 ms using the same fixture.
+This measures the painting call, excluding setup and compilation; the ink values
+change as intended, so it is not a bit-identical-output optimization claim.
+
+No dependencies, bundled profile bytes, working-space defaults, `.ignr` schema or
+UI layout changed. No publication. Full workspace CI, all ICC profile classes and
+physical screen-to-print matching are not claimed. Provenance, exact scope and
+validation: `plan/verification/depth-cmyk-paint-2026-12-12/results.json` (local).
+
+
+## 2026-12-12 — native CMYK previews and Print ICC controls
+
+Locally adapted upstream #9940 (7216959a0a1d24bed3963bfd696229e58c911966)
+and #18932 (d1e58965d8fcc8a50e9053921b599acaaf85b385). Partial CMYK channel
+views and channel thumbnails read the document's composited inks directly,
+retaining rich-black C/M/Y/K identity. Hidden-channel colour views use the
+document's CMYK profile. Composite and ink thumbnails share the existing
+large-document proxy; RGB/Lab paths and texture caching are preserved.
+
+Print shows the document profile, handling, printer profile, rendering intent
+and black-point compensation. Printer-managed controls are disabled, BPC is
+visually unchecked without losing its saved setting, and driver reminders
+explain which colour management to enable. No Color Management hides ICC
+controls. No print-engine or command-parameter change; no physical jobs sent.
+All three modes were visually checked with offscreen screenshots.
+
+Five new regressions pass. Compositor390, channel-view19, Print-filter UI13,
+real-file IO corpus13, IO roundtrip42 and corpus infrastructure15 pass, with
+existing optional tests ignored. Strict compositor/UI/xtask Clippy, layers31,
+WASM24+HEIF, formatting and whitespace pass. The broader IO corpus gate still
+fails an existing SVG rounded-clip unit test in untouched code (382 passed,
+1 failed,2 ignored); real-file integrations were checked separately afterward.
+Two external corpus repository URLs were repaired after a fork-branding 404;
+pinned upstream commits and checksum manifests are unchanged.
+
+#8222 Channel Mixer and #6787 spot dot gain remain deferred. No dependencies,
+profile assets, working-space defaults or native document schema changed in
+this batch. Existing World-Ready text work was preserved. No publication and
+no claim of full CI or physical colour-match verification. Local provenance,
+logs and screenshots: `plan/verification/channel-print-2026-12-12/results.json`.
+
+
+## 2026-12-12 — SVG clipping regression and full IO corpus gate
+
+Resolved the SVG gate failure reported by the channel/Print batch. Its cause was
+a test tied to the old logo's clip-path structure: the current Imagenor icon has
+no clip path. Replaced that stale asset assertion with an original transformed
+single-child clipping fixture. It checks that group collapse keeps the editable
+shape and vector mask, and that inside/outside pixels are clipped correctly.
+The existing multi-child resvg pixel oracle and complex-clip fallback checks
+remain. Production SVG import code and artwork are unchanged.
+
+The complete `xtask test-corpus -p io -- --test-threads=1` gate passes: **903
+passed, zero failed, nine pre-existing ignored, zero filtered out** (383 unit,
+2 additional integration, 518 main integration). This includes the psd-tools
+mutation sweep; no filters or added skips. All pinned corpora verified against
+the existing checksums. SVG-focused14, strict IO all-target Clippy with
+corpus+HEIF, WASM24+HEIF, layers31, formatting and whitespace pass.
+
+This clears the prior SVG limitation for the full IO gate. All changes remain
+local; no commit or publication. Evidence:
+`plan/verification/svg-io-corpus-2026-12-12/results.json`.
+
+
+## 2026-12-12 — PDF ICC embedding and PSD/TIFF merged transparency
+
+Locally adapted #17242 (f373bcb07b217c51e19e72f74d3b44bf0d0867af) to the
+existing single-page PDF writer: Export's profile flag controls ICC attachment,
+while the document keeps its profile during compositing. Convenience export
+retains embedding by default. Tests cover RGB/Display P3, Gray/sGray and CMYK
+at 8/16/32-bit, exact embedded bytes, matching device spaces with embedding off,
+identical decoded image samples and unchanged source data. Untagged documents
+remain untagged. Multipage/spot-plate PDF support remains separate work.
+
+Backported #8877 (4e8605aea96b005bd35efa1b9746c93b0cce748c): PSD recognises
+`MTrn` alongside `Mtrn`, `Mt16` and `Mt32`. High-depth layer blocks follow kept
+markers; opaque saves drop stale merged-transparency markers so a user alpha
+channel is not consumed on reopen. Synthetic layered TIFF cases cover both
+byte orders at 8/16-bit. An additional CMYK regression covers native process
+inks, GRACoL ICC bytes, named alpha and spot planes at all depths with compatibility
+saving on/off, and verifies that export leaves the source unchanged.
+
+Six new regressions pass. The complete IO/PSD corpus gate passes **1345 tests,
+zero failed, nine pre-existing ignored, zero filtered out** (IO908, PSD437),
+including malformed-file mutations. Strict all-target IO/PSD Clippy with
+corpus+HEIF, WASM24+HEIF, layers31, formatting and whitespace pass. Existing
+SVG regression repair and World-Ready text work are preserved. No dependency,
+profile-asset, working-default or `.ignr` schema change; no publication or
+physical print-matching claim. Local patches, snapshots, scope and logs:
+`plan/verification/pdf-icc-psd-alpha-2026-12-12/results.json`.
+
+
+## 2026-12-12 — working-space interpretation and composite-first sRGB export
+
+Locally adapted #17195 (7c645e5266e36f6a674ca8d28a5c904028e32742) and #14312
+(f196cfc0172a1ac016d99f9831672398e41250ea). Untagged RGB/Gray documents use
+Color Settings' selected working profile for display, profile/mode conversion,
+gamut warnings/selections, layer copying and smart-object destination profiles.
+Embedded profiles retain precedence. Canvas and Color Range caches refresh when
+the working interpretation changes. Profile Info reports that interpretation
+without assigning ICC metadata to the document.
+
+The older unified engine also needed an integration bridge to the prior #16571:
+custom untagged working profiles now inform float-depth crossings. Widening
+linearises through that space; narrowing a custom encoded float source avoids
+a second transfer curve. Existing factory/standalone depth behaviour is retained.
+Exact-profile tagging preserves samples, including HDR values. Single-layer
+appearance and undo checks accompany the depth bridge.
+
+Eligible original-size RGB/8 Adobe-RGB-compatible web/Quick Export images now
+blend before conversion to sRGB. The temporary flattened layer preserves alpha.
+Resized exports, other profiles/depths and unsupported layer features retain the
+prior route. Untagged web-export fallback policy is unchanged. No PDF, TIFF or
+PSD source changes belong to this batch. #10260 remains deferred for coordinated
+spot-polarity migration.
+
+**15 new regressions pass; 304 distinct targeted tests pass.** These include the
+affected colour/display/selection/copy/smart/web/mode/image suites, previous ICC
+and CMYK regressions, Color Range and working-profile export UI checks, and the
+adversarial command sweep. Two existing benchmark cases remain ignored. Strict
+all-target engine/UI Clippy, WASM24+HEIF, layers31, formatting and whitespace
+pass. The final untagged-working canvas screenshot was inspected. Tests use our
+own ICC tables and original synthetic samples; the conversion oracle accounts
+for ICC fixed-point coefficient serialisation without relaxing sample checks.
+
+No dependency, ICC asset, working-default or `.ignr` schema change; no commit or
+publication. Full workspace/engine corpus CI and physical print matching are not
+claimed. Evidence and exact limitations:
+`plan/verification/working-space-export-2026-12-12/results.json`.
+
+
+## 2026-12-12 — coordinated PSD spot migration and flattened CMYK channels
+
+Locally adapted the PSD portions of #8885
+(996b55eb41e4b4391ac643fdadf515c2101a071d), together with #10260
+(96b28979cea9572eba59b1a0d00f705f4fc13357). PSD/PSB saves complement spot
+planes into the standard zero=solid-ink convention; alpha and Quick Mask planes
+remain straight. One helper handles complete samples at 8/16/32-bit. The native
+density convention and `.ignr` schema are unchanged. Known earlier straight-spot
+saves retain their ink using the exact legacy metadata rule, and resaves migrate
+them to fresh channel identifiers. Retained 1053 resources are not duplicated.
+
+Flattened PSDs now keep their first spot/alpha channel when their complete names
+identify the extras. Unicode names take precedence; legacy names decode as
+MacRoman without BOM sniffing, with bounded handling of excess/truncated names.
+Resource1067 provides unknown DisplayInfo spots with an alternate matched by
+channel ID. Lab stays native, preserving out-of-RGB-gamut coordinates. Known
+primary colours retain precedence; device CMYK primary/alternate colours use
+the document ICC profile, covered with GRACoL and SWOP fixtures.
+
+The TIFF codec stack (#7415/#8878) remains separate. The current TIFF writer
+continues to warn and omit extra planes; its wrapper now omits fresh PSD IDs for
+those absent planes as well. Historical padded DisplayInfo classification and
+ambiguous mixed-polarity old files remain limitations, as documented in the
+verification report. No official Pantone assets or additional ICC profiles added.
+
+**24 new regressions pass.** The complete IO/PSD corpus gate passes **1369 tests,
+zero failed, nine pre-existing ignored, zero filtered out** (IO928, PSD441).
+Every prior passing corpus test remains present. This includes malformed-file
+mutations, raw PSD/PSB planes, transparent/opaque RGB/Gray/CMYK/Lab at all depths,
+Quick Mask, legacy saves/resaves, exact ICC retention, native Lab alternates,
+MacRoman and Indian Unicode names, and malformed metadata. Strict all-target
+IO/PSD Clippy, WASM24+HEIF, layers31, formatting and whitespace pass.
+
+PSD now directly uses `encoding_rs = "=0.8.42"` for the format's legacy names.
+That exact version already existed in Cargo.lock; all dependency versions and
+checksums are unchanged. The missing locked source was fetched through Cargo.
+Prior World-Ready lock changes are preserved. No commit or publication, and no
+physical print-matching or full-workspace CI claim. Evidence:
+`plan/verification/psd-spot-migration-2026-12-12/results.json`.
+
+
+### Reliability backports — 2026-12-13
+
+Applied upstream #8707 (oversized retouch preflight) and #9324 (one recovery listing per key). The retouch guard rejects excessive input spans before allocating rendered tiles and keeps the exact post-render check; its early estimate is deliberately conservative under brush dynamics. Recovery enumeration now finishes before judging keys, preserves `.ignr`, and rechecks a sidecar around the committed-bundle fallback. Three synthetic paint regressions and three deterministic autosave regressions pass.
+
+Validation: affected paint/native-format suites **301 passed**, zero failed; the complete default pinned corpus (PSD, codecs, IO, engine) **4819 passed**, zero failed, 34 existing opt-in skips. The opt-in adversarial command test also passed. Strict Clippy on all paint/format targets, WASM, layering, formatting and whitespace checks passed. The release benchmark compared identical accepted coverage over 24,046,020 dense pixels: direct-render times [8.667, 6.846, 6.389] ms versus guarded times [9.108, 6.691, 6.156] ms (three single calls; no general speedup claim). Oversized rejection is recorded separately. Evidence: `plan/verification/reliability-backports-2026-12-13/results.json`. No parity score change, new command, commit or publication.
+
+Still open: the renderer has no universal pre-allocation tile ceiling; conservative preflight can reject a dynamically smaller stroke. Broader TIFF extra samples, PDF spot plates and desktop recovery-service runtime checks are separate work.
+
+
+### TIFF ICC and CMYK extra channels — 2026-12-13
+
+Applied #7415 and the TIFF IO portions of #8878, adapted to the existing #8885/#10260 PSD migration. TIFF codecs and flat/layered IO retain up to 16 spot, alpha and Quick Mask planes; channel names, native Lab alternates, ink polarity and identifiers travel with them. CMYK ink metadata and exported CMYK spot colours use the document ICC profile. TIFF ID lists may omit image transparency; TIFF never invokes the legacy straight-PSD heuristic. Existing PSD file behavior is preserved apart from capping legacy Pascal names at 255 bytes.
+
+Validation: full codec/IO/PSD corpus **2308 passed, zero failed, 14 existing skips**; 28 additional active tests and two updated regressions. The six new ICC/CMYK tests include a 96-case native CMYK/profile/depth/compression/embedding matrix. Strict Clippy, WASM (24 crates plus HEIF), native application/CLI checks, layering, formatting and whitespace checks passed. A reproducible release benchmark round-trips native CMYK, ICC and three extra planes at 24 MP; timings and exact commands are in `plan/verification/tiff-icc-cmyk-2026-12-13/results.json`.
+
+Limits: 16 extra planes; saving with user channels omits image transparency from the TIFF composite (layered data retains layer alpha). Layered Lab, PDF Separation, overprint preview and measured press/RIP fidelity remain open. No readiness score changed, commit or upload.
+
+
+### PDF named spot plates and ICC metadata — 2026-12-13
+
+Backported the core of #10384 to the local single-page PDF writer. PDF exports retain named spot channels as overprinting Separation images and Multichannel documents as plates alone. Normal alpha/Quick Mask channels are excluded. CMYK alternates use the document profile; native Lab ink metadata avoids an RGB gamut round trip. `pdfSpotPlates` defaults true in IO, shared save commands and headless automation; explicit false disables plates and refuses a Multichannel file with no image to write. The existing print API and ICC-tagging behavior are preserved.
+
+Validation: full IO/PSD corpus **1391 passed**, zero failures; engine file 70, engine print 43, automation 172 and opt-in adversarial command 1 pass. Ten new regression tests. Ghostscript 10.07.1 tiffsep plus Pillow validate seven named plates byte-for-byte, including nonzero process inks unchanged by spot overprinting. Strict Clippy, WASM24+HEIF, native app/CLI compilation, layering and formatting pass. The 24 MP benchmark and full provenance are in `plan/verification/pdf-spot-icc-2026-12-13/results.json`.
+
+Limits: 8-bit plates, 56 ink plates and a 1 GiB retained image/plate budget. Distinct ink names are required; All/None are refused and process colourant names warn. Plain viewers may show the last plate opaque: use overprint preview or a separating RIP. No PDF/X, multipage/vector output, PDF import or physical press-matching claim. The upstream metadata namespace remains unchanged for compatibility; no licence-dependent Pantone library was added. No score increase, commit or publication.
+
+
+### Priority backlog progress — 2026-12-13
+
+Priority backlog: 20 of 68 upstream entries are now adapted and verified locally. Recovery publication/permissions, PSD text and live shapes, smart-object copy, resampling, JPEG chroma, PNG transparency, Curves tile sharing and GPU effect-map reuse improved. Full engine/UI/GPU suites: 6,581 passed; full IO corpus: 4,866 passed (overlapping suites). The remaining 48 entries and prerequisites are tracked in plan/upstream-pr-inventory-2026-12-13/execution.md. No readiness score or publication changed.

@@ -110,8 +110,47 @@ pub fn bindings(app: &ImagenorApp) -> Vec<(String, KeyboardShortcut)> {
             all.push((id.to_string(), sc));
         }
     }
+    legacy_channel_keys(app, &mut all);
     all.sort_by_key(|(_, sc)| std::cmp::Reverse(sc.modifiers.shift as u8 + sc.modifiers.alt as u8 + sc.modifiers.command as u8));
     all
+}
+
+/// The measured legacy layout; non-RGB mask targets and non-8-bit modes retain default keys.
+pub(crate) fn legacy_channel_layout(app: &ImagenorApp) -> Option<imagenor_engine::prefs::LegacyChannelLayout> {
+    if !app.session.prefs().use_legacy_channel_shortcuts {
+        return None;
+    }
+    let st = app.session.active()?;
+    let mask = app.ui.mask_target && st.active_layer.and_then(|id| st.doc.layer(id)).is_some_and(|l| l.mask.is_some());
+    let measured = st.doc.mode == imagenor_color::ColorMode::Rgb || (st.doc.depth == imagenor_color::SampleType::U8 && !mask);
+    imagenor_engine::prefs::legacy_channel_layout(st.doc.mode).filter(|_| measured)
+}
+fn legacy_channel_keys(app: &ImagenorApp, all: &mut Vec<(String, KeyboardShortcut)>) {
+    let Some(layout) = legacy_channel_layout(app) else { return };
+    let prefs = app.session.prefs();
+    let explicit = |id: &str, sc: &KeyboardShortcut| {
+        prefs.shortcuts.get(id).and_then(|key| parse(key)).is_some_and(|key| key == *sc)
+            || prefs.alternate_shortcuts.get(id).is_some_and(|keys| keys.iter().any(|key| parse(key).is_some_and(|key| key == *sc)))
+    };
+    let keys = imagenor_engine::prefs::legacy_channel_shortcuts(layout);
+    let owned: Vec<_> = keys.iter().filter_map(|(key, _)| parse(key)).collect();
+    all.retain(|(id, sc)| !(imagenor_engine::prefs::replaced_by_legacy_channel_keys(id) && owned.contains(sc) && !explicit(id, sc)));
+    for (key, id) in keys {
+        if prefs.shortcuts.get(id).is_some_and(String::is_empty) {
+            continue;
+        }
+        if let Some(sc) = parse(&key).filter(|sc| !all.iter().any(|(_, binding)| binding == sc)) {
+            all.push((id.into(), sc));
+        }
+    }
+}
+pub(crate) const WEAK_CHANNEL_SELECTION: &str = "Warning: No pixels are more than 50% selected. The selection edges will not be visible.";
+pub(crate) fn warn_weak_channel_load(app: &mut ImagenorApp, id: &str, result: &serde_json::Value) {
+    if (id == "select.loadLuminosity" || id.starts_with("channel.load.slot"))
+        && result.get("noPixelsAbove50Percent").and_then(serde_json::Value::as_bool) == Some(true)
+    {
+        app.ui.open_dialog(crate::state::DialogKind::Error, serde_json::json!({"message":WEAK_CHANNEL_SELECTION}).as_object().cloned().unwrap_or_default());
+    }
 }
 
 /// Where keyboard focus is: nowhere (the canvas), on a widget (a slider, the Curves graph, a
@@ -232,9 +271,13 @@ pub fn dispatch_pressed(app: &mut ImagenorApp, ctx: &egui::Context, focus: Focus
         return false;
     }
     const TEXT_OWNED: [&str; 6] = ["edit.copy", "edit.cut", "edit.paste", "edit.copyMerged", "select.all", "edit.pasteSpecial.pasteInPlace"];
-    let table: Vec<(String, KeyboardShortcut)> =
-        bindings(app).into_iter().filter(|(id, sc)| focus.allows(sc) && !(editing && TEXT_OWNED.contains(&id.as_str()))).collect();
-    let command = |e: &egui::Event| match e {
+    let build = |app: &ImagenorApp| -> Vec<(String, KeyboardShortcut)> {
+        bindings(app).into_iter().filter(|(id, sc)| focus.allows(sc) && !(editing && TEXT_OWNED.contains(&id.as_str()))).collect()
+    };
+    let context = |app: &ImagenorApp| (app.session.active().map(|st| (st.doc.id, st.doc.mode, st.doc.depth)), legacy_channel_layout(app));
+    let mut table = build(app);
+    let mut at_table = context(app);
+    let command = |table: &Vec<(String, KeyboardShortcut)>, e: &egui::Event| match e {
         egui::Event::Key { key, physical_key, pressed: true, modifiers, .. } => {
             let by_position = physical_key
                 .filter(|p| POSITIONAL.contains(p))
@@ -252,10 +295,12 @@ pub fn dispatch_pressed(app: &mut ImagenorApp, ctx: &egui::Context, focus: Focus
         _ => None,
     };
     let mut ran = false;
+    let mut from = 0;
     loop {
         let next = ctx.input_mut(|i| {
-            let (at, hit) = i.events.iter().enumerate().find_map(|(at, e)| Some((at, command(e)?)))?;
+            let (at, hit) = i.events.iter().enumerate().skip(from).find_map(|(at, e)| Some((at, command(&table, e)?)))?;
             i.events.remove(at);
+            from = at;
             Some(hit)
         });
         let Some((id, tab, last)) = next else { break };
@@ -270,6 +315,10 @@ pub fn dispatch_pressed(app: &mut ImagenorApp, ctx: &egui::Context, focus: Focus
         ran = true;
         if key_owner(app, ctx) != owner {
             break;
+        }
+        if context(app) != at_table {
+            table = build(app);
+            at_table = context(app);
         }
     }
     ran

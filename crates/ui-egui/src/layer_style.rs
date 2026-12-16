@@ -159,6 +159,7 @@ fn spec(kind: &str) -> &'static [(&'static str, &'static str, P)] {
             ("from", "From", P::Color),
             ("to", "To", P::Color),
             ("reverse", "Reverse", P::Check),
+            ("dither", "Dither", P::Check),
             ("style", "Style", P::Choice(GSTYLE)),
             ("angle", "Angle", P::Angle),
             ("scale", "Scale", P::Slider(10.0, 150.0, "%")),
@@ -297,7 +298,8 @@ fn values_of(e: &Effect, light: f32) -> Value {
             set(&mut v, "opacity", json!((common.opacity * 100.0).round()));
             set(&mut v, "color", json!(hex(color)));
         }
-        Effect::GradientOverlay { common, gradient: g, interpolation, .. } => {
+        Effect::GradientOverlay { common, gradient: g, dither, interpolation } => {
+            set(&mut v, "dither", json!(dither));
             set(&mut v, "blend", json!(common.blend.label()));
             set(&mut v, "opacity", json!((common.opacity * 100.0).round()));
             let stops = interpolation.as_ref().map_or(&g.stops, |source| &source.stops);
@@ -1697,6 +1699,29 @@ mod tests {
         let items = &d.doc.layer(id).unwrap().effects.items;
         assert_eq!(items.len(), 1, "configured but switched off stays");
         assert!(!items[0].enabled());
+    }
+
+    #[test]
+    fn gradient_overlay_dither_checkbox_is_shown_and_commits_its_value() {
+        use egui_kittest::{Harness, kittest::Queryable};
+        let mut h = Harness::builder().with_size(vec2(1440.0, 1000.0)).with_max_steps(64).build_eframe(|cc| {
+            crate::ImagenorApp::setup_context(&cc.egui_ctx, Default::default());
+            let mut s = session();
+            s.execute("layer.layerStyle.gradientOverlay", json!({"dither": true})).unwrap();
+            let mut app = crate::ImagenorApp::new(s, Default::default());
+            crate::menus::invoke(&mut app, &cc.egui_ctx, "layer.layerStyle.gradientOverlay", Value::Null).unwrap();
+            app
+        });
+        h.run_steps(4);
+        h.get_by_role_and_label(egui::accesskit::Role::CheckBox, "Dither").click();
+        h.run_steps(3);
+        let dialog = h.state().ui.dialogs.last().unwrap();
+        assert_eq!(effects_of(&dialog.fields)[0]["params"]["dither"], false);
+        let id = dialog.id;
+        crate::dialogs::confirm(h.state_mut(), id).unwrap();
+        let st = h.state().session.active().unwrap();
+        let effects = &st.doc.layer(st.active_layer.unwrap()).unwrap().effects.items;
+        assert!(matches!(&effects[0], Effect::GradientOverlay { dither: false, .. }));
     }
 
     #[test]

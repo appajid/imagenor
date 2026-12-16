@@ -842,6 +842,9 @@ pub fn restore(app: &mut ImagenorApp) {
         return;
     }
     let saved = app.session.prefs().panel_layout.clone();
+    if saved.is_null() {
+        return;
+    }
     apply(app, &saved);
     // The floating Brush Settings window is transient, not a dock panel: remembering the
     // workspace must not leave it open on a fresh launch, especially with no document.

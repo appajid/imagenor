@@ -33,6 +33,46 @@ fn gesture_id() -> Id {
     Id::new("pc-field-wheel-gesture")
 }
 
+#[derive(Clone, Copy)]
+struct Focused {
+    widget: Id,
+    field: Id,
+    bar: Option<Rect>,
+}
+
+fn options_scope_id() -> Id {
+    Id::new("imagenor-options-wheel-area")
+}
+
+/// Limits the options bar's number fields to clicked focus and pointer positions in its body.
+pub(crate) struct OptionsScope {
+    ctx: Context,
+    previous: Option<Rect>,
+}
+
+pub(crate) fn options_bar(ui: &Ui) -> OptionsScope {
+    let ctx = ui.ctx().clone();
+    let area = ui.available_rect_before_wrap().intersect(ui.clip_rect());
+    let previous = ctx.data_mut(|d| {
+        let old = d.get_temp::<Rect>(options_scope_id());
+        d.insert_temp(options_scope_id(), area);
+        old
+    });
+    OptionsScope { ctx, previous }
+}
+
+impl Drop for OptionsScope {
+    fn drop(&mut self) {
+        self.ctx.data_mut(|d| {
+            if let Some(previous) = self.previous {
+                d.insert_temp(options_scope_id(), previous);
+            } else {
+                d.remove::<Rect>(options_scope_id());
+            }
+        });
+    }
+}
+
 fn focused_id() -> Id {
     Id::new("pc-field-wheel-focused")
 }
@@ -55,9 +95,12 @@ fn for_field(e: &Event) -> bool {
 pub fn begin_frame(ctx: &Context) {
     ctx.data_mut(|d| d.remove::<Vec<Event>>(taken_id()));
     // (the field's widget id, its slot id): focus is the widget's, a gesture the slot's.
-    let focused = ctx.data(|d| d.get_temp::<(Id, Id)>(focused_id())).filter(|(id, _)| ctx.memory(|m| m.has_focus(*id)));
+    let focused = ctx
+        .data(|d| d.get_temp::<Focused>(focused_id()))
+        .filter(|f| ctx.memory(|m| m.has_focus(f.widget)))
+        .filter(|f| f.bar.is_none_or(|bar| ctx.pointer_hover_pos().is_some_and(|p| bar.contains(p))));
     let (now, wheel) = ctx.input(|i| (i.time, i.events.iter().any(|e| matches!(e, Event::MouseWheel { .. }))));
-    if let Some((_, field)) = focused {
+    if let Some(Focused { field, .. }) = focused {
         let (taken, view_wheel): (Vec<Event>, bool) = ctx.input_mut(|i| {
             let (taken, rest) = std::mem::take(&mut i.events).into_iter().partition(for_field);
             i.events = rest;
@@ -96,12 +139,18 @@ pub fn begin_frame(ctx: &Context) {
 /// Record that value field `id` (whose slot is `field`, as given to [`notches`]) has keyboard
 /// focus this frame, so the wheel is its next frame.
 pub fn set_focused(ctx: &Context, id: Id, field: Id) {
-    ctx.data_mut(|d| d.insert_temp(focused_id(), (id, field)));
+    ctx.data_mut(|d| {
+        let bar = d.get_temp::<Rect>(options_scope_id());
+        d.insert_temp(focused_id(), Focused { widget: id, field, bar });
+    });
 }
 
 /// Wheel notches for the value field `field` in `rect` this frame (up positive, Shift ×10):
 /// all of the wheel while it is `focused`, else a gesture that started with the pointer over it.
 pub fn notches(ui: &Ui, field: Id, focused: bool, rect: Rect) -> f32 {
+    if !focused && ui.data(|d| d.get_temp::<Rect>(options_scope_id())).is_some() {
+        return 0.0;
+    }
     let events: Vec<Event> = if focused {
         ui.data_mut(|d| d.remove_temp::<Vec<Event>>(taken_id())).unwrap_or_default()
     } else {
@@ -379,5 +428,71 @@ mod tests {
             }
         });
         out.textures_delta.clear();
+    }
+}
+
+#[cfg(test)]
+mod options_scope_tests {
+    use super::*;
+    use egui::{Modifiers, MouseWheelUnit, pos2, vec2};
+    use egui_kittest::{Harness, kittest::Queryable};
+    type H = Harness<'static, (f32, f32)>;
+
+    fn harness() -> H {
+        let mut h = Harness::builder().with_size(vec2(320.0, 240.0)).with_step_dt(0.25).build_ui_state(
+            |ui, state: &mut (f32, f32)| {
+                let ready = ui.data_mut(|d| {
+                    let ready = d.get_temp::<bool>(Id::new("options-test-fonts")).unwrap_or(false);
+                    d.insert_temp(Id::new("options-test-fonts"), true);
+                    ready
+                });
+                if !ready {
+                    crate::ImagenorApp::setup_context(ui.ctx(), crate::theme::ThemeKind::ProMedium);
+                    return;
+                }
+                begin_frame(ui.ctx());
+                egui::Panel::top("test-options").exact_size(40.0).show(ui, |ui| {
+                    let _scope = options_bar(ui);
+                    crate::widgets::value_field(ui, &mut state.0, 0.0..=1000.0, "px", 90.0);
+                });
+                let scroll = egui::ScrollArea::vertical().max_height(150.0).show(ui, |ui| {
+                    ui.allocate_space(vec2(200.0, 1200.0));
+                });
+                state.1 = scroll.state.offset.y;
+            },
+            (100.0, 0.0),
+        );
+        h.run_steps(3);
+        h
+    }
+
+    fn wheel(h: &mut H, at: egui::Pos2, lines: f32) {
+        h.hover_at(at);
+        h.run_steps(1);
+        h.event(Event::MouseWheel { unit: MouseWheelUnit::Line, delta: vec2(0.0, lines), phase: egui::TouchPhase::Move, modifiers: Modifiers::NONE });
+        h.run_steps(4);
+    }
+
+    #[test]
+    fn an_options_number_requires_a_click_before_wheel_steps() {
+        let mut h = harness();
+        let at = h.get_by_role(egui::accesskit::Role::SpinButton).rect().center();
+        wheel(&mut h, at, -2.0);
+        assert_eq!(h.state().0, 100.0);
+        h.get_by_role(egui::accesskit::Role::SpinButton).click();
+        h.run_steps(2);
+        wheel(&mut h, at, -2.0);
+        assert_eq!(h.state().0, 98.0);
+        assert_eq!(h.state().1, 0.0);
+    }
+
+    #[test]
+    fn an_options_field_does_not_take_wheel_from_the_canvas() {
+        let mut h = harness();
+        h.get_by_role(egui::accesskit::Role::SpinButton).click();
+        h.run_steps(2);
+        wheel(&mut h, pos2(150.0, 100.0), -2.0);
+        assert_eq!(h.state().0, 100.0);
+        assert!(h.state().1 > 0.0, "the canvas area keeps its wheel");
     }
 }

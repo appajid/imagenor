@@ -1004,6 +1004,7 @@ pub fn options_bar(app: &mut ImagenorApp, ui: &mut egui::Ui) {
                             icons::paint(ui, r, "chevron-down", 10.0, t.text_faint);
                         }
                         widgets::vline(ui, 22.0);
+                        let _wheel_scope = crate::field_wheel::options_bar(ui);
                         if app.ui.transform.is_some() {
                             crate::transform_tool::options_bar(app, ui);
                             return;
@@ -1861,6 +1862,39 @@ pub(crate) fn dock_body(app: &mut ImagenorApp, ui: &mut egui::Ui, group: crate::
     }
 }
 
+fn info_working_cmyk(app: &ImagenorApp, ctx: &egui::Context) -> Option<std::sync::Arc<imagenor_cms::Transform>> {
+    if app.session.active()?.doc.mode != imagenor_doc::ColorMode::Rgb {
+        return None;
+    }
+    let spec = &app.session.color.settings.working_cmyk;
+    let key = egui::Id::new("Info working CMYK converter");
+    type Entry = (String, Option<std::sync::Arc<imagenor_cms::Transform>>);
+    if let Some((stored, converter)) = ctx.data(|d| d.get_temp::<Entry>(key))
+        && stored == *spec
+    {
+        return converter;
+    }
+    let converter = imagenor_engine::sampler_cmds::working_cmyk(&app.session);
+    ctx.data_mut(|d| d.insert_temp(key, (spec.clone(), converter.clone())));
+    converter
+}
+
+/// Flattened/layered storage estimates, cached for this document revision.
+fn info_document_sizes(app: &ImagenorApp, ctx: &egui::Context) -> Option<String> {
+    let st = app.session.active()?;
+    let key = egui::Id::new("imagenor-info-document-sizes");
+    let current = (st.doc.id, st.revision);
+    if let Some((doc, revision, text)) = ctx.data_mut(|d| d.get_temp::<(imagenor_doc::DocId, u64, String)>(key))
+        && (doc, revision) == current
+    {
+        return Some(text);
+    }
+    let (flat, layered) = crate::chrome_ui::document_sizes(&st.doc);
+    let text = format!("Doc: {}/{}", crate::chrome_ui::fmt_bytes(flat), crate::chrome_ui::fmt_bytes(layered));
+    ctx.data_mut(|d| d.insert_temp(key, (current.0, current.1, text.clone())));
+    Some(text)
+}
+
 /// Photoshop's Info panel: colour under the pointer (RGB and CMYK), position, selection size.
 fn info_panel(app: &mut ImagenorApp, ui: &mut egui::Ui) {
     let t = Tokens::get(ui.ctx());
@@ -1868,8 +1902,10 @@ fn info_panel(app: &mut ImagenorApp, ui: &mut egui::Ui) {
         empty(ui, tl!("No document"));
         return;
     };
+    let sizes = info_document_sizes(app, ui.ctx());
     let (rev, size, origin) = (st.revision, st.doc.size, st.doc.ruler_origin);
     let cmyk_space = imagenor_compose::cmyk_space(&st.doc);
+    let working_cmyk = info_working_cmyk(app, ui.ctx());
     // Positions and sizes in the ruler unit (Preferences › Units & Rulers).
     let units = app.session.prefs().units_and_rulers.clone();
     let dpi = st.doc.resolution_dpi as f64;
@@ -1888,19 +1924,33 @@ fn info_panel(app: &mut ImagenorApp, ui: &mut egui::Ui) {
         Some(d) => (None, Some(d.pos)),
         None => (None, None),
     };
-    // The readout averages the Eyedropper's Sample Size, as in Photoshop (#1649).
+    // The readout shares the Eyedropper's bounded box and native ink source.
     let sample_size = app.ui.tool_options.eyedropper_size;
+    let doc_id = st.doc.id;
+    let zoom = app.current_zoom();
     let rgba = pos.and_then(|(x, y)| {
-        if let Some(((cx, cy, cr, cs), v)) = app.info_sample
-            && (cx, cy, cr, cs) == (x, y, rev, sample_size)
+        let key = (doc_id, x, y, rev, sample_size, zoom.to_bits());
+        if let Some((cached, value)) = app.info_sample
+            && cached == key
         {
-            return Some(v);
+            return Some(value);
         }
-        let params = json!({"x": f64::from(x) + 0.5, "y": f64::from(y) + 0.5, "size": sample_size});
-        let v: Vec<f32> = serde_json::from_value(app.session.execute("document.sampleColor", params).ok()?).ok()?;
-        let v = [*v.first()?, *v.get(1)?, *v.get(2)?, *v.get(3)?];
-        app.info_sample = Some(((x, y, rev, sample_size), v));
-        Some(v)
+        let params = json!({"x": f64::from(x) + 0.5, "y": f64::from(y) + 0.5, "size": sample_size, "zoom": zoom});
+        let values: Vec<f32> = serde_json::from_value(app.session.execute("document.sampleColor", params).ok()?).ok()?;
+        let value = [*values.first()?, *values.get(1)?, *values.get(2)?, *values.get(3)?];
+        app.info_sample = Some((key, value));
+        Some(value)
+    });
+    let native = pos.and_then(|(x, y)| {
+        let key = (doc_id, x, y, rev, sample_size, zoom.to_bits());
+        if let Some((cached, value)) = app.info_cmyk_sample
+            && cached == key
+        {
+            return value;
+        }
+        let value = crate::canvas::native_color(app, f64::from(x) + 0.5, f64::from(y) + 0.5, sample_size, "all").map(|(_, inks)| inks);
+        app.info_cmyk_sample = Some((key, value));
+        value
     });
     let mono = theme::mono(11.5);
     let row = |ui: &mut egui::Ui, k: &str, v: String| {
@@ -1917,7 +1967,12 @@ fn info_panel(app: &mut ImagenorApp, ui: &mut egui::Ui) {
         row(&mut cols[0], "B:", rgba.map_or_else(dash, |c| q(c[2]).to_string()));
         // Colour-managed CMYK in percent like Photoshop's readout, through the same conversion as
         // the Color Picker (#8101) and the Color Sampler readout (`sampler_cmds::device_cmyk`).
-        let cmyk = rgba.map(|c| imagenor_color::convert::with_cmyk_space(cmyk_space.as_ref(), || imagenor_engine::sampler_cmds::device_cmyk(c[0], c[1], c[2])));
+        let cmyk = native.map(|inks| inks.map(|value| (value.clamp(0.0, 1.0) * 100.0).round() as i32)).or_else(|| {
+            rgba.map(|c| match &working_cmyk {
+                Some(t) => imagenor_engine::sampler_cmds::device_cmyk_in(t, [c[0], c[1], c[2]]),
+                None => imagenor_color::convert::with_cmyk_space(cmyk_space.as_ref(), || imagenor_engine::sampler_cmds::device_cmyk(c[0], c[1], c[2])),
+            })
+        });
         for (i, k) in ["C:", "M:", "Y:", "K:"].iter().enumerate() {
             row(&mut cols[1], k, cmyk.map_or_else(dash, |c| format!("{}%", c[i])));
         }
@@ -1932,11 +1987,9 @@ fn info_panel(app: &mut ImagenorApp, ui: &mut egui::Ui) {
         row(&mut cols[1], "H:", sel.map_or_else(dash, |r| fy(r.height() as f64)));
     });
     widgets::hairline(ui);
-    ui.label(
-        RichText::new(crate::i18n::fmt(tl!("Doc: {w} × {h} px"), &[("w", &size.width.to_string()), ("h", &size.height.to_string())]))
-            .color(t.text_dim)
-            .size(11.5),
-    );
+    if let Some(text) = sizes {
+        ui.label(RichText::new(text).color(t.text_dim).size(11.5));
+    }
     // Color Sampler points (#1046): each under its number, with its position in the current ruler
     // unit and the same RGB/CMYK readout as the pointer (one composite pixel each).
     let samplers = sampler_readouts(app);
@@ -1969,13 +2022,17 @@ fn info_panel(app: &mut ImagenorApp, ui: &mut egui::Ui) {
 }
 
 /// The Info panel's Color Sampler readouts and the (document, revision) they were composited for.
-pub(crate) type SamplerReadouts = ((imagenor_doc::DocId, u64), std::sync::Arc<Vec<Value>>);
+pub(crate) type SamplerReadouts = ((imagenor_doc::DocId, u64, String), std::sync::Arc<Vec<Value>>);
 
 /// The Color Sampler readouts of the active document, composited once per revision (#4528):
 /// adding, moving or deleting a sampler and every pixel edit bump the revision, so between them
 /// the Info panel reuses them instead of compositing each point through the stack every frame.
 pub(crate) fn sampler_readouts(app: &mut ImagenorApp) -> std::sync::Arc<Vec<Value>> {
-    let Some(key) = app.session.active().map(|s| (s.doc.id, s.revision)) else { return std::sync::Arc::default() };
+    let Some(key) = app.session.active().map(|s| {
+        (s.doc.id, s.revision, if s.doc.mode == imagenor_doc::ColorMode::Rgb { app.session.color.settings.working_cmyk.clone() } else { String::new() })
+    }) else {
+        return std::sync::Arc::default();
+    };
     if let Some((k, v)) = &app.info_samplers
         && *k == key
     {
@@ -2866,7 +2923,21 @@ fn layers(app: &mut ImagenorApp, ui: &mut egui::Ui) {
             };
             actions.push(("layer.new.layer".into(), params));
         }
-        actions.extend(footer_drop(ui, &new_layer, footer_drag, "layer.duplicate"));
+        new_layer.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, tl!("Create a new layer")));
+        if let Some((layer, in_selection)) = footer_drag
+            && dropped_on(ui, &new_layer)
+        {
+            let alt = ui.input(|i| i.modifiers.alt);
+            // Outside a multi-selection keep the existing immediate single-row duplicate.
+            if alt && (in_selection || selection.len() <= 1) {
+                if !in_selection {
+                    actions.push(("layer.select".into(), json!({"layer": layer})));
+                }
+                actions.push(("layer.duplicate".into(), Value::Null));
+            } else {
+                actions.push(("layer.duplicate".into(), if in_selection { json!({}) } else { json!({"layer": layer}) }));
+            }
+        }
         let group = icons::button(ui, "folder", 26.0, false, tl!("Create a new group"));
         if group.clicked() {
             // Multiple selected layers share one group. Shift also groups a single selection.
@@ -3469,7 +3540,10 @@ fn draw_layer_thumb(app: &mut ImagenorApp, ctx: &egui::Context, ui: &egui::Ui, d
         // Gradient fills show the gradient itself (Photoshop); solid ones their colour.
         LayerContent::Fill(f) if crate::gradient_ui::paint_thumbnail(ui, l.id, f, rect) => {}
         LayerContent::Fill(imagenor_doc::Fill::Solid(color)) => {
-            crate::solid_fill_ui::paint_thumbnail(ui, crate::solid_fill_ui::thumbnail_color(app, doc.id, l.id, *color), rect);
+            let space = imagenor_compose::cmyk_space(doc);
+            imagenor_color::convert::with_cmyk_space(space.as_ref(), || {
+                crate::solid_fill_ui::paint_thumbnail(ui, crate::solid_fill_ui::thumbnail_color(app, doc.id, l.id, *color), rect);
+            });
         }
         LayerContent::Fill(_) => {
             let c = [128, 128, 128, 255];
@@ -7581,3 +7655,35 @@ mod sampler_readout_tests {
         assert_eq!(sampler_readouts(&mut app).len(), 2, "so does a new sampler");
     }
 }
+
+#[cfg(test)]
+#[path = "info_working_cmyk_tests.rs"]
+mod info_working_cmyk_tests;
+
+#[cfg(test)]
+mod info_document_size_backport_tests {
+    use super::*;
+    #[test]
+    fn sizes_follow_document_depth_and_edits_without_showing_a_stale_document() {
+        let ctx = egui::Context::default();
+        let mut app = ImagenorApp::new(imagenor_engine::Session::new(), crate::Services::default());
+        assert_eq!(info_document_sizes(&app, &ctx), None);
+        app.run("file.new", json!({"width":100,"height":100,"depth":8,"background":"white"})).unwrap();
+        assert_eq!(info_document_sizes(&app, &ctx).as_deref(), Some("Doc: 29.3K/39.1K"));
+        app.run("layer.new.layer", json!({})).unwrap();
+        app.session
+            .edit("paint", |doc, active| {
+                let bounds = doc.bounds();
+                doc.layer_mut(active.unwrap()).unwrap().surface_mut().unwrap().fill_rect(bounds, &[1.0, 0.0, 0.0, 1.0]);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(info_document_sizes(&app, &ctx).as_deref(), Some("Doc: 29.3K/78.1K"));
+        app.run("file.new", json!({"width":100,"height":100,"depth":16,"background":"white"})).unwrap();
+        assert_eq!(info_document_sizes(&app, &ctx).as_deref(), Some("Doc: 58.6K/78.1K"));
+    }
+}
+
+#[cfg(test)]
+#[path = "priority_followup_ui_tests.rs"]
+mod priority_followup_ui_tests;

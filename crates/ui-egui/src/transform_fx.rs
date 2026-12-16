@@ -237,12 +237,22 @@ pub struct Source<'a> {
 
 /// Composite the moving texels with `work`'s style over `plan.shown`, on transparency. `work`
 /// and `plan` come from [`plan`]; `doc` gives the global light and the patterns.
-pub fn compose(doc: &Document, work: &Layer, plan: &Plan, source: &Source) -> Option<Buffer> {
+pub fn content(plan: &Plan, source: &Source) -> Option<Buffer> {
     let s = plan.scale;
     let to_quad = Homography::rect_to_quad([0.0, 0.0, 1.0, 1.0], source.quad.map(|q| [q[0] * s, q[1] * s]))?;
     let to_unit = to_quad.inverse()?;
     let inside = source.quad.iter().fold([0.0; 2], |c, q| [c[0] + q[0] * s / 4.0, c[1] + q[1] * s / 4.0]);
     let content = resample(source.image, source.uv, &to_unit, inside, plan.content, source.nearest);
+    Some(content)
+}
+
+/// Composite pre-resampled moving pixels through the existing native style pipeline.
+pub fn compose(doc: &Document, work: &Layer, plan: &Plan, source: &Source) -> Option<Buffer> {
+    let pixels = content(plan, source)?;
+    compose_content(doc, work, plan, &pixels)
+}
+
+pub fn compose_content(doc: &Document, work: &Layer, plan: &Plan, content: &Buffer) -> Option<Buffer> {
     let shape: Vec<f32> = content.px.iter().map(|p| p[3]).collect();
     let anchor = work.effects.reference.unwrap_or((f64::from(plan.bounds.x0), f64::from(plan.bounds.y0)));
     let maps = effects::build_maps(work, shape, plan.content, &doc.global_light, &TextureCtx { rect: plan.content, patterns: &doc.patterns, anchor });
@@ -255,7 +265,15 @@ pub fn compose(doc: &Document, work: &Layer, plan: &Plan, source: &Source) -> Op
         let y0 = shown.y0.saturating_add((i * BAND_ROWS) as i32);
         let band = Rect::new(shown.x0, y0, shown.x1, y0.saturating_add((px.len() / width.max(1)) as i32));
         let mut over = Buffer::transparent(band);
-        effects::composite_with_effects(work, &crop(&content, band), &mut over, &maps, plan.bounds, &doc.patterns);
+        effects::composite_with_effects_quantized(
+            work,
+            &crop(content, band),
+            &mut over,
+            &maps,
+            plan.bounds,
+            &doc.patterns,
+            imagenor_compose::adjustment_quantum(doc.depth),
+        );
         for (o, p) in px.iter_mut().zip(over.px) {
             *o = p;
         }
@@ -298,7 +316,7 @@ fn bands<T: Send>(out: &mut [T], len: usize, band: impl Fn(usize, &mut [T]) + Sy
 }
 
 /// `buf` as premultiplied texels.
-fn image(buf: &Buffer) -> ColorImage {
+pub(crate) fn image(buf: &Buffer) -> ColorImage {
     let (w, h) = (buf.rect.width() as usize, buf.rect.height() as usize);
     let mut px = vec![Color32::TRANSPARENT; w * h];
     rows(&mut px, w, 0, |y, row| {
@@ -312,6 +330,20 @@ fn image(buf: &Buffer) -> ColorImage {
 }
 
 /// What a styled preview is drawn from this frame.
+/// Optional native compositing source for a moving layer's clipping group.
+pub trait StyledSource {
+    fn revision(&self) -> u64;
+    fn pixel_cost_ns(&self) -> f64;
+    fn compose(&self, plan: &Plan, content: &Buffer) -> Option<Buffer>;
+}
+
+pub(crate) fn revision_of(revision: u64, layer: &Layer) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (revision, layer.id.0, layer.opacity.to_bits(), layer.fill_opacity.to_bits()).hash(&mut h);
+    h.finish()
+}
+
 pub struct Frame<'a> {
     /// The document: its size, global light and patterns.
     pub doc: &'a Document,
@@ -328,12 +360,20 @@ pub struct Frame<'a> {
     pub zoom: f32,
     /// The pointer is down: composite within the smaller [`budget`].
     pub dragging: bool,
+    pub source: Option<Box<dyn StyledSource + 'a>>,
 }
 
 impl Frame<'_> {
     /// The plan for this frame, the layer it composites and the texel level it reads.
     pub fn plan(&self) -> Option<(Plan, Layer, u32)> {
-        let (plan, work) = plan(self.layer, [self.doc.size.width, self.doc.size.height], self.quad, self.zoom, budget(self.layer, self.dragging))?;
+        let budget = self.source.as_ref().map_or_else(
+            || budget(self.layer, self.dragging),
+            |source| {
+                let ms = if self.dragging { DRAG_MS } else { REST_MS };
+                (ms * 1.0e6 / source.pixel_cost_ns().max(1.)).clamp(MIN_PIXELS, MAX_PIXELS)
+            },
+        );
+        let (plan, work) = plan(self.layer, [self.doc.size.width, self.doc.size.height], self.quad, self.zoom, budget)?;
         let level = PreviewTextures::choose(plan.scale as f32, self.quad_scale, self.nearest).0;
         Some((plan, work, level))
     }
@@ -341,7 +381,11 @@ impl Frame<'_> {
     /// The composite a [`Frame::plan`] describes.
     pub fn compose(&self, plan: &Plan, work: &Layer, level: u32) -> Option<Buffer> {
         let (texels, uv): (Arc<ColorImage>, [f32; 2]) = self.texels.level_image(level)?;
-        compose(self.doc, work, plan, &Source { image: &texels, uv, quad: self.quad, nearest: self.nearest })
+        let source = Source { image: &texels, uv, quad: self.quad, nearest: self.nearest };
+        match &self.source {
+            Some(custom) => custom.compose(plan, &content(plan, &source)?),
+            None => compose(self.doc, work, plan, &source),
+        }
     }
 }
 
@@ -400,7 +444,7 @@ impl StyledPreview {
         let crisp = plan.scale >= 1.0 && frame.zoom >= CRISP_ZOOM;
         let q = frame.quad.map(|q| q.map(f64::to_bits));
         let key = Key {
-            revision: frame.revision,
+            revision: frame.source.as_ref().map_or(frame.revision, |source| source.revision()),
             display_key: display.map_or(0, |d| d.key),
             quad: [q[0][0], q[0][1], q[1][0], q[1][1], q[2][0], q[2][1], q[3][0], q[3][1]],
             plan,
@@ -656,7 +700,15 @@ mod tests {
         let anchor = (f64::from(plan.bounds.x0), f64::from(plan.bounds.y0));
         let maps = effects::build_maps(&work, shape, plan.content, &doc().global_light, &TextureCtx { rect: plan.content, patterns: &[], anchor });
         let mut whole = Buffer::transparent(plan.shown);
-        effects::composite_with_effects(&work, &crop(&content, plan.shown), &mut whole, &maps, plan.bounds, &[]);
+        effects::composite_with_effects_quantized(
+            &work,
+            &crop(&content, plan.shown),
+            &mut whole,
+            &maps,
+            plan.bounds,
+            &[],
+            imagenor_compose::adjustment_quantum(doc().depth),
+        );
         assert_eq!(banded.rect, whole.rect);
         assert!(banded.px == whole.px, "banded and whole composites differ");
         assert!(whole.px.iter().any(|p| is(*p, RED)) && whole.px.iter().any(|p| is(*p, GREEN)) && whole.px.iter().any(|p| is(*p, FILL)));

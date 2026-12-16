@@ -48,17 +48,7 @@ fn main() {
             imagenor_io::import_with_options(name, bytes, opts).map(|r| (r.document, r.warnings)).map_err(|e| e.to_string())
         })),
         export: Some(Box::new(|doc: &imagenor_doc::Document, path: &str, settings: &imagenor_ui_egui::ExportSettings| {
-            let mut opts = imagenor_io::ExportOptions::default();
-            if let Some(q) = settings.jpeg_quality {
-                opts.encode.jpeg_quality = q;
-            }
-            opts.encode.jpeg_format = settings.jpeg_format;
-            opts.encode.webp_lossless = settings.webp_lossless;
-            if let Some(q) = settings.webp_quality {
-                opts.encode.webp_quality = q;
-            }
-            opts.tga_bits = settings.tga_bits;
-            opts.encode.dds = settings.dds;
+            let opts = settings.io_options();
             imagenor_io::export(doc, path, &opts).map(|r| (r.bytes, r.warnings)).map_err(|e| e.to_string())
         })),
         write: Some(Box::new(|path: &str, bytes: &[u8]| imagenor_format::atomic_write(std::path::Path::new(path), bytes).map_err(|e| e.to_string()))),

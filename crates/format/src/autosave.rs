@@ -9,6 +9,7 @@
 //! [`RecoveryStore`] is the app-facing lifecycle: an entry is only deleted once
 //! the document is saved or closed, never just because it was recovered.
 
+use std::collections::BTreeSet;
 #[cfg(not(target_arch = "wasm32"))]
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -157,6 +158,18 @@ impl Drop for Autosaver {
     }
 }
 
+/// Create bundle folder `dir`, and the recovery folder when it is missing. On Unix every folder
+/// made here is owner-only (`0o700`): autosaves are unsaved documents, and with the default mode
+/// other accounts on the machine could read them. A recovery folder that already exists keeps its
+/// mode.
+fn create_owner_only(dir: &Path) -> std::io::Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(dir)
+}
+
 fn worker(rx: Receiver<Job>, bundle: PathBuf, sidecar: PathBuf, last: Arc<Mutex<Option<Result<SaveStats>>>>, completed: CompletedWrites) {
     let mut writer = PcraftWriter::new();
     while let Ok(mut job) = rx.recv() {
@@ -165,7 +178,7 @@ fn worker(rx: Receiver<Job>, bundle: PathBuf, sidecar: PathBuf, last: Arc<Mutex<
             job = newer;
         }
         let r = (|| {
-            std::fs::create_dir_all(&bundle)?;
+            create_owner_only(&bundle)?;
             let stats = writer.save_dir(&job.snapshot, &bundle, &job.opts)?;
             write_sidecar(&sidecar, &serde_json::to_vec_pretty(&job.info)?)?;
             Ok(stats)
@@ -179,38 +192,65 @@ fn worker(rx: Receiver<Job>, bundle: PathBuf, sidecar: PathBuf, last: Arc<Mutex<
     }
 }
 
+/// Publish a recovery sidecar atomically: a flushed temporary file renamed over the old one.
+///
+/// The replacing step is a plain rename on every platform, never `ReplaceFileW` (what
+/// [`crate::atomic::RealFs`] uses on Windows to keep a user file's ACL and named streams). That
+/// call first moves the old file to a backup name and only then moves the new one in, so for a
+/// moment `<key>.json` does not exist: a listing in between took the entry for a sidecar-less
+/// bundle and listed it twice, or not at all (#9034). A rename swaps the name in one step, and
+/// recovery data is private to the app, so there is no metadata to keep.
 fn write_sidecar(path: &Path, bytes: &[u8]) -> Result<()> {
-    #[cfg(unix)]
+    // The atomic writer follows a symlink at its destination; a link planted at the sidecar's
+    // name in the recovery folder must not redirect the write, so it is replaced, not followed.
+    if let Ok(meta) = std::fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
     {
-        use std::os::unix::fs::OpenOptionsExt;
-        struct PrivateFs;
-        impl crate::atomic::AtomicFs for PrivateFs {
-            fn write_new(&self, tmp: &Path, bytes: &[u8]) -> std::io::Result<()> {
+        // Windows removes a directory symlink with `remove_dir`, not `remove_file`.
+        #[cfg(windows)]
+        let dir_link = std::os::windows::fs::FileTypeExt::is_symlink_dir(&meta.file_type());
+        #[cfg(not(windows))]
+        let dir_link = false;
+        if dir_link { std::fs::remove_dir(path)? } else { std::fs::remove_file(path)? }
+    }
+
+    struct SidecarFs;
+    impl crate::atomic::AtomicFs for SidecarFs {
+        // As before: Windows refuses a read-only sidecar up front, Unix replaces it.
+        #[cfg(not(unix))]
+        fn is_readonly(&self, path: &Path) -> bool {
+            crate::atomic::RealFs.is_readonly(path)
+        }
+        fn write_new(&self, tmp: &Path, bytes: &[u8]) -> std::io::Result<()> {
+            #[cfg(unix)]
+            {
                 use std::io::Write;
+                use std::os::unix::fs::OpenOptionsExt;
                 let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(tmp)?;
                 f.write_all(bytes)?;
                 crate::atomic::sync_file(&f)
             }
-            fn rename(&self, from: &Path, to: &Path) -> std::io::Result<()> {
-                crate::atomic::RealFs.rename(from, to)
-            }
-            fn remove(&self, path: &Path) -> std::io::Result<()> {
-                crate::atomic::RealFs.remove(path)
-            }
-            fn sync_dir(&self, dir: &Path) -> std::io::Result<()> {
-                crate::atomic::RealFs.sync_dir(dir)
-            }
-            fn copy_metadata(&self, from: &Path, to: &Path) -> std::io::Result<()> {
-                crate::atomic::RealFs.copy_metadata(from, to)
+            #[cfg(not(unix))]
+            {
+                crate::atomic::RealFs.write_new(tmp, bytes)
             }
         }
-        crate::atomic::atomic_write_with(&PrivateFs, crate::atomic::RenameRetry::platform(), path, bytes)?;
-        Ok(())
+        fn rename(&self, from: &Path, to: &Path) -> std::io::Result<()> {
+            crate::atomic::RealFs.rename(from, to)
+        }
+        // `replace_existing` keeps the trait's default: this same one-step rename.
+        fn remove(&self, path: &Path) -> std::io::Result<()> {
+            crate::atomic::RealFs.remove(path)
+        }
+        fn sync_dir(&self, dir: &Path) -> std::io::Result<()> {
+            crate::atomic::RealFs.sync_dir(dir)
+        }
+        fn copy_metadata(&self, from: &Path, to: &Path) -> std::io::Result<()> {
+            crate::atomic::RealFs.copy_metadata(from, to)
+        }
     }
-    #[cfg(not(unix))]
-    {
-        crate::store::write_atomic(path, bytes)
-    }
+    crate::atomic::atomic_write_with(&SidecarFs, crate::atomic::RenameRetry::platform(), path, bytes)?;
+    Ok(())
 }
 
 fn read_sidecar_bounded(path: &Path, max: usize) -> Option<Vec<u8>> {
@@ -247,32 +287,38 @@ fn read_sidecar_bounded(path: &Path, max: usize) -> Option<Vec<u8>> {
 
 /// Recoverable documents in `recovery_dir`, newest first. A sidecar must be named after its own
 /// (sanitized) key, so a stray or hand-edited one can never point outside the directory.
+///
+/// Each key is looked at once, after the directory has been read: an autosave may publish a
+/// document's first sidecar while the listing runs, and judging the bundle and the sidecar as
+/// each name came up listed that bundle twice, or not at all.
 pub fn list_recovery(recovery_dir: &Path) -> Vec<RecoveryEntry> {
-    let mut out = Vec::new();
     let Ok(rd) = std::fs::read_dir(recovery_dir) else {
-        return out;
+        return Vec::new();
     };
-    for e in rd.flatten() {
-        let p = e.path();
-        if e.file_type().is_ok_and(|ft| ft.is_file())
-            && p.extension().is_some_and(|x| x == "json")
-            && let Some(bytes) = read_sidecar_bounded(&p, 1 << 20)
-            && let Ok(info) = serde_json::from_slice::<RecoveryInfo>(&bytes)
-            && sanitize(&info.key) == info.key
-            && p.file_stem().is_some_and(|stem| *stem == *info.key)
-        {
-            let bundle = recovery_dir.join(format!("{}.ignr", info.key));
-            if bundle.join(crate::store::MANIFEST).is_file() {
-                out.push(RecoveryEntry { info, bundle });
-            }
-        } else if e.file_type().is_ok_and(|ft| ft.is_dir())
-            && let Some(entry) = sidecarless_entry(recovery_dir, &p)
-        {
-            out.push(entry);
-        }
-    }
+    recovery_entries(recovery_dir, rd.flatten().filter_map(|e| e.file_name().into_string().ok()))
+}
+
+// Finish enumerating names before judging any key. Keeping the two phases separate also lets
+// the first-sidecar publication window be exercised deterministically in tests.
+fn recovery_entries(recovery_dir: &Path, names: impl Iterator<Item = String>) -> Vec<RecoveryEntry> {
+    let keys: BTreeSet<String> = names.filter_map(|name| name.strip_suffix(".json").or_else(|| name.strip_suffix(".ignr")).map(str::to_string)).collect();
+    let mut out: Vec<RecoveryEntry> = keys.iter().filter_map(|key| recovery_entry(recovery_dir, key)).collect();
     out.sort_by(|a, b| b.info.saved_at.cmp(&a.info.saved_at).then(a.info.key.cmp(&b.info.key)));
     out
+}
+
+/// `key`'s entry. The sidecar is tried again last: it can appear after the first look, once the
+/// bundle it describes is committed, and is never removed by a save.
+fn recovery_entry(recovery_dir: &Path, key: &str) -> Option<RecoveryEntry> {
+    let bundle = recovery_dir.join(format!("{key}.ignr"));
+    sidecar_entry(recovery_dir, key, &bundle).or_else(|| sidecarless_entry(recovery_dir, &bundle)).or_else(|| sidecar_entry(recovery_dir, key, &bundle))
+}
+
+fn sidecar_entry(recovery_dir: &Path, key: &str, bundle: &Path) -> Option<RecoveryEntry> {
+    let bytes = read_sidecar_bounded(&recovery_dir.join(format!("{key}.json")), 1 << 20)?;
+    let info = serde_json::from_slice::<RecoveryInfo>(&bytes).ok()?;
+    (sanitize(&info.key) == info.key && info.key == key && bundle.join(crate::store::MANIFEST).is_file())
+        .then(|| RecoveryEntry { info, bundle: bundle.to_path_buf() })
 }
 
 /// A committed `<key>.ignr` bundle (its manifest is written last) whose sidecar was never
@@ -281,7 +327,11 @@ pub fn list_recovery(recovery_dir: &Path) -> Vec<RecoveryEntry> {
 /// readable manifest) and bundles with anything at the sidecar's path are not entries.
 fn sidecarless_entry(recovery_dir: &Path, bundle: &Path) -> Option<RecoveryEntry> {
     let key = bundle.file_name()?.to_str()?.strip_suffix(".ignr")?;
-    if key.is_empty() || sanitize(key) != key || std::fs::symlink_metadata(recovery_dir.join(format!("{key}.json"))).is_ok() {
+    if !std::fs::symlink_metadata(bundle).is_ok_and(|m| m.is_dir())
+        || key.is_empty()
+        || sanitize(key) != key
+        || std::fs::symlink_metadata(recovery_dir.join(format!("{key}.json"))).is_ok()
+    {
         return None;
     }
     let meta = std::fs::symlink_metadata(bundle.join(crate::store::MANIFEST)).ok().filter(|m| m.is_file())?;
@@ -426,7 +476,9 @@ fn sweep_orphans(recovery_dir: &Path, min_age: std::time::Duration) {
         }
         // Anything at the sidecar's path (even a broken one) keeps the bundle.
         let has_sidecar = std::fs::symlink_metadata(recovery_dir.join(format!("{key}.json"))).is_ok();
-        let parts = [path.clone(), path.join("tiles"), path.join("blobs")];
+        // Do not traverse linked tile/blob folders during orphan cleanup.
+        let real_dir = |p: PathBuf| std::fs::symlink_metadata(&p).is_ok_and(|m| m.is_dir()).then_some(p);
+        let parts: Vec<PathBuf> = [Some(path.clone()), real_dir(path.join("tiles")), real_dir(path.join("blobs"))].into_iter().flatten().collect();
         // A committed bundle is recoverable work: keep exactly what `list_recovery` lists.
         if !has_sidecar && sidecarless_entry(recovery_dir, &path).is_none() && parts.iter().all(|p| untouched_for(p, min_age, true)) {
             let _ = std::fs::remove_dir_all(&path);
@@ -580,6 +632,121 @@ mod tests {
         sweep_orphans(&dir, std::time::Duration::ZERO);
         assert!(!partial.exists() && !broken.exists());
         assert!(dir.join("first.ignr").is_dir());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod listing_race_tests {
+    use super::*;
+
+    type SavedRecovery = (PathBuf, Arc<Document>, Vec<u8>);
+
+    fn fixture(label: &str) -> std::result::Result<SavedRecovery, Box<dyn std::error::Error>> {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("ignr-listing-{label}-{}-{id}", std::process::id()));
+        let doc =
+            Arc::new(Document::new("Recovery", imagenor_doc::Size { width: 4, height: 4 }, imagenor_color::ColorMode::Cmyk, imagenor_color::SampleType::U16));
+        let saver = Autosaver::new(&dir, "first");
+        saver.request(doc.clone(), 7, Some("/work/original.ignr".into()), SaveOptions::default());
+        saver.flush().ok_or("save did not run")??;
+        let sidecar = std::fs::read(dir.join("first.json"))?;
+        std::fs::remove_file(dir.join("first.json"))?;
+        Ok((dir, doc, sidecar))
+    }
+
+    #[test]
+    fn first_sidecar_published_between_names_is_listed_once() {
+        let (dir, doc, sidecar) = fixture("between").unwrap();
+        let mut step = 0;
+        let names = std::iter::from_fn(|| {
+            step += 1;
+            match step {
+                1 => Some("first.ignr".to_string()),
+                2 => {
+                    std::fs::write(dir.join("first.json"), &sidecar).unwrap();
+                    Some("first.json".to_string())
+                }
+                _ => None,
+            }
+        });
+        let entries = recovery_entries(&dir, names);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].info.revision, 7);
+        assert_eq!(entries[0].info.original_path.as_deref(), Some("/work/original.ignr"));
+        assert_eq!(recover(&entries[0]).unwrap(), *doc);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn sidecar_published_after_its_name_was_read_is_not_missed() {
+        let (dir, doc, sidecar) = fixture("after-name").unwrap();
+        let mut step = 0;
+        let names = std::iter::from_fn(|| {
+            step += 1;
+            match step {
+                1 => Some("first.json".to_string()),
+                2 => {
+                    std::fs::write(dir.join("first.json"), &sidecar).unwrap();
+                    Some("first.ignr".to_string())
+                }
+                _ => None,
+            }
+        });
+        let entries = recovery_entries(&dir, names);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].info.revision, 7);
+        assert_eq!(recover(&entries[0]).unwrap(), *doc);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn invalid_sidecars_and_non_directory_bundles_are_not_recovery_entries() {
+        let (dir, _, sidecar) = fixture("invalid").unwrap();
+        std::fs::write(dir.join("first.json"), b"{broken").unwrap();
+        assert!(list_recovery(&dir).is_empty());
+        let mut info: RecoveryInfo = serde_json::from_slice(&sidecar).unwrap();
+        info.key = "../outside".into();
+        std::fs::write(dir.join("first.json"), serde_json::to_vec(&info).unwrap()).unwrap();
+        assert!(list_recovery(&dir).is_empty());
+        std::fs::remove_file(dir.join("first.json")).unwrap();
+        std::fs::write(dir.join("file.ignr"), b"not a bundle").unwrap();
+        std::fs::create_dir(dir.join("empty.ignr")).unwrap();
+        let entries = list_recovery(&dir);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].info.key, "first");
+        assert_eq!(entries[0].info.revision, 0);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(list_recovery(&dir).is_empty());
+    }
+    #[cfg(unix)]
+    #[test]
+    fn symlinks_in_the_recovery_folder_are_replaced_or_skipped_never_followed() {
+        let dir = std::env::temp_dir().join(format!(
+            "ignr-links-{}-{}",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0)
+        ));
+        let outside = dir.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        // A sidecar name that links to a file elsewhere: the write replaces the link.
+        let victim = outside.join("victim.txt");
+        std::fs::write(&victim, b"keep").unwrap();
+        let sidecar = dir.join("k.json");
+        std::os::unix::fs::symlink(&victim, &sidecar).unwrap();
+        write_sidecar(&sidecar, b"{}").unwrap();
+        assert_eq!(std::fs::read(&victim).unwrap(), b"keep");
+        assert_eq!(std::fs::read(&sidecar).unwrap(), b"{}");
+        // A bundle whose `tiles` links elsewhere: the sweep leaves the linked folder's files.
+        let stale = outside.join(".x.4294967294-0.pcsave.tmp");
+        std::fs::write(&stale, b"tmp").unwrap();
+        let bundle = dir.join("doc-1.ignr");
+        std::fs::create_dir_all(&bundle).unwrap();
+        std::os::unix::fs::symlink(&outside, bundle.join("tiles")).unwrap();
+        std::fs::write(dir.join("doc-1.json"), b"{}").unwrap();
+        sweep_orphans(&dir, std::time::Duration::ZERO);
+        assert!(stale.is_file(), "files behind a linked tiles folder are not swept");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

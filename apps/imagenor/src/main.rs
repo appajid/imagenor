@@ -154,6 +154,8 @@ fn main() -> eframe::Result {
     // names the argument on standard error and exits 2, so a launcher sees the failure. Neither
     // panics when the stream is closed or a pipe (`imagenor --help | head -1`).
     let launch = launch_args::parse(launch_args::command(), std::env::args_os().skip(1)).unwrap_or_else(|e| e.exit());
+    // Imported ICCs share the app settings location, including portable configurations.
+    imagenor_engine::installed_profiles::set_user_dir(services::config_dir().map(|d| d.join("Profiles")));
     let launch_args::FileNames { openable: files, unreadable: unreadable_paths } = launch.file_names();
     let launch_args::LaunchArgs {
         files: _,
@@ -546,12 +548,13 @@ fn main() -> eframe::Result {
                 let _ = tablet_monitor.set(monitor);
             }
             #[cfg(target_os = "windows")]
-            if let Some(monitor) = tablet::install_windows() {
+            if let Some(monitor) = tablet::install_windows(&cc.egui_ctx) {
                 let _ = tablet_monitor_win.set(monitor);
             }
             #[cfg(target_os = "linux")]
             tablet::spawn_x11(&app.stylus.feed, display);
             app.services.right_button_down = tablet::right_button_service();
+            app.services.pen_barrel = tablet::pen_barrel_service();
             // Paths on the command line (Linux/Windows file associations, `imagenor a.psd`).
             app.open_paths(&files);
             if !unreadable_paths.is_empty() {

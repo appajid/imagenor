@@ -16,12 +16,39 @@ const BAND_BYTES: usize = 32 << 20;
 /// Decodes a flat image into a single-layer document; a TIFF with Photoshop layer data opens
 /// layered (see [`crate::tiff_layers`]).
 pub fn import_flat(name: &str, bytes: &[u8]) -> Result<ImportResult, IoError> {
+    import_flat_with_options(name, bytes, &crate::ImportOptions::default())
+}
+
+fn decode_limits(opts: &crate::ImportOptions) -> codecs::Limits {
+    let mut limits = codecs::Limits::default();
+    if opts.flat_max_pixel_bytes > 0 {
+        limits.max_alloc = limits.max_alloc.min(opts.flat_max_pixel_bytes);
+    }
+    limits
+}
+fn admit_decoded(img: &Image, opts: &crate::ImportOptions) -> Result<(), IoError> {
+    let limit = if opts.psd_max_pixel_bytes > 0 { opts.psd_max_pixel_bytes } else { opts.flat_max_pixel_bytes.saturating_mul(3) };
+    if limit == 0 {
+        return Ok(());
+    }
+    let (w, h) = img.dimensions();
+    let depth = if img.sample_type() == CSample::F16 { 32 } else { (img.sample_type().bytes() * 8) as u16 };
+    let required = crate::pixel_budget::estimate(w, h, img.layout().channels() as u16, depth, &[]).saturating_add(img.data().len() as u64);
+    crate::pixel_budget::check(required, limit)
+}
+
+pub(crate) fn import_flat_with_options(name: &str, bytes: &[u8], opts: &crate::ImportOptions) -> Result<ImportResult, IoError> {
     // Detected once; every step below branches on it.
     let format = codecs::detect(bytes);
     if format == Some(Format::Tiff) {
-        return import_tiff_page(name, bytes, None);
+        return import_tiff_page_with_options(name, bytes, None, opts);
     }
-    let img = codecs::decode_as(format.ok_or(codecs::CodecError::UnknownFormat)?, bytes)?;
+    let img = codecs::decode_as_with(
+        format.ok_or(codecs::CodecError::UnknownFormat)?,
+        bytes,
+        &codecs::DecodeOptions { limits: decode_limits(opts), ..Default::default() },
+    )?;
+    admit_decoded(&img, opts)?;
     // A palette BMP, PNG or GIF opens in Indexed Color mode with its colour table, as in
     // Photoshop (#3802, #4804, #7886). A GIF is always palette-based: the first frame's table.
     let palette = match format {
@@ -227,15 +254,19 @@ pub fn tga_alpha_channel_to_transparency(doc: &mut Document) {
 /// full-resolution one), `Some(i)` an index into [`codecs::tiff_info`]'s pages (every IFD and
 /// SubIFD). A page with Photoshop layer data opens layered.
 pub fn import_tiff_page(name: &str, bytes: &[u8], page: Option<usize>) -> Result<ImportResult, IoError> {
+    import_tiff_page_with_options(name, bytes, page, &crate::ImportOptions::default())
+}
+fn import_tiff_page_with_options(name: &str, bytes: &[u8], page: Option<usize>, opts: &crate::ImportOptions) -> Result<ImportResult, IoError> {
     // The orientation is applied after the layer check: rotating the composite but not the
     // layers would misalign them, so a layered TIFF keeps its stored orientation.
-    let keep = codecs::DecodeOptions { keep_orientation: true, ..Default::default() };
+    let keep = codecs::DecodeOptions { keep_orientation: true, limits: decode_limits(opts) };
     let (img, orientation) = match page {
         None => (codecs::decode_with(bytes, &keep)?, codecs::tiff_orientation(bytes)),
         Some(p) => (codecs::decode_tiff_page(bytes, p, &keep)?, codecs::tiff_page_orientation(bytes, p)),
     };
+    admit_decoded(&img, opts)?;
     if let Some(layers) = img.meta.photoshop_layers.as_deref().filter(|l| !l.is_empty()) {
-        let mut r = crate::tiff_layers::import_layered(name, &img, layers)?;
+        let mut r = crate::tiff_layers::import_layered_with_budget(name, &img, layers, opts.psd_max_pixel_bytes)?;
         if orientation != 1 {
             r.warnings.push("the TIFF's orientation tag was ignored so the layers stay aligned with the image".to_string());
         }
@@ -281,6 +312,7 @@ pub(crate) fn image_to_document(name: &str, img: &Image) -> Result<ImportResult,
     };
     doc.layers.push(layer);
     doc.icc_profile = img.icc.clone().map(Arc::new);
+    warnings.extend(crate::tiff_layers::channels_from_extras(&mut doc, img));
     doc.metadata.exif = img.meta.exif.clone().map(Arc::new);
     doc.metadata.xmp = img.meta.xmp.as_deref().map(Arc::from);
     doc.metadata.text = img.meta.text.clone();
@@ -667,6 +699,9 @@ pub(crate) fn export_flat_with(doc: &Document, format: Format, opts: &ExportOpti
     }
     if format == Format::Tga {
         img = tga_image(doc, img, opts.tga_bits, &mut warnings)?;
+    }
+    if format == Format::Tiff {
+        warnings.extend(crate::tiff_layers::stamp_flat_channels(doc, &mut img));
     }
     encode_image(&img, format, opts, warnings)
 }

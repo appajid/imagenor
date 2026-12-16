@@ -574,11 +574,22 @@ pub fn white_balance_gains(temperature: f32, tint: f32) -> [f32; 3] {
 /// Runs the Camera Raw pipeline on straight RGBA pixels (`w × h`, display-encoded RGB).
 /// `float` keeps values above 1 (32-bit documents).
 pub fn develop(px: &mut [[f32; 4]], w: usize, h: usize, p: &CameraRaw, float: bool) {
+    let _ = develop_until(px, w, h, p, float, &|| false);
+}
+
+/// Develop with cancellation checks between stages. A false result contains partial pixels and must not be published.
+pub fn develop_until(px: &mut [[f32; 4]], w: usize, h: usize, p: &CameraRaw, float: bool, stop: &dyn Fn() -> bool) -> bool {
+    if stop() {
+        return false;
+    }
     if px.is_empty() || p.is_identity() {
-        return;
+        return true;
     }
     let ps = p.pixel_scale.clamp(0.01, 1.0);
     let long = w.max(h) as f32;
+    if stop() {
+        return false;
+    }
     // 1. White balance + exposure in linear light.
     if !p.wb_neutral() {
         let mut g = white_balance_gains(p.temperature, p.tint);
@@ -592,9 +603,15 @@ pub fn develop(px: &mut [[f32; 4]], w: usize, h: usize, p: &CameraRaw, float: bo
             }
         });
     }
+    if stop() {
+        return false;
+    }
     // 2. Dehaze.
     if p.dehaze != 0.0 {
         dehaze(px, w, h, p.dehaze / 100.0);
+    }
+    if stop() {
+        return false;
     }
     // 3. Tone. Highlights and Shadows: a local Laplacian filter (see `local_tone`).
     if p.highlights != 0.0 || p.shadows != 0.0 {
@@ -631,12 +648,18 @@ pub fn develop(px: &mut [[f32; 4]], w: usize, h: usize, p: &CameraRaw, float: bo
             }
         });
     }
+    if stop() {
+        return false;
+    }
     // 3b. Whites and Blacks: global curves adapted to the image's black and white points.
     if p.whites != 0.0 || p.blacks != 0.0 {
         let enc = Encoding::of(p.encoding_gamma);
         let (bp, wp) = luminance_points(px, w, h, enc);
         let (xw, xb) = whites_blacks::amounts(p.whites.clamp(-100.0, 100.0), p.blacks.clamp(-100.0, 100.0), bp, wp);
         whites_blacks::apply(px, w, xw, xb, enc);
+    }
+    if stop() {
+        return false;
     }
     // 4–7: per-pixel colour stages.
     let need_color = p.vibrance != 0.0 || p.saturation != 0.0 || !p.curves_neutral() || !p.hsl_neutral() || !p.grade_neutral();
@@ -723,13 +746,22 @@ pub fn develop(px: &mut [[f32; 4]], w: usize, h: usize, p: &CameraRaw, float: bo
             }
         });
     }
+    if stop() {
+        return false;
+    }
     // 8. Detail.
     if p.noise_luminance > 0.0 || p.noise_color > 0.0 || p.sharpen_amount > 0.0 {
         detail(px, w, h, p, ps);
     }
+    if stop() {
+        return false;
+    }
     // 9. Effects.
     if p.vignette_amount != 0.0 {
         vignette(px, w, h, p);
+    }
+    if stop() {
+        return false;
     }
     if p.grain_amount > 0.0 {
         let cell = 1.0 + p.grain_size / 25.0;
@@ -750,6 +782,9 @@ pub fn develop(px: &mut [[f32; 4]], w: usize, h: usize, p: &CameraRaw, float: bo
             }
         });
     }
+    if stop() {
+        return false;
+    }
     if !float {
         for q in px.iter_mut() {
             for c in 0..3 {
@@ -757,6 +792,7 @@ pub fn develop(px: &mut [[f32; 4]], w: usize, h: usize, p: &CameraRaw, float: bo
             }
         }
     }
+    !stop()
 }
 
 /// The image's black and white points as sRGB-encoded grey levels: the 3rd percentile of the

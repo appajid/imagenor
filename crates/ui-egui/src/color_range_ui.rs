@@ -201,6 +201,10 @@ fn query_key(app: &ImagenorApp, params: &Value) -> u64 {
         (setup.profile.content_hash(), setup.intent, setup.bpc, setup.simulate_paper, setup.kind).hash(&mut key);
         (proof.enabled, proof.gamut_warning, proof.gamut_threshold.to_bits()).hash(&mut key);
     }
+    for mode in [imagenor_doc::ColorMode::Rgb, imagenor_doc::ColorMode::Grayscale] {
+        app.session.color.working_space_spec(mode).hash(&mut key);
+    }
+    app.session.color.settings.intent().id().hash(&mut key);
     key.finish().max(1)
 }
 
@@ -253,7 +257,7 @@ fn proxy_mask(app: &ImagenorApp, proxy: &Document, k: u32, params: &Value) -> Re
     }
     if params.get("select").and_then(Value::as_str) == Some("outOfGamut") {
         let pv = app.session.color.proof(proxy.id);
-        let (m, _) = imagenor_engine::color_cmds::gamut_mask(proxy, &pv.setup, pv.gamut_threshold).map_err(|e| e.to_string())?;
+        let (m, _) = app.session.color.gamut_mask(proxy, &pv.setup, pv.gamut_threshold).map_err(|e| e.to_string())?;
         let invert = params.get("invert").and_then(Value::as_bool).unwrap_or(false);
         let mut mask: Vec<f32> = m.iter().map(|v| f32::from(*v) / 255.0).map(|v| if invert { 1.0 - v } else { v }).collect();
         scope_preview(proxy, params, &mut mask);
@@ -1301,5 +1305,22 @@ mod tests {
         assert!(h.query_by_label_contains("Color Range preview unavailable").is_some(), "and shown");
         set(&mut h, "select", json!("reds"));
         assert!(h.state().color_range.as_ref().unwrap().error.is_none(), "and cleared once the preview works again");
+    }
+}
+
+#[cfg(test)]
+mod working_space_backport_tests {
+    use super::*;
+    #[test]
+    fn working_space_changes_invalidate_colour_range_preview_queries() {
+        let mut app = ImagenorApp::new(imagenor_engine::Session::new(), crate::Services::default());
+        app.session.execute("file.new", serde_json::json!({"width":8,"height":8})).unwrap();
+        let params = serde_json::json!({"select":"outOfGamut"});
+        let before = query_key(&app, &params);
+        app.session.execute("edit.colorSettings", serde_json::json!({"workingRgb":"prophoto-compat"})).unwrap();
+        let rgb = query_key(&app, &params);
+        assert_ne!(before, rgb);
+        app.session.execute("edit.colorSettings", serde_json::json!({"workingGray":"gray-gamma-2.2"})).unwrap();
+        assert_ne!(rgb, query_key(&app, &params));
     }
 }

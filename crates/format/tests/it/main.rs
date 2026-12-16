@@ -9,3 +9,5 @@ mod float_roundtrip;
 mod layer_labels;
 mod roundtrip;
 mod smart_contents;
+
+mod channel_mixer_cmyk;

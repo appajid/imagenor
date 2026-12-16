@@ -35,10 +35,10 @@ t.eval(&[1.0, 0.0, 0.0], &mut out);                        // exact single colou
 * Exact path: a float stage pipeline (curves, matrices, CLUTs, Lab↔XYZ, PCS encodings, BPC /
   absolute scaling). Float buffers use it by default (`TransformOptions::precise_float`).
 * Integer buffers: matrix/TRC chains use per-code input tables + matrix + output tables indexed
-  by `x^(1/4)` (accurate near black even for pure gamma curves); chains containing a CLUT are
-  sampled into a device link (33³ for 3 inputs, 17⁴ for 4, 4096 for 1) evaluated with
-  tetrahedral interpolation (4D: linear on the first input between two tetrahedra); purely
-  analytic chains (e.g. Lab ↔ RGB) are evaluated exactly. Buffers ≥ 16k pixels run on rayon
+  by `x^(1/4)` (accurate near black even for pure gamma curves); chains containing a CLUT evaluate the original profile stages with output shaper tables.
+  Lab-indexed output CLUTs use trilinear interpolation, while device-indexed tables use
+  tetrahedral interpolation (4D: linear between two tetrahedra). Purely analytic chains
+  (e.g. Lab ↔ RGB) are evaluated exactly. Buffers ≥ 16k pixels run on rayon
   (native only).
 * GPU matrix/TRC display transforms reuse the 4097-entry input curves, 3×3 matrix plus
   offsets, and 4096-entry output curves indexed by `x^(1/4)`. Each channel is interpolated
@@ -86,11 +86,137 @@ profile for production print.
 
 * v4.4 `mpet` (multiProcessElements, D2Bx/B2Dx) tags, named colour, device link and abstract
   profiles as transform endpoints, `chad`-based adaptation of v2 absolute colorimetry.
-* BPC destination black uses the BToA/AToB round trip directly (Adobe's curve fit for
-  ill-behaved LUT profiles is not implemented); v2/v4 perceptual reference black mixing is not
-  modelled beyond the PRMG black for v4 LUT profiles.
 * Profile ID (MD5) is not computed when writing (left zero, which the spec allows).
 
 ## Downloaded profiles
 
 `bundled::PROFILES` contains unchanged sRGB2014, GRACoL2013 CRPC6 and SWOP2013 C3 CRPC5 profiles for offline use. These have separate profile licences; see `profiles/LICENSE-ICC.txt`, `profiles/LICENSE-IDEAlliance.txt` and `profiles/sources.json` for source URLs and SHA-256 pins. They are explicit choices, not new defaults. GRACoL/SWOP describe specific reference printing conditions; use the printer/ink/paper profile or condition specified by the print provider. `BundledProfile::profile` returns a parse error rather than substituting another profile.
+
+## Little CMS accuracy regression (2026-12-15)
+
+Lab-indexed output LUTs use trilinear interpolation; device-indexed LUTs retain tetrahedral
+interpolation. BPC detects intent-specific source black and fits the destination shadow ramp
+using the public [ICC procedure](https://archive.color.org/files/BlackPointCompensation.pdf).
+V4 LUT perceptual/saturation links include reference-medium black mapping even with optional
+BPC disabled. Signed XYZ survives the PCS bridge. Integer transforms evaluate the original
+profile stages with output shaper tables, avoiding an additional coarse device-link grid.
+
+`cargo test -p imagenor-cms` runs 19,152 independent Little CMS 2.19 golden comparisons without
+a C dependency. To regenerate and run the denser live oracle with an installed Little CMS:
+
+```sh
+python3 scripts/check-cms-lcms.py --out /tmp/imagenor-cms-oracle
+```
+
+The 672,240 live sample conversions cover eleven exact serialized profiles, RGB and CMYK,
+all rendering intents, BPC on/off and 8/16/32f. Maximum SDR error is 2/255 (float 1.553/255;
+16-bit 399 code values); alpha and a second extra channel are preserved exactly. The six
+previously documented relative+BPC inputs now differ by at most 1/255, previously 14/255.
+Float SDR comparison clips both outputs to [0,1]; the editor's signed gamma/HDR extension
+remains intentional and is not claimed to match Little CMS outside that range. These tests
+establish implementation agreement, not physical printer accuracy or certification.
+
+The initial accuracy implementation had a performance cost: a generated 24 MP Display P3→CMYK8 conversion measured
+about 57 ms before and 555 ms after (three-run medians, local release build); profile setup
+fell from about 5.35 ms to 0.31 ms. Further acceleration must retain the oracle budget.
+Full measurements and original profile hashes are in
+`plan/verification/cms-lcms-accuracy-2026-12-15/`.
+
+## RGB→CMYK acceleration (2026-12-15)
+
+A compiled RGB shaper/XYZ/Lab prefix now retains the original CMYK CLUT instead of resampling
+it into a device link. RGB8 uses exact per-code XYZ contributions with the reference f64
+accumulation order; bulk RGB16 uses exact per-code tone tables created lazily. Small 16-bit
+swatches skip that construction. A shared 65,537-entry CIE 1D table handles the smooth cubic
+branch, with exact signed linear-toe and out-of-range fallbacks. Direct Lab encoding and
+four-channel interpolation avoid unnecessary stage dispatch and enable channel-wise work.
+Unsupported prefixes and CLUT layouts retain their generic stages. Precise float buffers retain the complete reference math; eligible prefixes use exact compiled evaluation.
+
+Matched 24 MP release benchmarks (three warm samples, separate cold timing):
+
+| Destination | Input | Before (ms) | After (ms) | Speedup |
+|---|---|---:|---:|---:|
+| synthetic | repeating8 | 407.3 | 101.3 | 4.02× |
+| synthetic | random8 | 442.3 | 100.6 | 4.40× |
+| synthetic | random16 | 419.7 | 128.1 | 3.28× |
+| synthetic | random32 | 402.4 | 339.1 | 1.19× |
+| gracol | repeating8 | 482.8 | 208.8 | 2.31× |
+| gracol | random8 | 496.6 | 227.9 | 2.18× |
+| gracol | random16 | 489.2 | 245.4 | 1.99× |
+| gracol | random32 | 436.7 | 454.0 | 0.96× |
+
+The original repeating fixture has the same checksum before and after. Integer random colors
+may round differently by one code; the local exhaustive gate checked all 16,777,216 P3 RGB8
+colors against precise evaluation, maximum 1/255 difference (761 changed channel values out
+of 67,108,864). Frozen Little CMS tolerances remain unchanged: 1,344,480 comparisons across
+small and warmed 16-bit conversions pass at ≤2/255 SDR error, and the original P3/GRACoL gap
+stays within 1/255. The existing 19,152 reference rows were not regenerated or relaxed.
+
+The shared CIE table costs approximately 256 KiB once per process; per-transform RGB8
+contributions cost 18 KiB, and an exercised bulk RGB16 path adds 768 KiB lazily. This trades
+bounded memory for throughput. Historical coarse-grid timings are not a precision target;
+current acceleration keeps the profile's original interpolation.
+
+Evidence and reproduction:
+`plan/verification/cms-rgb-cmyk-performance-2026-12-15/`.
+The live oracle accepts `--warm-u16` to exercise precomputed integer tables independently.
+
+## Exact float32 RGB→CMYK acceleration (2026-12-15)
+
+Eligible precise float buffers now use a compiled RGB/XYZ/Lab prefix with the original CIE
+math and original destination CLUT. Floats whose bits exactly match normalized RGB8 or RGB16
+values reuse exact tone evaluations; neighboring float values, signed zero and HDR inputs
+retain analytic evaluation. This is exact reuse, without input quantization or CIE-table
+interpolation in the precise path. Both bulk conversion and in-place conversion are covered.
+
+A 64-point sample spread over each block selects a strategy. Every subsequent value is
+rechecked before reuse. Complex analytic tails retain the original evaluator when cached
+tones cannot help; trailing inverse-curve stages retain the complete pipeline. Cropped/empty
+byte jobs and small swatches avoid unnecessary bulk table construction. RGB8/16 kernels and
+the existing approximate preview option retain their algorithms. The existing lazy RGB16
+cache is reused, adding no new cache allocation type.
+
+Paired 24 MP release measurements, alternating version order per case:
+
+| Destination | Input | Before (ms) | After (ms) | Speedup |
+|---|---|---:|---:|---:|
+| synthetic | Float32 from RGB16 | 318.0 | 132.6 | 2.40× |
+| synthetic | Float32 from RGB8 | 314.5 | 137.1 | 2.29× |
+| synthetic | Continuous float32 | 321.0 | 255.9 | 1.25× |
+| synthetic | Signed HDR float32 | 329.4 | 237.2 | 1.39× |
+| gracol | Float32 from RGB16 | 436.3 | 242.1 | 1.80× |
+| gracol | Float32 from RGB8 | 418.8 | 231.4 | 1.81× |
+| gracol | Continuous float32 | 456.6 | 423.7 | 1.08× |
+| gracol | Signed HDR float32 | 447.8 | 455.1 | 0.98× |
+
+Fourteen million pixels across RGB8/16-derived floats, continuous values, signed HDR,
+interleaved domains, adjacent representable values and two CMYK profiles compare byte-identical
+before/after, including alpha/spot extras with NaN payloads and signed zero. The two Little
+CMS runs retain the frozen ≤2/255 SDR budget across 1,344,480 conversions. Native reference
+comparisons additionally cover unequal channel curves, all intents, non-finite input
+classification, in-place buffers, and inverse-curve fallback.
+
+The generic GRACoL HDR path remains near its prior timing; its precise output is unchanged.
+Full controls, sample timings and hashes:
+`plan/verification/cms-float32-performance-2026-12-15/`.
+
+## GRACoL sampled-tail/HDR acceleration (2026-12-16)
+
+Lab-indexed four-channel tails with sampled input and output curves now have an exact compiled
+sequence: Lab encoding, the original three input tables, the original trilinear CLUT, then
+the original four output tables. This removes generic stage and curve-enum dispatch. It
+reuses the same table evaluator without resampling or merging the printer's separations.
+Unsupported shapes retain the generic evaluator. Both v2 and v4 Lab encodings are covered.
+Precise float conversion retains analytic RGB curves, f64 XYZ accumulation, signed CIE toe
+and cube roots; alpha/spot extras retain their bit patterns.
+
+Matched, paired 24 MP Display P3→GRACoL HDR float32: **573.7→453.8 ms (1.26×)**. Continuous
+float32 measured **536.5→471.1 ms**. Integer and synthetic controls are retained in the report,
+including measured slower synthetic cases; no universal throughput claim is made.
+
+Sixteen million pixels—including signed HDR in [-16,16], neighboring floats, mixed input
+domains and non-finite extras—compare byte-identical before/after. The two Little CMS oracles
+retain the existing 2/255 SDR and original-gap budgets across 1,344,480 comparisons. No new
+dependencies, profile changes or device-link approximations.
+
+Evidence: `plan/verification/gracol-hdr-performance-2026-12-16/`.

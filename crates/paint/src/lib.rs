@@ -50,6 +50,8 @@ pub struct StrokePoint {
     pub y: f64,
     /// 0..1, 1 for mouse.
     pub pressure: f32,
+    /// Whether this sample came from a pen, before brush-pose overrides.
+    pub pressure_present: bool,
     /// Degrees -90..90 (W3C Pointer Events `tiltX`/`tiltY`).
     pub tilt_x: f32,
     pub tilt_y: f32,
@@ -63,13 +65,18 @@ pub struct StrokePoint {
 
 impl Default for StrokePoint {
     fn default() -> Self {
-        Self { x: 0.0, y: 0.0, pressure: 1.0, tilt_x: 0.0, tilt_y: 0.0, rotation: 0.0, wheel: 1.0, time: 0.0 }
+        Self { x: 0.0, y: 0.0, pressure: 1.0, pressure_present: false, tilt_x: 0.0, tilt_y: 0.0, rotation: 0.0, wheel: 1.0, time: 0.0 }
     }
 }
 
 impl StrokePoint {
+    /// A mouse sample with full pressure and no pen identity.
+    pub fn without_pressure(x: f64, y: f64) -> Self {
+        Self { x, y, ..Default::default() }
+    }
+
     pub fn new(x: f64, y: f64, pressure: f32) -> Self {
-        Self { x, y, pressure, ..Default::default() }
+        Self { x, y, pressure, pressure_present: true, ..Default::default() }
     }
 }
 

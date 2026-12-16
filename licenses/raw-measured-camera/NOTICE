@@ -1,0 +1,25 @@
+Measured camera matrices and lookup code
+
+Adapted from storytold/craft-libs commit 894604f20e3a5856cbda5c3d5fdfe53df63824ad,
+crates/develop/src/sensor/{spectral.rs,spectral_table.rs,chart_table.rs}.
+Copyright (c) 2026 ArtCraft Team and the craft-libs contributors.
+Code: MIT OR Apache-2.0; licences retained beside this notice.
+
+spectral_table.rs: camera colour matrices derived by the LightCraft contributors
+(2026) from camera spectral sensitivities, training reflectances and model aliases
+of rawtoaces-data (Academy Software Foundation), v1.1.0, commit
+5cfa53707b053594b2d0d48e8019fb56e6582d6c, Apache-2.0, and the CIE 1931
+colour-matching functions it ships (CIE, CC-BY-4.0).
+Source: https://github.com/AcademySoftwareFoundation/rawtoaces-data
+CIE licence: https://creativecommons.org/licenses/by/4.0/
+Generated in LightCraft by tools/spectral_camera_table.py at commit
+61807a81bad3e06ee1cc67a71227599968e72b46.
+
+chart_table.rs: craft-libs contributors' original ColorChecker photographs and
+fit; reference Lab D50 values from X-Rite as packaged by colour-science (BSD-3-Clause).
+No reference tables or photographs are bundled here.
+
+Local changes: adapt Mat3 newtypes to the existing array representation and the
+module paths and tests to Imagenor's standalone RAW crate. Numeric camera-table
+values are unchanged. This table supplies a fallback; an embedded file calibration
+wins. Same-sensor/nearest-body aliases are estimates, not individual camera profiles.
