@@ -219,7 +219,7 @@ pub fn load(params: &mut CameraRaw, bytes: &[u8]) -> Result<LoadReport, String> 
     let text = std::str::from_utf8(bytes).map_err(|_| "not a Camera Raw settings file (not UTF-8 text)".to_string())?;
     // Some writers put a byte order mark or an `<?xpacket?>` wrapper first; roxmltree takes both.
     let text = text.trim_start_matches('\u{feff}');
-    let doc = roxmltree::Document::parse(text).map_err(|e| format!("not a Camera Raw settings file ({e})"))?;
+    let doc = crate::xml::parse(text, roxmltree::ParsingOptions::default()).map_err(|e| format!("not a Camera Raw settings file ({e})"))?;
     let mut next = params.clone();
     let mut report = LoadReport::default();
     let mut found = false;
@@ -360,6 +360,16 @@ mod tests {
         assert_eq!(r.ignored, vec!["VignetteAmount".to_string(), "RedHue".to_string()]);
     }
 
+    /// A settings file nested 20 000 deep overflowed the XML parser's recursion (an abort nothing
+    /// can catch); it is an error now. The small stack makes a regression abort instead of passing.
+    #[test]
+    fn deeply_nested_settings_are_an_error_not_a_stack_overflow() {
+        let xml = format!("<x:xmpmeta xmlns:x=\"adobe:ns:meta/\">{}{}</x:xmpmeta>", "<a>".repeat(20_000), "</a>".repeat(20_000));
+        let e =
+            std::thread::Builder::new().stack_size(512 * 1024).spawn(move || load(&mut CameraRaw::default(), xml.as_bytes()).err()).unwrap().join().unwrap();
+        assert!(e.as_deref().is_some_and(|m| m.contains("nested")), "{e:?}");
+    }
+
     #[test]
     fn save_then_load_round_trips() {
         let mut p = CameraRaw {
@@ -432,13 +442,13 @@ pub fn merge_settings(params: &CameraRaw, existing: &[u8]) -> Result<String, Str
         return Err("the settings file is too large".into());
     }
     let text = std::str::from_utf8(existing).map_err(|_| "the sidecar is not UTF-8")?;
-    let old = roxmltree::Document::parse(text).map_err(|e| format!("the existing sidecar cannot be updated: {e}"))?;
+    let old = crate::xml::parse(text, roxmltree::ParsingOptions::default()).map_err(|e| format!("the existing sidecar cannot be updated: {e}"))?;
     let rdf = old
         .descendants()
         .find(|n| n.is_element() && n.tag_name().namespace() == Some(RDF_NS) && n.tag_name().name() == "RDF")
         .ok_or("the sidecar has no RDF container")?;
     let fresh = save(params);
-    let generated = roxmltree::Document::parse(&fresh).map_err(|e| e.to_string())?;
+    let generated = crate::xml::parse(&fresh, roxmltree::ParsingOptions::default()).map_err(|e| e.to_string())?;
     let description = generated
         .descendants()
         .find(|n| n.is_element() && n.tag_name().namespace() == Some(RDF_NS) && n.tag_name().name() == "Description")
@@ -512,7 +522,7 @@ pub fn merge_settings(params: &CameraRaw, existing: &[u8]) -> Result<String, Str
     if out.len() > MAX_XMP_BYTES {
         return Err("the updated sidecar would be too large".into());
     }
-    roxmltree::Document::parse(&out).map_err(|e| format!("cannot produce a valid sidecar: {e}"))?;
+    crate::xml::parse(&out, roxmltree::ParsingOptions::default()).map_err(|e| format!("cannot produce a valid sidecar: {e}"))?;
     Ok(out)
 }
 
@@ -555,6 +565,21 @@ mod merge_priority_tests {
         // Old empty RDF descriptions are harmless; only the current value is retained.
         assert_eq!(xml.matches("crs:Exposure2012=").count(), 1);
     }
+
+    /// Updating a sidecar nested 20 000 deep overflowed the XML parser's recursion, as loading one
+    /// did. The small stack makes a regression abort instead of passing.
+    #[test]
+    fn deeply_nested_sidecars_are_refused_not_a_stack_overflow() {
+        let xml = format!("<rdf:RDF xmlns:rdf=\"{RDF_NS}\">{}{}</rdf:RDF>", "<a>".repeat(20_000), "</a>".repeat(20_000));
+        let e = std::thread::Builder::new()
+            .stack_size(512 * 1024)
+            .spawn(move || merge_settings(&CameraRaw::default(), xml.as_bytes()).err())
+            .unwrap()
+            .join()
+            .unwrap();
+        assert!(e.as_deref().is_some_and(|m| m.contains("nested")), "{e:?}");
+    }
+
     #[test]
     fn malformed_oversized_or_non_rdf_sidecars_are_refused() {
         for old in [b"<broken".as_slice(), b"<other/>", b"\xff\xfe"] {
