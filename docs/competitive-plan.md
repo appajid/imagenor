@@ -452,3 +452,12 @@ Limits: strict Clippy does not pass on Rust 1.100.1 because of four `needless_ra
 Applied upstream #9670, the gap the previous entry left. The parser expands a DTD's entities after the nesting check, so an entity holding markup, or a quote in a DTD comment or declaration that made the check skip ahead, could still overflow the stack. The check now walks the DOCTYPE's internal subset and refuses entities that hold markup, in a drawing and in an SVG embedded in one. This also covers an `.ignr` whose embedded SVG source is parsed only on a later resize or PSD save. Namespace and text entities, as drawing apps write them, still open.
 
 Validation: three new regressions; without the change the two crash tests abort with a stack overflow, and the third, which guards ordinary DTDs, passes either way. IO **942** (**985** with the pinned corpus, dev profile) and engine **2663** passed, zero failed, existing skips unchanged; the opt-in adversarial command test, WASM (24 crates plus HEIF), layering and formatting passed. Clippy reports nothing in the changed files; the four findings noted above remain. The full workspace CI gate was not run. No score change or publication.
+
+
+### Clean full check on Linux — 2026-12-29
+
+The full check stopped at lint on Rust 1.100.1 and had failing tests on Linux. Five `needless_range_loop` findings (CMYK synthesis, lossless JPEG, puppet warp, two tests) are rewritten without changing results. Seven tests are repaired: six UI tests did not clear egui's texture updates, which epaint 0.36.2 turns into a panic, and the Linux file-filter test still expected the pre-rename `.pcraft` pattern. No assertion was removed and no test skipped.
+
+Validation: each step of `cargo xtask ci` passed, run separately: formatting, strict workspace Clippy, layers (31), scorecard, tests (**12202 passed**, zero failed, existing skips unchanged), the adversarial command test, doctests and WASM (24 crates plus HEIF). Tests used plain `cargo test`, with Mesa's software Vulkan driver for the 14 that need a graphics adapter; without one those 14 fail.
+
+Limits: `an_ambient_map_or_lut_never_renders_unfiltered_pixels_into_the_stack_cache` compares a process-wide cache size, so it can fail when tests share a process; it failed once and passed once here. nextest, which CI is set up to prefer, gives each test its own process. The manual GitHub workflow installs neither nextest nor a software Vulkan driver, so it can still fail there. macOS and Windows were not tested. No score change or publication.

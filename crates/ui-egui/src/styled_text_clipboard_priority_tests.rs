@@ -168,23 +168,26 @@ fn styled_clipboard_transient_state_is_not_saved_in_ui_preferences() {
 fn styled_clipboard_real_menu_copy_cut_and_bare_paste_use_text_selection() {
     let (mut app, id, ctx) = fixture("Menu दुनिया");
     edit(&mut app, id, 5, 11);
-    let output = ctx.run_ui(Default::default(), |ui| {
+    let mut output = ctx.run_ui(Default::default(), |ui| {
         let ctx = ui.ctx();
         crate::menus::invoke(&mut app, ctx, "edit.copy", json!({})).unwrap();
     });
+    output.textures_delta.clear();
     assert!(output.platform_output.commands.iter().any(|c| matches!(c,egui::OutputCommand::CopyText(s) if s=="दुनिया")));
     assert_eq!(app.ui.styled_text_clipboard.as_ref().unwrap().text, "दुनिया");
-    let output = ctx.run_ui(Default::default(), |ui| {
+    let mut output = ctx.run_ui(Default::default(), |ui| {
         let ctx = ui.ctx();
         crate::menus::invoke(&mut app, ctx, "edit.cut", json!({})).unwrap();
         crate::menus::invoke(&mut app, ctx, "edit.paste", json!({})).unwrap();
     });
+    output.textures_delta.clear();
     assert_eq!(layer(&app, id).text, "Menu ");
     assert!(output.viewport_output.values().any(|o| o.commands.iter().any(|c| matches!(c, egui::ViewportCommand::RequestPaste))));
-    let output = ctx.run_ui(Default::default(), |ui| {
+    let mut output = ctx.run_ui(Default::default(), |ui| {
         let ctx = ui.ctx();
         let _ = crate::menus::invoke(&mut app, ctx, "edit.paste", json!({"as":"newLayer"}));
     });
+    output.textures_delta.clear();
     assert!(!output.viewport_output.values().any(|o| o.commands.iter().any(|c| matches!(c, egui::ViewportCommand::RequestPaste))));
 }
 #[test]

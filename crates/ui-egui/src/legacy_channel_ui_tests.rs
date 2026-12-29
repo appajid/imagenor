@@ -26,7 +26,7 @@ fn dispatch(app: &mut ImagenorApp, events: Vec<egui::Event>) {
     let ctx = egui::Context::default();
     ctx.begin_pass(egui::RawInput { events, ..Default::default() });
     dispatch_pressed(app, &ctx, Focus::None, false);
-    let _ = ctx.end_pass();
+    ctx.end_pass().textures_delta.clear();
 }
 #[test]
 fn measured_layouts_and_unmeasured_depths_keep_their_keys() {

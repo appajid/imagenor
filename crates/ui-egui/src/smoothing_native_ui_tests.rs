@@ -74,7 +74,8 @@ fn smoothing_leash_is_a_transient_guide_hidden_by_extras() {
         let ctx = egui::Context::default();
         ctx.begin_pass(egui::RawInput { screen_rect: Some(xf.rect), ..Default::default() });
         draw_smoothing_feedback(&app, &ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("leash"))), &xf);
-        let out = ctx.end_pass();
+        let mut out = ctx.end_pass();
+        out.textures_delta.clear();
         assert_eq!(out.shapes.len(), if visible { 3 } else { 0 });
     }
 }
