@@ -780,6 +780,41 @@ impl Session {
 
     /// Run the command `id`: inline, or (with `background`) as a job when it is one.
     pub(crate) fn dispatch(&mut self, id: &str, params: Value, background: bool) -> Result<Started> {
+        // A refused Fill or Indexed Color must also undo its automatic floating-selection drop:
+        // their refusals (a pattern or canvas too large to render, a palette that doesn't fit) say
+        // the document was not changed. Both edit the document before this returns.
+        let checkpoint = if matches!(id, "edit.fill" | "image.mode.indexedColor") {
+            self.active.and_then(|index| self.docs.get(index).filter(|st| crate::float_cmds::floating(st).is_some()).map(|st| (index, st.clone())))
+        } else {
+            None
+        };
+        // Last-resort guard (AGENTS.md, Never crash) around the rest of the dispatch: the checks
+        // before `run` and the bookkeeping after it see the same untrusted params as `run`
+        // (PhotoCraft #8604). A panic there leaves no per-command flag set for the next command,
+        // and fails the command like any other error, so the checkpoint above is restored too. It
+        // keeps the process alive, not the session consistent: anything else a panic left
+        // half-changed stays so. It needs an unwinding build; the desktop profiles unwind, the
+        // wasm32 web build aborts.
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.dispatch_guarded(id, params, background))).unwrap_or_else(|_| {
+            self.jobs.spawn = false;
+            self.coalesce_request = None;
+            self.color_restrict = None;
+            self.live_commit = None;
+            if let Some(job) = self.jobs.pending.take() {
+                job.ctx.cancel();
+            }
+            Err(EngineError::Other(format!("`{id}` failed with an internal error (logged)")))
+        });
+        if result.is_err()
+            && let Some((index, state)) = checkpoint
+            && let Some(current) = self.docs.get_mut(index).filter(|current| current.doc.id == state.doc.id)
+        {
+            *current = state;
+        }
+        result
+    }
+
+    fn dispatch_guarded(&mut self, id: &str, params: Value, background: bool) -> Result<Started> {
         let spec = crate::commands::find(id).ok_or_else(|| EngineError::UnknownCommand(id.to_string()))?;
         // Params are named fields: anything but an object (or null, meaning none) is a caller
         // mistake, not "use every default".
@@ -876,8 +911,21 @@ impl Session {
                 Ok(Started::Job(jid))
             }
             (Ok(v), None) => {
-                if let Some(before) = before {
-                    self.add_relayout_damage(&before);
+                // The command's edit is committed. A panic in the bookkeeping after it is logged,
+                // but the command still succeeds: reporting it as failed would invite a caller to
+                // apply the edit again. The journal entry is made even then.
+                let noted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    #[cfg(test)]
+                    panic_at("damage");
+                    if let Some(before) = &before {
+                        self.add_relayout_damage(before);
+                    }
+                }));
+                // Damage that could not be worked out falls back to redrawing the whole document.
+                if noted.is_err()
+                    && let Some(st) = self.active_mut()
+                {
+                    st.last_damage = None;
                 }
                 if let Some((doc_id, layer_id)) = new_fx_target
                     && let Some(st) = self.active_mut()
@@ -890,7 +938,9 @@ impl Session {
                         st.fx_collapsed.push(layer_id);
                     }
                 }
-                self.after_command(id, params, spec.journal, Some(nested_from), pre_selected.as_deref());
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    self.after_command(id, params, spec.journal, Some(nested_from), pre_selected.as_deref());
+                }));
                 Ok(Started::Done(v))
             }
         }
@@ -933,13 +983,19 @@ impl Session {
     /// Edit › Transform › Again (and Again on a Copy) is not replayable and keeps the concrete
     /// steps it ran instead.
     fn after_command(&mut self, id: &str, params: Value, journal: bool, nested_from: Option<usize>, pre_selected: Option<&[LayerId]>) {
-        // A layer-mask view ends when another layer becomes active (#196).
-        if let Some(st) = self.active_mut() {
-            crate::mask_view_cmds::fix(st);
-        }
-        crate::edit_menu_cmds::after_command(self, id, &params);
-        crate::automate_cmds::after_command(self, id);
-        self.sync_preset_store();
+        // The bookkeeping before the journal entry: a panic in it is logged, and the step is
+        // still journaled so an action recorded from it can replay the committed edit.
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            #[cfg(test)]
+            panic_at("after_command");
+            // A layer-mask view ends when another layer becomes active (#196).
+            if let Some(st) = self.active_mut() {
+                crate::mask_view_cmds::fix(st);
+            }
+            crate::edit_menu_cmds::after_command(self, id, &params);
+            crate::automate_cmds::after_command(self, id);
+            self.sync_preset_store();
+        }));
         if !journal {
             crate::type_edit_steps::attach_entry(self, None);
             return;
@@ -950,18 +1006,29 @@ impl Session {
             }
             self.journal.truncate(from);
         }
-        let mut type_entry = None;
-        if !crate::brush_cmds::coalesce_journal(self, id, &params) {
-            let params = match id {
-                _ if self.actions.recording.is_none() => params,
-                "layer.duplicate" => crate::artboard_cmds::recorded_duplicate(self, crate::layer_multi_cmds::recorded_step(self, id, params, pre_selected)),
-                "layerComp.apply" => crate::comps_cmds::recorded_apply(self, params),
-                _ => crate::layer_multi_cmds::recorded_step(self, id, params, pre_selected),
-            };
-            self.journal.push((id.to_string(), params));
-            type_entry = self.journal.len().checked_sub(1);
+        // The edit is committed, so a panic in the journal steps is logged and the step is still
+        // journaled with the params the command ran with, not reported as a failed command.
+        let ran_with = params.clone();
+        let journaled_from = self.journal.len();
+        let journaled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            #[cfg(test)]
+            panic_at("journal");
+            let mut type_entry = None;
+            if !crate::brush_cmds::coalesce_journal(self, id, &params) {
+                let params = match id {
+                    _ if self.actions.recording.is_none() => params,
+                    "layer.duplicate" => crate::artboard_cmds::recorded_duplicate(self, crate::layer_multi_cmds::recorded_step(self, id, params, pre_selected)),
+                    "layerComp.apply" => crate::comps_cmds::recorded_apply(self, params),
+                    _ => crate::layer_multi_cmds::recorded_step(self, id, params, pre_selected),
+                };
+                self.journal.push((id.to_string(), params));
+                type_entry = self.journal.len().checked_sub(1);
+            }
+            crate::type_edit_steps::attach_entry(self, type_entry);
+        }));
+        if journaled.is_err() && self.journal.len() == journaled_from {
+            self.journal.push((id.to_string(), ran_with));
         }
-        crate::type_edit_steps::attach_entry(self, type_entry);
     }
 
     /// Apply (or report the failure of) a job whose worker has delivered `r`.
@@ -1133,6 +1200,21 @@ pub fn specs() -> Vec<crate::commands::CommandSpec> {
             journal: false,
         },
     ]
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: the step of the bookkeeping after a committed command to make panic, as a bug there
+    /// would: "damage", "after_command" or "journal".
+    pub(crate) static PANIC_AFTER_COMMAND: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+}
+
+/// Tests: panic if [`PANIC_AFTER_COMMAND`] names `step`.
+#[cfg(test)]
+fn panic_at(step: &str) {
+    if PANIC_AFTER_COMMAND.get() == Some(step) {
+        panic!("bookkeeping step `{step}` panics");
+    }
 }
 
 #[cfg(test)]

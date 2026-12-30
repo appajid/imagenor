@@ -64,7 +64,7 @@ fn benchmark_large_group_merge() {
     let reference_time = start.elapsed();
 
     let start = Instant::now();
-    let optimized = composite_layers(&doc, fmt, None);
+    let optimized = composite_layers(&doc, fmt, None).unwrap();
     let optimized_time = start.elapsed();
     assert_eq!(reference_surface.read_region(expected_area), optimized.read_region(expected_area));
     println!("#1561 5000x7073, 4x 1000x1000 layers: full-canvas {:?}, bounded/banded {:?}", reference_time, optimized_time);
@@ -567,4 +567,15 @@ fn benchmark_shared_curves_24mp() {
         let unique = |s: &Surface| s.tiles().map(|(_, t)| Arc::as_ptr(t) as usize).collect::<std::collections::HashSet<_>>().len();
         println!("24 MP {mode:?}/{depth:?}: previous {previous_ms:.2} ms, current {current_ms:.2} ms; unique tiles {} -> {}", unique(&old), unique(&current));
     }
+}
+
+/// A merge area one row tall but far wide (two small layers far apart) crosses whole tiles all
+/// along it, which a render writes before it prunes: refused by their storage, not admitted by
+/// its few pixels.
+#[test]
+fn a_thin_far_reaching_merge_area_is_refused_by_its_tiles() {
+    let fmt = PixelFormat::RGBA8;
+    assert!(super::check_render_area(Rect::new(0, 0, 4096, 4096), fmt).is_ok(), "an ordinary area renders");
+    let err = super::check_render_area(Rect::new(0, 0, 100_000_001, 1), fmt).unwrap_err();
+    assert!(err.to_string().contains("tiles"), "{err}");
 }

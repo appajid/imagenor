@@ -31,13 +31,54 @@ fn enabled(s: &Session) -> std::result::Result<(), String> {
     if ids.filter_map(|id| d.doc.layer(id)).any(can_bake) { Ok(()) } else { Err("no selected layer has layer effects to rasterize".into()) }
 }
 
+/// The area rendered while baking `l`, with room for its effects.
+fn render_area(doc: &imagenor_doc::Document, l: &Layer) -> imagenor_geom::Rect {
+    imagenor_compose::layer_bounds(l, doc.bounds()).inflate(imagenor_compose::effects::margin(l).max(0))
+}
+
+/// Refuse an area the compositor cannot render: past its pixel cap the render returns an empty
+/// buffer, which used to reach the region length assert (#25695). Up to the cap it returns a full
+/// buffer, so every size the compositor still renders keeps baking. On 32-bit targets, where a
+/// buffer past `isize::MAX` bytes cannot be allocated, each of the two buffers the bake holds (the
+/// render at 16 bytes a pixel and the converted data at 4 bytes a channel) must also fit one.
+fn check_render_area(area: imagenor_geom::Rect, fmt: imagenor_color::PixelFormat) -> Result<()> {
+    const PURPOSE: &str = "Rasterize Layer Style";
+    if area.is_empty() {
+        return Ok(());
+    }
+    let channel_bytes = 4 * fmt.channels() as u64;
+    let bytes = 16 + channel_bytes;
+    crate::allocation::check_dense_within(area, bytes, imagenor_compose::MAX_RENDER_PIXELS * bytes, PURPOSE)?;
+    if cfg!(target_pointer_width = "32") {
+        crate::allocation::check_dense_within(area, 16.max(channel_bytes), isize::MAX as u64, PURPOSE)?;
+    }
+    Ok(())
+}
+
 /// Bake one layer (type, shape, fill and Smart Object content is rasterized first, in the same
 /// history step). Returns false when the layer has nothing to bake.
 fn bake_one(s: &mut Session, id: LayerId, key: &str) -> Result<bool> {
-    let d = s.active().ok_or(EngineError::NoDocument)?;
-    if !d.doc.layer(id).is_some_and(can_bake) {
-        return Ok(false);
-    }
+    let (pre_area, pre_bake_area, fmt) = {
+        let d = s.active().ok_or(EngineError::NoDocument)?;
+        let Some(l) = d.doc.layer(id).filter(|l| can_bake(l)) else { return Ok(false) };
+        // Fill content is rendered over the whole canvas by the preliminary step; a smart object
+        // without a cache falls back to the same render. A shape or type layer renders only its own
+        // pixels, clipped to the canvas, and its area (path bounds included) is measured by the
+        // bake below, after the pixels exist.
+        let whole_canvas = match &l.content {
+            LayerContent::Fill(_) => true,
+            LayerContent::Smart(sm) => sm.cache.is_none(),
+            _ => false,
+        };
+        let area = if whole_canvas { d.doc.bounds() } else { imagenor_geom::Rect::EMPTY };
+        // A fill layer's bake also covers its effects; refusing that area here saves rendering and
+        // converting the whole canvas first. The check after rasterization still covers every kind.
+        let bake = if matches!(l.content, LayerContent::Fill(_)) { render_area(&d.doc, l) } else { imagenor_geom::Rect::EMPTY };
+        (area, bake, d.doc.pixel_format())
+    };
+    // Preliminary rasterization renders the canvas on its own, before the bake below.
+    check_render_area(pre_area, fmt)?;
+    check_render_area(pre_bake_area, fmt)?;
     if let Some(kind) = crate::extra_cmds::kind_of(s, id) {
         crate::extra_cmds::rasterize_one(s, id, Some(kind), key)?;
     }
@@ -47,10 +88,10 @@ fn bake_one(s: &mut Session, id: LayerId, key: &str) -> Result<bool> {
         if !matches!(l.content, LayerContent::Raster(_)) {
             return Err(EngineError::Other("the layer could not be rasterized".into()));
         }
-        let canvas = doc.bounds();
         let fmt = doc.pixel_format();
         // The pixels (also those past the canvas) and everything the effects reach from them.
-        let area = imagenor_compose::layer_bounds(&l, canvas).inflate(imagenor_compose::effects::margin(&l).max(0));
+        let area = render_area(doc, &l);
+        check_render_area(area, fmt)?;
         let mut alone = l.clone();
         alone.visible = true;
         alone.opacity = 1.0;
@@ -60,22 +101,21 @@ fn bake_one(s: &mut Session, id: LayerId, key: &str) -> Result<bool> {
         alone.advanced.knockout = Knockout::None;
         alone.blend_if = Default::default();
         alone.excluded_channels = 0;
-        let mut data = Vec::new();
+        let mut px = Surface::new(fmt);
         if !area.is_empty() {
             // Render the layer on its own with the document's settings (mode, depth, global
             // light, patterns), then put the real stack back.
             let stack = std::mem::replace(&mut doc.layers, vec![alone]);
             let buf = imagenor_compose::render(doc, area);
             doc.layers = stack;
-            let n = fmt.channels();
-            data = vec![0.0f32; buf.px.len() * n];
-            for (p, out) in buf.px.iter().zip(data.chunks_exact_mut(n)) {
-                from_rgba_into(&fmt, *p, out);
+            if !buf.rect.is_empty() {
+                let n = fmt.channels();
+                let mut data = vec![0.0f32; buf.px.len() * n];
+                for (p, out) in buf.px.iter().zip(data.chunks_exact_mut(n)) {
+                    from_rgba_into(&fmt, *p, out);
+                }
+                px.write_region(buf.rect, &data);
             }
-        }
-        let mut px = Surface::new(fmt);
-        if !area.is_empty() {
-            px.write_region(area, &data);
         }
         px.prune();
         let l = doc.layer_mut(id).ok_or(EngineError::NoLayer(id))?;

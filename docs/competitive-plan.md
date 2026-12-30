@@ -461,3 +461,18 @@ The full check stopped at lint on Rust 1.100.1 and had failing tests on Linux. F
 Validation: each step of `cargo xtask ci` passed, run separately: formatting, strict workspace Clippy, layers (31), scorecard, tests (**12202 passed**, zero failed, existing skips unchanged), the adversarial command test, doctests and WASM (24 crates plus HEIF). Tests used plain `cargo test`, with Mesa's software Vulkan driver for the 14 that need a graphics adapter; without one those 14 fail.
 
 Limits: `an_ambient_map_or_lut_never_renders_unfiltered_pixels_into_the_stack_cache` compares a process-wide cache size, so it can fail when tests share a process; it failed once and passed once here. nextest, which CI is set up to prefer, gives each test its own process. The manual GitHub workflow installs neither nextest nor a software Vulkan driver, so it can still fail there. macOS and Windows were not tested. No score change or publication.
+
+
+### Remaining crash fixes — 2026-12-30
+
+Applied upstream #9405, #9516, #13817, #16966, #25732, #25703, #22564, #10257, #10650 and #11155, the rest of the crash section of the upstream comparison.
+
+- **Files:** a drawing that makes the SVG library panic is an error or a dropped element, not a crash, and so is an icon-theme mask; colour-font glyphs, which upstream #9405 leaves out, have the same guard. PSD adjustment offsets are checked, and a JPEG frame header must be whole and have a size.
+- **Memory:** flattening, stamping, merging, copying merged or grouped content, Background From Layer, Match Color, Indexed Color, Bitmap, printing, pattern fills, Rasterize Layer and Rasterize Layer Style refuse a canvas too large for the budget before allocating, and leave the document as it was. Canvas Size extends the largest canvas tile by tile.
+- **Commands:** a panic in the checks before a command, or in the bookkeeping after it, no longer closes the app; a committed edit still counts as done and is still journaled. A refused Fill or Indexed Color leaves a floating selection floating.
+- **Graphics:** a panic during a canvas upload switches to the CPU canvas, saves unsaved work for recovery and keeps the window open, without offering a retry that would fail the same way. A device that is really lost still saves and closes.
+- **Painting:** non-finite brush values and points no longer spoil a stroke, and long strokes no longer hold every step in memory.
+
+Validation: 46 new regressions. With the guards removed 38 of them fail, by panicking, aborting on a multi-gigabyte allocation or running past a minute; the other eight check behaviour that must not change, including that streamed brush steps give the same dabs. Each step of `cargo xtask ci` passed, run separately: formatting, strict workspace Clippy, layers (31), scorecard, tests (**12248 passed**, zero failed, existing skips unchanged), the adversarial command test, doctests and WASM (24 crates plus HEIF). Mesa's software Vulkan driver was used for the tests that need a graphics adapter.
+
+Limits: the graphics panics are injected by tests; no real driver reset was tried. The budgets are fixed sizes (4 to 32 GiB on 64-bit, by operation), not the machine's free memory, so a large canvas under them can still run out on a small machine. Other commands that work on the whole canvas were not audited. Upstream's CMYK-profile change in #25703 is not included. macOS and Windows were not tested. No score change or publication.

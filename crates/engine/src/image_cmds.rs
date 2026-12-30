@@ -191,7 +191,7 @@ fn parse_resample(s: &str) -> Method {
 }
 
 /// The largest raster Image Size resamples to: the decoders' default allocation budget.
-const MAX_RESAMPLE_BYTES: u64 = if cfg!(target_pointer_width = "64") { 8 << 30 } else { 2 << 30 };
+pub(crate) const MAX_RESAMPLE_BYTES: u64 = if cfg!(target_pointer_width = "64") { 8 << 30 } else { 2 << 30 };
 
 /// Image → Image Size.
 fn image_size(s: &mut Session, p: &Value) -> Result<Value> {
@@ -333,7 +333,7 @@ fn bad(cmd: &str, msg: impl Into<String>) -> EngineError {
 
 /// The flattened document, or an error when the canvas is over the compositor's render cap
 /// ([`imagenor_compose::MAX_RENDER_PIXELS`]; `flatten` returns an empty buffer then).
-fn flatten_whole(doc: &Document, cmd: &str) -> Result<imagenor_compose::Buffer> {
+pub(crate) fn flatten_whole(doc: &Document, cmd: &str) -> Result<imagenor_compose::Buffer> {
     let buf = imagenor_compose::flatten(doc);
     let (w, h) = (doc.size.width, doc.size.height);
     if buf.px.len() as u64 != u64::from(w) * u64::from(h) {
@@ -446,15 +446,8 @@ fn fill_background_extension(surf: &mut Surface, canvas: Rect, old: Rect, px: &[
     let n = surf.channels();
     let a = n.saturating_sub(1);
     let pa = px.get(a).copied().unwrap_or(1.0);
-    // Without an alpha channel hidden pixels can't be told from empty ones: fill the strips.
-    let has_alpha = surf.format().alpha;
-    for strip in strips.into_iter().filter(|r| !r.is_empty()) {
-        if !has_alpha || !surf.has_tiles_in(strip) {
-            surf.fill_rect(strip, px);
-            continue;
-        }
-        // The Background's own pixels over `px` (source-over).
-        let mut d = surf.read_region(strip);
+    // The Background's own pixels over `px` (source-over).
+    let over = |d: &mut [f32]| {
         for p in d.chunks_exact_mut(n) {
             let ta = p.get(a).copied().unwrap_or(0.0);
             let oa = ta + pa * (1.0 - ta);
@@ -465,7 +458,50 @@ fn fill_background_extension(surf: &mut Surface, canvas: Rect, old: Rect, px: &[
                 *alpha = oa;
             }
         }
-        surf.write_region(strip, &d);
+    };
+    // Without an alpha channel hidden pixels can't be told from empty ones: fill the strips.
+    let fmt = surf.format();
+    for strip in strips.into_iter().filter(|r| !r.is_empty()) {
+        if !fmt.alpha || !surf.has_tiles_in(strip) {
+            surf.fill_rect(strip, px);
+            continue;
+        }
+        // Tile by tile, only the tiles the Background holds there: the rest of the strip shows
+        // the default pixel over `px`. Neither the strip nor the box around those tiles is
+        // read whole (a 300000 px square is hundreds of gigabytes), and a tile many places share
+        // (a plain fill) is blended once and shared again.
+        let held: Vec<(imagenor_geom::TileCoord, std::sync::Arc<imagenor_raster::Tile>)> =
+            surf.tiles().filter(|(c, _)| !c.rect().intersect(&strip).is_empty()).map(|(c, t)| (*c, t.clone())).collect();
+        // What the Background shows where it holds no tile is its default pixel (opaque white
+        // after some imports), over `px` like the rest.
+        let mut base = surf.default_pixel();
+        over(&mut base);
+        surf.fill_rect(strip, &base);
+        let mut blended: std::collections::HashMap<*const imagenor_raster::Tile, std::sync::Arc<imagenor_raster::Tile>> = std::collections::HashMap::new();
+        for (c, tile) in held {
+            let whole = c.rect();
+            let part = whole.intersect(&strip);
+            if part == whole
+                && let Some(done) = blended.get(&std::sync::Arc::as_ptr(&tile))
+            {
+                surf.put_tiles([(c, done.clone())]);
+                continue;
+            }
+            let key = std::sync::Arc::as_ptr(&tile);
+            let mut one = Surface::new(fmt);
+            one.put_tiles([(c, tile)]);
+            let mut d = one.read_region(part);
+            over(&mut d);
+            if part == whole {
+                one.write_region(whole, &d);
+                if let Some((_, done)) = one.take_tiles(whole).into_iter().next() {
+                    blended.insert(key, done.clone());
+                    surf.put_tiles([(c, done)]);
+                }
+            } else {
+                surf.write_region(part, &d);
+            }
+        }
     }
 }
 
@@ -1480,6 +1516,61 @@ mod tests {
             let v = surf.rgba(x, y)[0];
             assert!(v.is_finite() && !(0.01..=0.99).contains(&v), "nearest produced an averaged value {v} at ({x},{y})");
         }
+    }
+
+    /// The largest canvas extends the Background without reading the whole new area: only where
+    /// the Background has tiles is it blended, the rest is filled (a 300000 px square read whole
+    /// was hundreds of gigabytes, and the allocation aborted the app).
+    #[test]
+    fn the_largest_canvas_extends_the_background_without_reading_it_whole() {
+        let mut s = Session::new();
+        s.execute("file.new", json!({"width": 100, "height": 100, "resolution": 72})).unwrap();
+        s.execute("image.canvasSize", json!({"width": 300000, "height": 300000, "anchor": "center", "extensionColor": "#00ff00"})).unwrap();
+        let d = doc(&s);
+        assert_eq!(d.size, Size::new(300000, 300000));
+        let bg = d.layers[0].surface().unwrap();
+        assert_eq!(bg.pixel(0, 0), vec![0.0, 1.0, 0.0, 1.0]);
+        assert_eq!(bg.pixel(299_999, 299_999), vec![0.0, 1.0, 0.0, 1.0]);
+        // The old canvas, and the part of its tiles outside it, as before.
+        assert_eq!(bg.pixel(150_000, 150_000), vec![1.0, 1.0, 1.0, 1.0]);
+        assert_eq!(bg.pixel(149_950 + 101, 150_000), vec![0.0, 1.0, 0.0, 1.0]);
+    }
+
+    /// A Background whose tiles still cover the largest canvas after it was made small again (its
+    /// pixels outside the canvas are kept, as after a crop that keeps them) is blended tile by tile
+    /// when the canvas grows back, not read as one box, and shows its own pixels there again.
+    #[test]
+    fn a_background_shrunk_and_grown_back_to_the_largest_canvas_is_blended_tile_by_tile() {
+        let mut s = Session::new();
+        s.execute("file.new", json!({"width": 300000, "height": 300000, "resolution": 72})).unwrap();
+        s.execute("image.canvasSize", json!({"width": 10, "height": 10, "anchor": "topLeft"})).unwrap();
+        s.execute("image.canvasSize", json!({"width": 300000, "height": 300000, "anchor": "topLeft", "extensionColor": "#00ff00"})).unwrap();
+        let d = doc(&s);
+        let bg = d.layers[0].surface().unwrap();
+        // The hidden white shows again over the extension colour, at the edges and inside.
+        for (x, y) in [(5, 5), (20, 5), (150_000, 150_000), (299_999, 299_999)] {
+            assert_eq!(bg.pixel(x, y), vec![1.0, 1.0, 1.0, 1.0], "({x}, {y})");
+        }
+    }
+
+    /// A Background whose empty tiles show an opaque default (white, as some imports make it) keeps
+    /// that white where it holds no tile when the canvas grows back, beside tiles it does hold.
+    #[test]
+    fn a_background_with_an_opaque_default_keeps_it_where_it_holds_no_tile() {
+        let mut s = Session::new();
+        s.execute("file.new", json!({"width": 1024, "height": 1024, "resolution": 72})).unwrap();
+        let target = std::sync::Arc::make_mut(&mut s.active_mut().unwrap().doc);
+        let mut bg = Surface::with_default(target.pixel_format(), &[1.0, 1.0, 1.0, 1.0]);
+        let red = [1.0, 0.0, 0.0, 1.0];
+        bg.write_region(Rect::new(0, 0, 1, 1), &red);
+        bg.write_region(Rect::new(1000, 1000, 1001, 1001), &red);
+        *crate::pixels_mut(&mut target.layers[0]).unwrap() = bg;
+        s.execute("image.canvasSize", json!({"width": 10, "height": 10, "anchor": "topLeft"})).unwrap();
+        s.execute("image.canvasSize", json!({"width": 1024, "height": 1024, "anchor": "topLeft", "extensionColor": "#00ff00"})).unwrap();
+        let d = doc(&s);
+        let bg = d.layers[0].surface().unwrap();
+        assert_eq!(bg.pixel(300, 300), vec![1.0, 1.0, 1.0, 1.0], "an empty tile still shows the default");
+        assert_eq!(bg.pixel(1000, 1000), red.to_vec(), "a held tile shows its own pixels");
     }
 
     #[test]
