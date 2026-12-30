@@ -428,7 +428,12 @@ fn bernstein(t: f64) -> [f64; 4] {
 }
 
 fn lerp(a: [f64; 2], b: [f64; 2], t: f64) -> [f64; 2] {
-    [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]
+    std::array::from_fn(|i| {
+        // Split parameters lie in [0, 1]. Opposite-sign endpoints can overflow b - a;
+        // their weighted terms have opposite signs, so that form cannot overflow.
+        // For same-sign endpoints, the difference is finite and keeps the usual rounding.
+        if a[i].is_sign_negative() != b[i].is_sign_negative() { (1.0 - t) * a[i] + t * b[i] } else { a[i] + (b[i] - a[i]) * t }
+    })
 }
 
 /// De Casteljau split of a cubic at `t`: 7 points (left 0..=3, right 3..=6).
@@ -663,8 +668,12 @@ impl BezierMesh {
     }
 
     /// Splits the patch column containing `s` at `s` (a vertical split line). Exact: the surface
-    /// is unchanged. Returns false when `s` is on or too close to an existing boundary.
+    /// is unchanged. Returns false for malformed meshes, at the 64-column limit, or when `s`
+    /// is on or too close to an existing boundary.
     pub fn split_u(&mut self, s: f64) -> bool {
+        if !self.is_valid() || self.us.len() >= 65 {
+            return false;
+        }
         let (pi, a) = Self::locate(&self.us, s);
         if !(0.01..=0.99).contains(&a) {
             return false;
@@ -683,8 +692,12 @@ impl BezierMesh {
         true
     }
 
-    /// Splits the patch row containing `t` at `t` (a horizontal split line). Exact.
+    /// Splits the patch row containing `t` at `t` (a horizontal split line). Exact; rejects
+    /// malformed meshes and splits beyond the 64-row limit.
     pub fn split_v(&mut self, t: f64) -> bool {
+        if !self.is_valid() || self.vs.len() >= 65 {
+            return false;
+        }
         self.transpose();
         let ok = self.split_u(t);
         self.transpose();
@@ -693,8 +706,12 @@ impl BezierMesh {
 
     /// Removes interior vertical boundary `k` (1..us.len()-1), merging its two patch columns.
     /// Exact when the patches came from an unedited split; otherwise the outer control points are
-    /// kept and the inner handles extrapolated.
+    /// kept and the inner handles extrapolated. Returns false without changes for malformed
+    /// meshes or extrapolated handles outside the finite coordinate range.
     pub fn remove_split_u(&mut self, k: usize) -> bool {
+        if !self.is_valid() {
+            return false;
+        }
         if k == 0 || k >= self.us.len().saturating_sub(1) {
             return false;
         }
@@ -708,6 +725,11 @@ impl BezierMesh {
             // De Casteljau inverse: q1 = lerp(p0, p1, a), r2 = lerp(p2, p3, a).
             let p1 = [(q1[0] - (1.0 - a) * p0[0]) / a, (q1[1] - (1.0 - a) * p0[1]) / a];
             let p2 = [(r2[0] - a * p3[0]) / (1.0 - a), (r2[1] - a * p3[1]) / (1.0 - a)];
+            // An edited patch can require handles outside f64's finite range when
+            // merging. Refuse the candidate before replacing any knots or points.
+            if !p1.iter().chain(p2.iter()).all(|v| v.is_finite()) {
+                return false;
+            }
             pts.extend_from_slice(&row[..c0]);
             pts.extend_from_slice(&[p0, p1, p2, p3]);
             pts.extend_from_slice(&row[c0 + 7..]);
@@ -717,8 +739,11 @@ impl BezierMesh {
         true
     }
 
-    /// Removes interior horizontal boundary `k`.
+    /// Removes interior horizontal boundary `k`; rejects malformed meshes and non-finite results.
     pub fn remove_split_v(&mut self, k: usize) -> bool {
+        if !self.is_valid() {
+            return false;
+        }
         self.transpose();
         let ok = self.remove_split_u(k);
         self.transpose();
@@ -761,8 +786,12 @@ impl BezierMesh {
         for _ in 0..12 {
             let h = 1e-5;
             let q = self.eval(s, t);
-            let (qs, qt) = (self.eval(s + h, t), self.eval(s, t + h));
-            let (a, b, c, d) = ((qs[0] - q[0]) / h, (qt[0] - q[0]) / h, (qs[1] - q[1]) / h, (qt[1] - q[1]) / h);
+            // eval clamps parameters to the box. Step inward near the upper edges;
+            // stepping outside would yield a zero derivative and stop refinement.
+            let hs = if s + h <= 1.0 { h } else { -h };
+            let ht = if t + h <= 1.0 { h } else { -h };
+            let (qs, qt) = (self.eval(s + hs, t), self.eval(s, t + ht));
+            let (a, b, c, d) = ((qs[0] - q[0]) / hs, (qt[0] - q[0]) / ht, (qs[1] - q[1]) / hs, (qt[1] - q[1]) / ht);
             let det = a * d - b * c;
             if det.abs() < 1e-12 {
                 break;
@@ -785,16 +814,24 @@ impl BezierMesh {
     /// its anchors and the neighbouring cells and dividers bend with the pull. Then the four inner
     /// control points of the grabbed patch make up the rest, so the grabbed point lands exactly at
     /// its start + `d`. Grabbing near an anchor moves that anchor more, and the inner points less.
+    /// Malformed meshes, non-finite inputs and drags whose result overflows are left unchanged.
     pub fn pull(&mut self, base: &[[f64; 2]], s: f64, t: f64, d: [f64; 2]) {
         /// Within this distance of the mesh border (in 0..1 box units) a grab starts to drag the
         /// border with it; further in, the border stays exactly where it is.
         const BORDER_ZONE: f64 = 0.12;
         /// Falloff radius, in the grabbed patch's size.
         const REACH: f64 = 1.8;
-        if base.len() != self.points.len() || !d.iter().all(|v| v.is_finite()) {
+        if !self.is_valid()
+            || base.len() != self.points.len()
+            || !s.is_finite()
+            || !t.is_finite()
+            || !d.iter().all(|v| v.is_finite())
+            || !base.iter().flatten().all(|v| v.is_finite())
+        {
             return;
         }
-        self.points.copy_from_slice(base);
+        // Keep the last displayed grid until the candidate has finite coordinates.
+        let previous_points = std::mem::replace(&mut self.points, base.to_vec());
         let (cols, rows) = (self.us.len() - 1, self.vs.len() - 1);
         let (pi, a) = Self::locate(&self.us, s);
         let (pj, b) = Self::locate(&self.vs, t);
@@ -939,6 +976,9 @@ impl BezierMesh {
                 self.smooth_lines((3 * pi).saturating_sub(3), 3 * pi + 7, (3 * pj).saturating_sub(3), 3 * pj + 7);
             }
         }
+        if !self.points.iter().flatten().all(|v| v.is_finite()) {
+            self.points = previous_points;
+        }
     }
 
     /// Makes the tangent equal on both sides of every interior grid line, for the control points
@@ -979,11 +1019,19 @@ impl BezierMesh {
     /// - a handle moves with the two points beside it across its line, and the handle opposite
     ///   it on the same anchor turns the other way (with its two neighbours), so the line keeps
     ///   passing straight through the anchor instead of creasing there.
+    ///
+    /// Malformed meshes, non-finite inputs and drags whose result overflows are left unchanged.
     pub fn drag_point(&mut self, base: &[[f64; 2]], index: usize, d: [f64; 2]) {
-        if base.len() != self.points.len() || index >= base.len() || !d.iter().all(|v| v.is_finite()) {
+        if !self.is_valid()
+            || base.len() != self.points.len()
+            || index >= base.len()
+            || !d.iter().all(|v| v.is_finite())
+            || !base.iter().flatten().all(|v| v.is_finite())
+        {
             return;
         }
-        self.points.copy_from_slice(base);
+        // Keep the last displayed grid until the candidate has finite coordinates.
+        let previous_points = std::mem::replace(&mut self.points, base.to_vec());
         let (nx, ny) = (self.nx(), self.ny());
         let (i, j) = (index % nx, index / nx);
         let mut shift = |i: isize, j: isize, d: [f64; 2]| {
@@ -1031,6 +1079,9 @@ impl BezierMesh {
             }
             // An inner point of a patch has no handle of its own.
             _ => shift(ii, jj, d),
+        }
+        if !self.points.iter().flatten().all(|v| v.is_finite()) {
+            self.points = previous_points;
         }
     }
 
@@ -1787,5 +1838,228 @@ mod tests {
         for target in [at, [at[0], at[1] - 40.0], [at[0] + 25.0, at[1] + 10.0]] {
             assert_eq!(w.bend_for_handle(target), 50.0, "a drag to {target:?} keeps Bend 50");
         }
+    }
+
+    #[test]
+    fn split_edits_reject_incomplete_mesh_without_changes() {
+        for vertical in [false, true] {
+            for remove in [false, true] {
+                let mut mesh = BezierMesh::identity(B, 2, 2);
+                mesh.points.pop();
+                let before = mesh.clone();
+                let accepted = match (vertical, remove) {
+                    (false, false) => mesh.split_u(0.25),
+                    (true, false) => mesh.split_v(0.25),
+                    (false, true) => mesh.remove_split_u(1),
+                    (true, true) => mesh.remove_split_v(1),
+                };
+                assert!(!accepted);
+                assert_eq!(mesh, before);
+            }
+        }
+    }
+
+    #[test]
+    fn pulling_malformed_mesh_leaves_it_unchanged() {
+        let empty = BezierMesh { us: Vec::new(), vs: Vec::new(), points: Vec::new() };
+        let mut incomplete = BezierMesh::identity(B, 2, 2);
+        incomplete.points.truncate(1);
+        for mut mesh in [empty, incomplete] {
+            let before = mesh.clone();
+            mesh.pull(&before.points, 0.5, 0.5, [5.0, -3.0]);
+            assert_eq!(mesh, before);
+        }
+    }
+
+    #[test]
+    fn dragging_point_on_incomplete_mesh_leaves_it_unchanged() {
+        let mut mesh = BezierMesh::identity(B, 2, 2);
+        mesh.points.truncate(1);
+        let before = mesh.clone();
+        mesh.drag_point(&before.points, 0, [5.0, -3.0]);
+        assert_eq!(mesh, before);
+    }
+
+    #[test]
+    fn split_rejects_patch_limit_without_invalidating_mesh() {
+        for vertical in [false, true] {
+            let mut mesh = if vertical { BezierMesh::identity(B, 1, 64) } else { BezierMesh::identity(B, 64, 1) };
+            assert!(mesh.is_valid());
+            let before = mesh.clone();
+            let accepted = if vertical { mesh.split_v(0.5 / 64.0) } else { mesh.split_u(0.5 / 64.0) };
+            assert!(!accepted, "must reject a 65th patch on axis {vertical}");
+            assert!(mesh.is_valid());
+            assert_eq!(mesh, before);
+        }
+    }
+
+    #[test]
+    fn split_can_reach_patch_limit_and_still_edit_other_axis() {
+        let mut mesh = BezierMesh::identity(B, 63, 63);
+        assert!(mesh.split_u(0.5 / 63.0));
+        assert!(mesh.is_valid());
+        assert!(mesh.split_v(0.5 / 63.0));
+        assert!(mesh.is_valid());
+        assert_eq!((mesh.us.len(), mesh.vs.len()), (65, 65));
+        assert!(mesh.remove_split_u(1));
+        assert!(mesh.split_u(0.5 / 63.0));
+        assert!(mesh.is_valid());
+    }
+
+    #[test]
+    fn pulling_with_non_finite_coordinates_preserves_mesh() {
+        let before = BezierMesh::identity(B, 2, 2);
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            for (s, t) in [(bad, 0.5), (0.5, bad)] {
+                let mut mesh = before.clone();
+                mesh.pull(&before.points, s, t, [5.0, -3.0]);
+                assert!(mesh.is_valid(), "coordinates ({s}, {t}) corrupted the mesh");
+                assert_eq!(mesh, before);
+            }
+        }
+    }
+
+    #[test]
+    fn dragging_with_non_finite_base_points_preserves_mesh() {
+        let before = BezierMesh::identity(B, 2, 2);
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            for component in 0..2 {
+                let mut base = before.points.clone();
+                base[0][component] = bad;
+                for surface in [false, true] {
+                    let mut mesh = before.clone();
+                    if surface {
+                        mesh.pull(&base, 0.5, 0.5, [5.0, -3.0]);
+                    } else {
+                        mesh.drag_point(&base, 0, [5.0, -3.0]);
+                    }
+                    assert!(mesh.is_valid(), "base {bad}, component {component}, surface {surface} corrupted the mesh");
+                    assert_eq!(mesh, before);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn overflowing_point_drag_preserves_previous_state_and_allows_next_drag() {
+        let mut base = BezierMesh::identity(B, 2, 2);
+        base.points[0][0] = f64::MAX;
+        assert!(base.is_valid());
+        let mut mesh = base.clone();
+        mesh.drag_point(&base.points, 0, [0.0, 2.0]);
+        let before_overflow = mesh.clone();
+        mesh.drag_point(&base.points, 0, [f64::MAX, 0.0]);
+        assert!(mesh.is_valid(), "a finite displacement overflowed a control point");
+        assert_eq!(mesh, before_overflow);
+        mesh.drag_point(&base.points, 0, [0.0, 0.0]);
+        assert_eq!(mesh, base);
+    }
+
+    #[test]
+    fn overflowing_surface_drag_preserves_previous_state_and_allows_next_drag() {
+        let base = BezierMesh::identity(B, 2, 2);
+        let mut mesh = base.clone();
+        mesh.pull(&base.points, 0.3, 0.4, [2.0, -1.0]);
+        let before_overflow = mesh.clone();
+        mesh.pull(&base.points, 0.3, 0.4, [f64::MAX, f64::MAX]);
+        assert!(mesh.is_valid(), "finite displacement overflowed surface fitting");
+        assert_eq!(mesh, before_overflow);
+        mesh.pull(&base.points, 0.3, 0.4, [2.0, -1.0]);
+        assert_eq!(mesh, before_overflow);
+    }
+
+    #[test]
+    fn splitting_extreme_finite_control_points_keeps_mesh_valid_and_shape() {
+        for vertical in [false, true] {
+            for split in [0.25, 0.5, 0.75] {
+                let mut mesh = BezierMesh::identity(B, 1, 1);
+                for j in 0..4 {
+                    for i in 0..4 {
+                        let k = if vertical { j } else { i };
+                        mesh.points[j * 4 + i][usize::from(vertical)] = if k == 0 || k == 3 { -f64::MAX } else { f64::MAX };
+                    }
+                }
+                assert!(mesh.is_valid());
+                let before = mesh.clone();
+                assert!(if vertical { mesh.split_v(split) } else { mesh.split_u(split) });
+                assert!(mesh.is_valid(), "split {split} on axis {vertical} produced non-finite points");
+                for (s, t) in [(0.1, 0.3), (0.5, 0.5), (0.8, 0.9)] {
+                    let a = before.eval(s, t);
+                    let b = mesh.eval(s, t);
+                    for component in 0..2 {
+                        let scale = if component == usize::from(vertical) { f64::MAX } else { 1.0 };
+                        assert!((a[component] / scale - b[component] / scale).abs() < 1e-12);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn removing_split_with_unrepresentable_handles_preserves_mesh() {
+        for vertical in [false, true] {
+            let mut mesh = BezierMesh::identity(B, 2, 2);
+            let nx = mesh.nx();
+            for j in 0..mesh.ny() {
+                for i in 0..nx {
+                    let k = if vertical { j } else { i };
+                    mesh.points[j * nx + i][usize::from(vertical)] = match k {
+                        0 => f64::MAX,
+                        1 => -f64::MAX,
+                        _ => 0.0,
+                    };
+                }
+            }
+            assert!(mesh.is_valid());
+            let before = mesh.clone();
+            let accepted = if vertical { mesh.remove_split_v(1) } else { mesh.remove_split_u(1) };
+            assert!(!accepted, "axis {vertical} accepted non-finite extrapolated handles");
+            assert!(mesh.is_valid());
+            assert_eq!(mesh, before);
+        }
+    }
+
+    #[test]
+    fn removing_tiny_split_preserves_mesh_when_extrapolation_overflows() {
+        for vertical in [false, true] {
+            let mut mesh = if vertical { BezierMesh::identity(B, 1, 3) } else { BezierMesh::identity(B, 3, 1) };
+            let knots = if vertical { &mut mesh.vs } else { &mut mesh.us };
+            *knots = vec![0.0, f64::MIN_POSITIVE / 16.0, 0.5, 1.0];
+            assert!(mesh.is_valid());
+            let before = mesh.clone();
+            let accepted = if vertical { mesh.remove_split_v(1) } else { mesh.remove_split_u(1) };
+            assert!(!accepted);
+            assert!(mesh.is_valid());
+            assert_eq!(mesh, before);
+        }
+    }
+
+    #[test]
+    fn inverse_mapping_refines_points_near_right_and_bottom_edges() {
+        let mesh = BezierMesh::identity(B, 1, 1);
+        for (s, t) in [(0.99, 0.347), (0.382, 0.99), (0.999, 0.999), (1.0, 0.347), (0.382, 1.0), (0.001, 0.001)] {
+            let (u, v) = mesh.param_at(mesh.eval(s, t));
+            assert!((u - s).abs() < 1e-8 && (v - t).abs() < 1e-8, "({s}, {t}) mapped back to ({u}, {v})");
+        }
+    }
+
+    #[test]
+    fn inverse_mapping_refines_curved_mesh_near_edges() {
+        let mut mesh = BezierMesh::identity(B, 1, 1);
+        mesh.points[5] = [25.0, 28.0];
+        mesh.points[6] = [95.0, 32.0];
+        for (s, t) in [(0.999, 0.347), (0.382, 0.999), (0.999, 0.999), (1.0, 0.347), (0.382, 1.0)] {
+            let (u, v) = mesh.param_at(mesh.eval(s, t));
+            assert!((u - s).abs() < 1e-7 && (v - t).abs() < 1e-7, "({s}, {t}) mapped back to ({u}, {v})");
+        }
+    }
+
+    #[test]
+    fn clicked_split_near_edge_does_not_snap_to_boundary() {
+        let mut mesh = BezierMesh::identity(B, 2, 2);
+        let (u, v) = mesh.param_at(mesh.eval(0.99, 0.99));
+        assert!(mesh.split_u(u));
+        assert!(mesh.split_v(v));
+        assert!(mesh.is_valid());
     }
 }

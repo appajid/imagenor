@@ -71,8 +71,8 @@ fn resets_use_each_images_open_and_default_values() {
     w.select_all();
     w.edit_shown(setting(4.0, 0.0)).unwrap();
     w.reset(true).unwrap();
-    for i in 0..4 {
-        assert_eq!(w.items[i].current.params.exposure, i as f32);
+    for (i, item) in w.items[..4].iter().enumerate() {
+        assert_eq!(item.current.params.exposure, i as f32);
     }
     w.reset(false).unwrap();
     assert!(w.items.iter().all(|i| i.current.params.exposure == 0.5));

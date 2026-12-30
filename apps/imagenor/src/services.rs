@@ -868,7 +868,7 @@ mod tests {
             }
             text.next().is_none()
         }
-        assert_eq!(open_filter_extensions(&["cr2", "ignr"]), ["[cC][rR]2", "[pP][cC][rR][aA][fF][tT]"]);
+        assert_eq!(open_filter_extensions(&["cr2", "ignr"]), ["[cC][rR]2", "[iI][gG][nN][rR]"]);
         let globs = open_filter_extensions(OPEN_EXTS);
         assert_eq!(globs.len(), OPEN_EXTS.len());
         for (ext, glob) in OPEN_EXTS.iter().zip(&globs) {

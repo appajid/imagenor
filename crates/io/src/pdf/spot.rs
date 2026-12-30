@@ -131,7 +131,7 @@ pub(super) fn rdf_insertion(xmp: &str) -> Option<(usize, Option<&str>)> {
     // roxmltree does not take a byte order mark ahead of the prolog; offsets below are into `xmp`.
     let bom = xmp.strip_prefix('\u{feff}').map_or(0, |_| '\u{feff}'.len_utf8());
     let body = xmp.get(bom..)?;
-    let doc = roxmltree::Document::parse_with_options(body, roxmltree::ParsingOptions { nodes_limit: 100_000, ..Default::default() }).ok()?;
+    let doc = crate::xml::parse(body, roxmltree::ParsingOptions { nodes_limit: 100_000, ..Default::default() }).ok()?;
     let rdf = doc.descendants().find(|n| n.is_element() && n.tag_name().namespace() == Some(RDF_NS) && n.tag_name().name() == "RDF")?;
     let range = rdf.range();
     let text = body.get(range.clone())?;

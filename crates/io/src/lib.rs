@@ -76,6 +76,7 @@ pub mod text_styles_map;
 pub mod tiff_layers;
 pub mod vector_map;
 mod xcf;
+pub mod xml;
 
 use imagenor_codecs::{CodecError, EncodeOptions};
 pub use imagenor_codecs::{DdsCompression, DdsOptions, DpxBits};

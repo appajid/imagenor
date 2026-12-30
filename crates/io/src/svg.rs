@@ -206,32 +206,40 @@ fn system_generic_family(_generic: &str) -> Option<String> {
 /// Parse options for an untrusted drawing. `<image href>` resolves only `data:` URLs: a file path
 /// or relative href is never read, so opening an SVG cannot pull local files (`/etc/...`,
 /// `~/.ssh/...`) into the document. Embedded SVG images get no `<image>` resolution at all
-/// (`usvg` already blanks it for sub-SVGs).
-fn options(fontdb: Arc<usvg::fontdb::Database>) -> usvg::Options<'static> {
+/// (`usvg` already blanks it for sub-SVGs). An embedded SVG may nest `depth_left` levels: it is
+/// parsed on top of the drawing's own recursion, so the two depths share [`MAX_XML_DEPTH`].
+fn options(fontdb: Arc<usvg::fontdb::Database>, depth_left: usize) -> usvg::Options<'static> {
     let default_resolver = usvg::ImageHrefResolver::default_data_resolver();
     let resolve_data: usvg::ImageHrefDataResolverFn<'static> = Box::new(move |mime, data, opts| {
         // Reject embedded images whose decoded RGBA storage would exceed the budget before
         // resvg (which allocates the full intrinsic image before any destination scaling) ever
         // sees them. Formats without a cheap header probe fall through unchanged; their decode
         // path is bounded elsewhere or accepted as-is, matching the previous behavior.
-        if let Some(probed) = embedded_image_dimensions(mime, &data) {
+        let probed = embedded_image_dimensions(mime, &data);
+        if let Some(probed) = probed {
             let (w, h) = probed?;
             let decoded = u64::from(w).saturating_mul(u64::from(h)).saturating_mul(4);
             if decoded > MAX_EMBEDDED_IMAGE_BYTES {
                 return None;
             }
         }
-        // An embedded `image/svg+xml` value can itself be gzip-compressed (SVGZ-in-data-URL).
-        // The default resolver's sub-SVG loader checks for the gzip magic and decompresses
-        // again with no byte limit of its own. Apply our bounded inflate first: if the data is
-        // gzip-compressed, hand the default resolver the already-decompressed (and
-        // size-checked) bytes, which no longer start with the gzip magic, so it parses them
-        // directly instead of decompressing a second time.
-        if (mime == "image/svg+xml" || mime == "text/plain") && data.starts_with(&[0x1f, 0x8b]) {
-            return match inflate(&data) {
-                Ok(xml) if !xml.starts_with(&[0x1f, 0x8b]) => default_resolver("image/svg+xml", std::sync::Arc::new(xml.into_owned()), opts),
-                _ => None,
+        // An embedded SVG (`image/svg+xml`, or `text/plain` that isn't one of the raster
+        // formats probed above) is parsed by the default resolver with none of `parse_with`'s
+        // checks, so they run here. It can itself be gzip-compressed (SVGZ-in-data-URL), and the
+        // default resolver's sub-SVG loader would decompress again with no byte limit of its
+        // own: hand it our bounded inflate's output instead, which no longer starts with the
+        // gzip magic. Nesting deeper than `depth_left` drops the image rather than overflowing
+        // the parser's stack.
+        if mime == "image/svg+xml" || (mime == "text/plain" && probed.is_none()) {
+            let (mime, xml) = match inflate(&data) {
+                Ok(std::borrow::Cow::Borrowed(_)) => (mime, Arc::clone(&data)),
+                Ok(std::borrow::Cow::Owned(xml)) if !xml.starts_with(&[0x1f, 0x8b]) => ("image/svg+xml", Arc::new(xml)),
+                _ => return None,
             };
+            if !nesting_depth(&xml, depth_left).is_ok_and(|depth| depth <= depth_left) {
+                return None;
+            }
+            return default_resolver(mime, xml, opts);
         }
         default_resolver(mime, data, opts)
     });
@@ -263,13 +271,14 @@ fn parse(bytes: &[u8]) -> Result<Parsed, IoError> {
 /// [`parse`] with the font database `fonts` supplies (the tests hand in an empty one).
 fn parse_with(bytes: &[u8], fonts: fn() -> Arc<usvg::fontdb::Database>) -> Result<Parsed, IoError> {
     let xml = inflate(bytes)?;
-    if nesting_depth(&xml, MAX_XML_DEPTH) > MAX_XML_DEPTH {
+    let depth = nesting_depth(&xml, MAX_XML_DEPTH)?;
+    if depth > MAX_XML_DEPTH {
         return Err(IoError::Svg(format!("elements are nested more than {MAX_XML_DEPTH} levels deep")));
     }
     let has_text = xml.windows(4).any(|w| w == b"text");
     let fontdb = if has_text { fonts() } else { Arc::new(usvg::fontdb::Database::new()) };
     let fontless_text = has_text && fontdb.faces().next().is_none();
-    let opt = options(fontdb);
+    let opt = options(fontdb, MAX_XML_DEPTH.saturating_sub(depth));
     // Parse the already-bounded-and-decoded text with from_str, not from_data: from_data
     // re-checks the gzip magic and would decompress a second time without our size limit if
     // the inflated content happened to start with a nested gzip stream.
@@ -297,8 +306,10 @@ fn inflate(bytes: &[u8]) -> Result<std::borrow::Cow<'_, [u8]>, IoError> {
 /// The deepest element nesting in `xml`, stopping as soon as it passes `limit` (the result is
 /// then `limit + 1`). Comments, CDATA sections, processing instructions and the DOCTYPE add
 /// nothing; quoted attribute values may hold `>` or `/>`. Malformed markup is only counted
-/// loosely: the parser rejects it afterwards.
-fn nesting_depth(xml: &[u8], limit: usize) -> usize {
+/// loosely: the parser rejects it afterwards. The parser expands the DTD's entities after this
+/// count, so an entity holding markup (a `<`) is an error: it could nest deeper than anything
+/// counted here. A `&#60;` there stays text.
+pub(crate) fn nesting_depth(xml: &[u8], limit: usize) -> Result<usize, IoError> {
     let after = |from: usize, pat: &[u8]| -> usize {
         xml.get(from..).and_then(|s| s.windows(pat.len()).position(|w| w == pat)).map_or(xml.len(), |p| from.saturating_add(p).saturating_add(pat.len()))
     };
@@ -320,6 +331,44 @@ fn nesting_depth(xml: &[u8], limit: usize) -> usize {
         }
         (xml.len(), false)
     };
+    // The byte after the DOCTYPE starting at `from`: its internal subset `[...]` is walked
+    // declaration by declaration, so a quote in a comment there can't hide the markup after it.
+    let doctype_end = |from: usize| -> Result<usize, IoError> {
+        let (mut quote, mut j) = (None, from);
+        loop {
+            let Some(&b) = xml.get(j) else { return Ok(xml.len()) };
+            j = j.saturating_add(1);
+            match quote {
+                Some(q) if b == q => quote = None,
+                Some(_) => {}
+                None if b == b'"' || b == b'\'' => quote = Some(b),
+                None if b == b'>' => return Ok(j),
+                None if b == b'[' => break,
+                None => {}
+            }
+        }
+        while let Some(rest) = xml.get(j..).filter(|r| !r.is_empty()) {
+            j = if rest.starts_with(b"<!--") {
+                after(j.saturating_add(4), b"-->")
+            } else if rest.starts_with(b"<?") {
+                after(j.saturating_add(2), b"?>")
+            } else if rest.starts_with(b"<!ENTITY") {
+                let end = tag_end(j.saturating_add(2)).0;
+                if xml.get(j.saturating_add(2)..end).is_some_and(|decl| decl.contains(&b'<')) {
+                    return Err(IoError::Svg("the SVG's DTD declares an entity holding markup, which isn't supported".into()));
+                }
+                end
+            } else if rest.starts_with(b"<!") {
+                // The parser ends ELEMENT, ATTLIST and NOTATION at the first `>`, quotes or not.
+                after(j.saturating_add(2), b">")
+            } else if rest.starts_with(b"]") {
+                return Ok(tag_end(j.saturating_add(1)).0);
+            } else {
+                j.saturating_add(1)
+            };
+        }
+        Ok(xml.len())
+    };
     let (mut depth, mut deepest, mut i) = (0usize, 0usize, 0usize);
     while let Some(p) = xml.get(i..).and_then(|s| s.iter().position(|&b| b == b'<')) {
         let at = i.saturating_add(p);
@@ -330,6 +379,8 @@ fn nesting_depth(xml: &[u8], limit: usize) -> usize {
             after(at.saturating_add(9), b"]]>")
         } else if rest.starts_with(b"<?") {
             after(at.saturating_add(2), b"?>")
+        } else if rest.starts_with(b"<!DOCTYPE") {
+            doctype_end(at.saturating_add(9))?
         } else if rest.starts_with(b"<!") {
             tag_end(at.saturating_add(2)).0
         } else if rest.starts_with(b"</") {
@@ -341,13 +392,13 @@ fn nesting_depth(xml: &[u8], limit: usize) -> usize {
                 depth = depth.saturating_add(1);
                 deepest = deepest.max(depth);
                 if deepest > limit {
-                    return deepest;
+                    return Ok(deepest);
                 }
             }
             end
         };
     }
-    deepest
+    Ok(deepest)
 }
 
 /// The document canvas for a drawing: its size in px, scaled down to [`MAX_SIDE`] when needed.
@@ -1191,7 +1242,7 @@ mod tests {
 
     #[test]
     fn resolve_data_rejects_oversized_and_malformed_embedded_png_and_webp() {
-        let opt = options(Arc::new(usvg::fontdb::Database::new()));
+        let opt = options(Arc::new(usvg::fontdb::Database::new()), MAX_XML_DEPTH);
         let resolve = &opt.image_href_resolver.resolve_data;
         let img = imagenor_codecs::Image::from_u8(2, 2, imagenor_codecs::ChannelLayout::Rgb, vec![255; 12]).unwrap();
         let valid_png = imagenor_codecs::encode(&img, imagenor_codecs::Format::Png, &Default::default()).unwrap();
@@ -1223,7 +1274,7 @@ mod tests {
         assert_eq!(jpeg_dimensions(&jpeg(40_000, 30_000)), Some((30_000, 40_000)));
         assert_eq!(jpeg_dimensions(&[0xFF, 0xD8, 0xFF, 0xDA, 0, 2]), None);
         assert_eq!(jpeg_dimensions(&[0xFF, 0xD8]), None);
-        let opt = options(Arc::new(usvg::fontdb::Database::new()));
+        let opt = options(Arc::new(usvg::fontdb::Database::new()), MAX_XML_DEPTH);
         let resolve = &opt.image_href_resolver.resolve_data;
         // 1.2 billion pixels would be 4.8 GB of RGBA before resvg scaled anything down.
         assert!(resolve("image/jpeg", Arc::new(jpeg(40_000, 30_000)), &opt).is_none());
@@ -1238,7 +1289,7 @@ mod tests {
             e.write_all(bytes).unwrap();
             e.finish().unwrap()
         }
-        let opt = options(Arc::new(usvg::fontdb::Database::new()));
+        let opt = options(Arc::new(usvg::fontdb::Database::new()), MAX_XML_DEPTH);
         let resolve = &opt.image_href_resolver.resolve_data;
         let svg = b"<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"4\" height=\"4\"><rect width=\"4\" height=\"4\"/></svg>";
         let once = gz(svg);

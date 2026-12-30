@@ -160,6 +160,16 @@ fn xmp_merge_handles_prefixes_self_closing_rdf_comments_and_metadata_policy() {
     assert!(out.warnings.iter().any(|w| w.contains("original packet was preserved")));
 }
 
+/// A document's XMP packet nested deep enough to overflow the XML parser's recursion ended the
+/// PDF export in an abort. It is kept as it is, like any packet that does not parse. The small
+/// stack makes a regression abort instead of passing.
+#[test]
+fn a_deeply_nested_packet_is_preserved_not_a_stack_overflow() {
+    let xmp = format!("<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">{}{}</rdf:RDF>", "<a>".repeat(20_000), "</a>".repeat(20_000));
+    let at = std::thread::Builder::new().stack_size(512 * 1024).spawn(move || super::super::spot::rdf_insertion(&xmp).is_none()).unwrap().join().unwrap();
+    assert!(at);
+}
+
 #[test]
 fn pdf_ink_names_are_escaped_and_ambiguous_or_invalid_inks_are_refused() {
     assert_eq!(super::super::spot::pdf_name("a #/()[]%"), "/a#20#23#2F#28#29#5B#5D#25");

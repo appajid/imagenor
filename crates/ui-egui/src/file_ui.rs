@@ -2243,7 +2243,8 @@ mod print_color_backport_tests {
         for mode in ["printerManages", "imagenorManages", "noColorManagement"] {
             let mut fields = json!({"colorHandling":mode,"printerProfile":"display-p3","intent":"absolute","bpc":true}).as_object().unwrap().clone();
             let before = fields.clone();
-            let output = ctx.run_ui(Default::default(), |ui| print_color_controls(ui, &mut fields, &doc));
+            let mut output = ctx.run_ui(Default::default(), |ui| print_color_controls(ui, &mut fields, &doc));
+            output.textures_delta.clear();
             assert_eq!(fields, before, "disabled printer controls must retain remembered settings");
             fn collect(shape: &egui::Shape, text: &mut String) {
                 match shape {

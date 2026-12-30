@@ -436,3 +436,28 @@ Limits: 8-bit plates, 56 ink plates and a 1 GiB retained image/plate budget. Dis
 ### Priority backlog progress — 2026-12-13
 
 Priority backlog: 20 of 68 upstream entries are now adapted and verified locally. Recovery publication/permissions, PSD text and live shapes, smart-object copy, resampling, JPEG chroma, PNG transparency, Curves tile sharing and GPU effect-map reuse improved. Full engine/UI/GPU suites: 6,581 passed; full IO corpus: 4,866 passed (overlapping suites). The remaining 48 entries and prerequisites are tracked in plan/upstream-pr-inventory-2026-12-13/execution.md. No readiness score or publication changed.
+
+
+### Crash-safety backports — 2026-12-28
+
+Applied upstream #9398, #9421, #9680 and #10895, each a crash that a malformed file, command parameter or plug-in could trigger. An SVG embedded in an SVG now shares the drawing's 512-level nesting budget. Other XML (OpenRaster, Krita, Camera Raw XMP, keyboard shortcut sets, layer XMP) goes through one depth-checked parser, `crates/io/src/xml.rs`, which also refuses internal DTD subsets where a DTD is allowed; Imagenor's own Camera Raw sidecar updates and PDF metadata merge use it too. A plug-in code section that declares no functions but holds bytes is refused before wasmi divides by the count. Warp mesh edits refuse malformed meshes, a 65th patch and non-finite results, leaving the mesh unchanged; finding a clicked point near the right and bottom edges is also more accurate.
+
+Validation: 30 new regressions. With the guards removed, the 11 file, parameter and plug-in tests that cover them abort or panic; the malformed-mesh split panicked and the 65th split was accepted on the unmodified code. Geometry **53**, plug-ins **34**, IO **940** (**983** with the pinned corpus, dev profile) and engine **2662** passed, zero failed, existing skips unchanged; the opt-in adversarial command test, the UI's transform (**247**) and warp (**42**) tests, WASM (24 crates plus HEIF), layering and formatting passed. One existing PSD test built its oversized mesh with the 65th split that is now refused, so it fits that mesh instead (as upstream does); its assertions are unchanged.
+
+Limits: strict Clippy does not pass on Rust 1.100.1 because of four `needless_range_loop` findings in code this change does not touch (`cms/src/synth.rs`, `raw/src/ljpeg.rs`, `algo/src/puppet.rs`, `engine/src/multichannel_cmds/tests.rs`); the changed files have none. An SVG whose DTD entities hold markup could still hide nesting from the depth check; the next entry closes that. The full workspace CI gate was not run. No score change or publication.
+
+
+### SVG DTD nesting — 2026-12-29
+
+Applied upstream #9670, the gap the previous entry left. The parser expands a DTD's entities after the nesting check, so an entity holding markup, or a quote in a DTD comment or declaration that made the check skip ahead, could still overflow the stack. The check now walks the DOCTYPE's internal subset and refuses entities that hold markup, in a drawing and in an SVG embedded in one. This also covers an `.ignr` whose embedded SVG source is parsed only on a later resize or PSD save. Namespace and text entities, as drawing apps write them, still open.
+
+Validation: three new regressions; without the change the two crash tests abort with a stack overflow, and the third, which guards ordinary DTDs, passes either way. IO **942** (**985** with the pinned corpus, dev profile) and engine **2663** passed, zero failed, existing skips unchanged; the opt-in adversarial command test, WASM (24 crates plus HEIF), layering and formatting passed. Clippy reports nothing in the changed files; the four findings noted above remain. The full workspace CI gate was not run. No score change or publication.
+
+
+### Clean full check on Linux — 2026-12-29
+
+The full check stopped at lint on Rust 1.100.1 and had failing tests on Linux. Five `needless_range_loop` findings (CMYK synthesis, lossless JPEG, puppet warp, two tests) are rewritten without changing results. Seven tests are repaired: six UI tests did not clear egui's texture updates, which epaint 0.36.2 turns into a panic, and the Linux file-filter test still expected the pre-rename `.pcraft` pattern. No assertion was removed and no test skipped.
+
+Validation: each step of `cargo xtask ci` passed, run separately: formatting, strict workspace Clippy, layers (31), scorecard, tests (**12202 passed**, zero failed, existing skips unchanged), the adversarial command test, doctests and WASM (24 crates plus HEIF). Tests used plain `cargo test`, with Mesa's software Vulkan driver for the 14 that need a graphics adapter; without one those 14 fail.
+
+Limits: `an_ambient_map_or_lut_never_renders_unfiltered_pixels_into_the_stack_cache` compares a process-wide cache size, so it can fail when tests share a process; it failed once and passed once here. nextest, which CI is set up to prefer, gives each test its own process. The manual GitHub workflow installs neither nextest nor a software Vulkan driver, so it can still fail there. macOS and Windows were not tested. No score change or publication.
