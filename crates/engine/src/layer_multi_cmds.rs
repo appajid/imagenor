@@ -1640,7 +1640,7 @@ fn merge_layers(s: &mut Session) -> Result<Value> {
             merged.id = lowest_id;
             merged.blend = base.blend;
             merged.opacity = 1.0;
-            *crate::pixels_mut(&mut merged)? = crate::pixels::composite_layers(&solo, fmt, None);
+            *crate::pixels_mut(&mut merged)? = crate::pixels::composite_layers(&solo, fmt, None)?;
             for id in &ids[1..] {
                 doc.remove(*id);
             }
@@ -1660,7 +1660,7 @@ fn merge_layers(s: &mut Session) -> Result<Value> {
             // lower chain's pixels to the upper chain's base.
             let base = crate::clip_group::base_of(doc, top_id);
             merged.clipped = base.is_some() && solo.layers.iter().all(|l| l.clipped && crate::clip_group::base_of(doc, l.id) == base);
-            *crate::pixels_mut(&mut merged)? = crate::pixels::composite_layers_uncropped(&solo, fmt);
+            *crate::pixels_mut(&mut merged)? = crate::pixels::composite_layers_uncropped(&solo, fmt)?;
             let mid = merged.id;
             // Hidden selected layers are discarded, as in Photoshop.
             for id in &ids[..ids.len() - 1] {
@@ -2604,6 +2604,23 @@ mod tests {
         assert_eq!(layer_bounds(ml).unwrap(), Rect::new(-30, -20, 140, 120));
         assert_eq!(ml.surface().unwrap().pixel(-10, -5)[3], 1.0);
         assert_eq!(ml.surface().unwrap().pixel(130, 110)[3], 1.0);
+    }
+
+    /// Moves that take a layer's pixels out near the ends of the 32-bit range work, and reading its
+    /// bounds there saturates instead of overflowing (a second move by 2^30 used to panic in the
+    /// bounds code).
+    #[test]
+    fn moves_toward_the_coordinate_limits_do_not_overflow() {
+        let mut s = session(8);
+        let id = rect_layer(&mut s, Rect::new(10, 10, 20, 20));
+        for d in [1 << 30, 1 << 30, i32::MAX, -(1 << 30)] {
+            s.execute("layer.translate", json!({"layer": id.0, "dx": d, "dy": d})).unwrap();
+            // Past the range the bounds saturate (and may read as empty); they never wrap.
+            if let Some(b) = layer_bounds(doc(&s).layer(id).unwrap()) {
+                assert!(b.x1 >= b.x0 && b.y1 >= b.y0 && b.x1 >= 0, "{b:?}");
+            }
+            s.execute("document.inspect", json!({})).unwrap();
+        }
     }
 
     #[test]

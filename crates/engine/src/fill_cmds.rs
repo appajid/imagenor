@@ -15,6 +15,19 @@ use crate::{EngineError, Result, Session};
 
 const CMD: &str = "edit.fill";
 
+/// Most bytes of the one buffer a pattern fill renders its area into (16 per pixel): 4 GiB, so the
+/// 20,000 x 20,000 px (6.4 GB) area of #22563 is refused rather than asked of the allocator; less
+/// where the target allows less ([`pattern_render_limit`]).
+const MAX_PATTERN_RENDER_BYTES: u64 = pattern_render_limit(crate::allocation::MAX_DENSE_BYTES, isize::MAX as u64);
+
+/// The pattern render budget on a target whose commands hold `dense` bytes of dense buffers and
+/// whose one allocation holds `single_allocation`: never above either, so on wasm32 (2 GiB and
+/// 2 GiB - 1) the render is refused before `Vec::with_capacity` or `vec!` would abort.
+const fn pattern_render_limit(dense: u64, single_allocation: u64) -> u64 {
+    let limit = if dense < 4 << 30 { dense } else { 4 << 30 };
+    if single_allocation < limit { single_allocation } else { limit }
+}
+
 /// Every `contents` value, in the dialog's order.
 pub const CONTENTS: [&str; 9] = ["foreground", "background", "color", "contentAware", "pattern", "history", "black", "gray", "white"];
 
@@ -128,6 +141,9 @@ pub fn fill(s: &mut Session, p: &Value) -> Result<Value> {
             // Photoshop's Fill uses the canvas origin.
             let place = imagenor_compose::pattern::Placement::new(Rect::EMPTY, false, phase, scale, angle);
             out["pattern"] = json!(pat.id);
+            // The pattern is rendered over the whole area at once (straight RGBA f32, one allocation
+            // that aborts the app when it fails): refused over a budget below the dense one.
+            crate::allocation::check_dense_within(area, 16, MAX_PATTERN_RENDER_BYTES, "filling with a pattern")?;
             Source::Pixels(area, imagenor_compose::pattern::render(&tile, &place, area))
         }
         "history" => {
@@ -911,6 +927,63 @@ mod tests {
             }
             s.execute("select.deselect", json!({})).unwrap();
         }
+    }
+
+    /// The canvas of #22563: 20,000 x 20,000 px (6.4 GB rendered) is under the dense budget of other
+    /// commands but too much for the one buffer a pattern fill renders into. The largest canvas is
+    /// refused too, and a selection of ordinary size on either still fills.
+    #[test]
+    fn a_pattern_fill_too_large_to_render_is_refused() {
+        for side in [20_000, 300_000] {
+            let mut s = Session::new();
+            s.execute("file.new", json!({"width": side, "height": side, "background": "transparent"})).unwrap();
+            let steps = s.active().unwrap().history.past_len();
+            let e = s.execute(CMD, json!({"contents": "pattern", "pattern": "Diagonal Lines"})).unwrap_err();
+            assert!(e.to_string().contains("working memory"), "{e}");
+            assert_eq!(px(&s, 0, 0), [0.0; 4]);
+            assert_eq!(s.active().unwrap().history.past_len(), steps, "nothing was recorded");
+            s.execute("select.rect", json!({"x": 0, "y": 0, "width": 64, "height": 64})).unwrap();
+            s.execute(CMD, json!({"contents": "pattern", "pattern": "Diagonal Lines"})).unwrap();
+            assert!((0..64).any(|x| px(&s, x, 0)[3] > 0.0), "the selection was filled");
+        }
+    }
+
+    /// On wasm32 the dense budget is 2 GiB and one allocation holds 2 GiB - 1: a pattern area the
+    /// 4 GiB render budget admits there would abort in the render's allocation instead of being refused.
+    #[test]
+    fn the_pattern_render_budget_fits_one_allocation_of_the_target() {
+        assert_eq!(pattern_render_limit(2 << 30, i32::MAX as u64), i32::MAX as u64);
+        assert_eq!(pattern_render_limit(8 << 30, i64::MAX as u64), 4 << 30);
+        const { assert!(MAX_PATTERN_RENDER_BYTES <= crate::allocation::MAX_DENSE_BYTES) };
+    }
+
+    /// A pattern fill refused over its render budget while a piece floats leaves the piece floating:
+    /// the drop that runs before the fill goes back with the refusal, which says the document was not
+    /// changed, instead of leaving the moved pixels and a Move step behind it.
+    #[test]
+    fn a_refused_pattern_fill_leaves_a_floating_piece_floating() {
+        let mut s = Session::new();
+        s.execute("file.new", json!({"width": 20_000, "height": 20_000, "background": "transparent"})).unwrap();
+        s.edit("seed", |doc, _| {
+            let surf = doc.layers[0].surface_mut().unwrap();
+            surf.write_pixel(10, 10, &[1.0, 0.0, 0.0, 1.0]);
+            surf.write_pixel(19_980, 19_980, &[1.0, 0.0, 0.0, 1.0]);
+            Ok(())
+        })
+        .unwrap();
+        s.execute("select.rect", json!({"x": 8, "y": 8, "width": 4, "height": 4})).unwrap();
+        s.execute("select.rect", json!({"x": 19_978, "y": 19_978, "width": 4, "height": 4, "mode": "add"})).unwrap();
+        s.execute("select.float", json!({"dx": 1, "dy": 0})).unwrap();
+        let st = s.active().unwrap();
+        assert!(st.floating.is_some(), "the piece floats");
+        let (doc, selection, history) = (st.doc.clone(), st.doc.selection.clone(), st.history.past_len());
+        let e = s.execute(CMD, json!({"contents": "pattern", "pattern": "Diagonal Lines"})).unwrap_err();
+        assert!(e.to_string().contains("the document was not changed"), "{e}");
+        let st = s.active().unwrap();
+        assert!(st.floating.is_some(), "the piece still floats");
+        assert!(std::sync::Arc::ptr_eq(&st.doc, &doc), "the document is unchanged");
+        assert_eq!(st.doc.selection, selection);
+        assert_eq!(st.history.past_len(), history, "no Move step");
     }
 }
 

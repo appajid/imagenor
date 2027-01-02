@@ -163,10 +163,28 @@ fn with_released_movement_locks<R>(l: &mut Layer, f: impl FnOnce(&mut Layer) -> 
 
 // ---------- flatten helpers ----------
 
-/// The flattened image as straight RGBA (over white when `opaque`).
-fn composite(doc: &Document, opaque: bool) -> Vec<[f32; 4]> {
-    let buf = imagenor_compose::flatten(doc);
-    if opaque { buf.over_background([1.0, 1.0, 1.0]).px } else { buf.px }
+/// The flattened image as straight RGBA (over white when `opaque`), or `cmd`'s refusal of a
+/// canvas past the compositor's limit (whose flatten would be empty, not the canvas's size) or
+/// whose four floats a pixel are past the working-memory budget.
+fn composite(doc: &Document, opaque: bool, cmd: &str, what: &str) -> Result<Vec<[f32; 4]>> {
+    crate::file_cmds::check_flattenable(doc, cmd)?;
+    // The flattened image (four floats a pixel), the layer's pixels made from it (its channels
+    // as floats, up to four, reserved at once) while it is still held, and the palette index of
+    // each pixel; beside them the 8-bit surface they are written to, charged by its whole tiles.
+    let surface = imagenor_raster::tile_storage_bytes(doc.bounds(), &PixelFormat::new(ColorMode::Rgb, SampleType::U8, true));
+    crate::allocation::check_dense_with(doc.bounds(), 2 * std::mem::size_of::<[f32; 4]>() as u64 + 1, surface, what)?;
+    let mut px = crate::image_cmds::flatten_whole(doc, cmd)?.px;
+    // Over white in place: a composited copy beside the flatten would double the budget charged.
+    if opaque {
+        for p in &mut px {
+            let a = p[3];
+            for c in &mut p[..3] {
+                *c = *c * a + (1.0 - a);
+            }
+            p[3] = 1.0;
+        }
+    }
+    Ok(px)
 }
 
 /// Replace the document's layers by one 8-bit layer holding `px` in `mode`'s storage format.
@@ -176,7 +194,8 @@ fn single_layer(doc: &mut Document, active: &mut Option<LayerId>, mode: ColorMod
     let fmt = doc.pixel_format();
     // Reuse one format-sized pixel buffer instead of allocating a Vec for every pixel.
     let mut pixel = vec![0.0; fmt.channels()];
-    let mut data = Vec::new();
+    // Its whole size at once: a growing Vec can hold up to twice what it needs.
+    let mut data = Vec::with_capacity(px.len().saturating_mul(fmt.channels()));
     for q in px {
         imagenor_raster::from_rgba_into(&fmt, *q, &mut pixel);
         data.extend_from_slice(&pixel);
@@ -242,7 +261,7 @@ fn indexed_color(s: &mut Session, p: &Value) -> Result<Value> {
     let amount = num(p, "amount", 75.0).clamp(0.0, 100.0) / 100.0;
     let transparency = p.get("transparency").and_then(Value::as_bool).unwrap_or(true);
     let (pal_len, transparent) = s.edit("Indexed Color", |doc, active| {
-        let mut px = composite(doc, !transparency);
+        let mut px = composite(doc, !transparency, CMD, "Indexed Color")?;
         let has_clear = transparency && px.iter().any(|q| q[3] < 0.5);
         let mut pal = quantize::build_palette(&px, kind, if has_clear { colors.saturating_sub(1).max(2) } else { colors }, forced).map_err(|e| bad(CMD, e))?;
         let transparent = if has_clear && pal.len() < 256 {
@@ -484,7 +503,7 @@ fn bitmap(s: &mut Session, p: &Value) -> Result<Value> {
             crate::image_cmds::resample_doc(doc, nw, nh, imagenor_algo::resample::Resample::Bicubic);
         }
         doc.resolution_dpi = dpi;
-        let px = composite(doc, true);
+        let px = composite(doc, true, CMD, "Bitmap")?;
         let mut gray: Vec<f32> = px.iter().map(|q| imagenor_color::convert::rgb_to_gray([q[0], q[1], q[2]])).collect();
         let w = doc.size.width as usize;
         match &custom {

@@ -35,6 +35,12 @@ impl fmt::Display for AllocationError {
 
 impl std::error::Error for AllocationError {}
 
+/// Bytes of the whole tiles that `rect` crosses in `format`: what a surface filled over `rect`
+/// stores, far more than the rect's own pixels when it is thin. Saturating.
+pub fn tile_storage_bytes(rect: Rect, format: &PixelFormat) -> u64 {
+    rect.tile_count().saturating_mul((TILE_SIZE as u64).pow(2)).saturating_mul(format.bytes_per_pixel() as u64)
+}
+
 /// Pixel storage for one tile: `TILE_SIZE² × bytes_per_pixel`, row-major, interleaved channels.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Tile {

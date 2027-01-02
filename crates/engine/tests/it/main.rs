@@ -79,5 +79,6 @@ mod undo_keeps_active_layer;
 mod unicode_colors;
 mod unsupported_smart_filters;
 mod wand_transparent_copy;
+mod whole_canvas_limits;
 mod working_rgb_profile;
 mod xmp_charref;

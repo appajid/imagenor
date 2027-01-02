@@ -516,6 +516,20 @@ fn an_svg_glyph_that_cannot_be_drawn_keeps_its_outline() {
     }
 }
 
+/// A glyph drawing the SVG parser panics on (an embedded SVG image of a zero-ish width) doesn't
+/// take the app down: the H keeps its outline, as for any document that can't be read.
+#[test]
+fn an_svg_glyph_the_parser_panics_on_keeps_its_outline() {
+    let inter = fonts::INTER_REGULAR.as_slice();
+    let h = gid(inter, 'H');
+    let green = Color::rgb(0.0, 1.0, 0.0);
+    let plain = pixels(&layout_with("H", inter.to_vec(), green), PixelFormat::RGBA8);
+    let nested = "data:image/svg+xml;utf8,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='10'%3E%3Crect width='10' height='10'/%3E%3C/svg%3E";
+    let doc = svg_doc(h, &format!(r#"<image width="1e-30" height="500" href="{nested}"/>"#));
+    let font = with_tables(inter, &[(*b"SVG ", svg_table(h, h, doc.as_bytes()))]);
+    assert_eq!(pixels(&layout_with("H", font, green), PixelFormat::RGBA8), plain);
+}
+
 #[test]
 fn an_svg_glyph_can_be_its_whole_document() {
     // The glyph's id on the root `<svg>` (no inner element of that id): the document is the glyph

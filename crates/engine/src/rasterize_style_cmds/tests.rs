@@ -162,3 +162,83 @@ fn disabled_and_bad_params_fail_gracefully() {
     s.execute("layer.layerStyle.stroke", json!({"layer": g})).unwrap();
     assert!(s.execute(ID, json!({"layer": g})).is_err(), "group styles are not baked");
 }
+
+#[test]
+fn layer_style_on_a_huge_document_is_refused_not_a_panic() {
+    let mut s = Session::new();
+    s.execute("file.new", json!({"width": 40000, "height": 30000, "background": "transparent"})).unwrap();
+    let id = s.execute("layer.new.layer", json!({"name": "big"})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("layer.layerStyle.dropShadow", json!({"layer": id})).unwrap();
+    s.execute("layer.layerStyle.blendingOptions", json!({"layer": id, "transparencyShapesLayer": false})).unwrap();
+    let st = s.active_mut().unwrap();
+    st.saved_revision = st.revision;
+    let steps = s.active().unwrap().history.past_len();
+    let err = s.execute(ID, json!({"layer": id})).unwrap_err().to_string();
+    assert!(err.contains("Rasterize Layer Style"), "{err}");
+    assert!(err.contains("working memory"), "{err}");
+    assert!(!err.contains("internal error"), "{err}");
+    assert_eq!(layer(&s, id).effects.items.len(), 1, "the effect stays live");
+    assert_eq!(s.active().unwrap().history.past_len(), steps, "no history step");
+    assert!(!s.active().unwrap().is_dirty(), "document remains clean");
+}
+
+#[test]
+fn layer_style_on_a_huge_fill_document_is_refused_before_rasterizing() {
+    let mut s = Session::new();
+    s.execute("file.new", json!({"width": 40000, "height": 30000, "background": "transparent"})).unwrap();
+    let id = s.execute("layer.newFillLayer.solidColor", json!({"color": "#3366cc"})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("layer.layerStyle.dropShadow", json!({"layer": id})).unwrap();
+    let st = s.active_mut().unwrap();
+    st.saved_revision = st.revision;
+    let steps = s.active().unwrap().history.past_len();
+    let err = s.execute(ID, json!({"layer": id})).unwrap_err().to_string();
+    assert!(err.contains("Rasterize Layer Style"), "{err}");
+    assert!(err.contains("working memory"), "{err}");
+    assert!(!err.contains("internal error"), "{err}");
+    assert!(matches!(layer(&s, id).content, imagenor_doc::LayerContent::Fill(_)), "the fill layer stays live");
+    assert_eq!(layer(&s, id).effects.items.len(), 1, "the effect stays live");
+    assert_eq!(s.active().unwrap().history.past_len(), steps, "no history step");
+    assert!(!s.active().unwrap().is_dirty(), "document remains clean");
+}
+
+#[test]
+fn layer_style_on_a_shape_far_larger_than_the_canvas_still_bakes() {
+    let mut s = Session::new();
+    s.execute("file.new", json!({"width": 400, "height": 400, "depth": 8})).unwrap();
+    // The shape path reaches far past the canvas; its pixels are clipped to the canvas.
+    let id = s.execute("shape.create", json!({"kind": "rect", "rect": [0, 0, 40000, 40000], "fill": "#e02010"})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("layer.layerStyle.dropShadow", json!({"layer": id})).unwrap();
+    s.execute(ID, json!({"layer": id})).unwrap();
+    assert!(matches!(layer(&s, id).content, LayerContent::Raster(_)), "the shape is baked to pixels");
+    assert!(layer(&s, id).effects.items.is_empty(), "the effect is baked in");
+}
+
+#[test]
+fn layer_style_guard_stops_at_the_compositor_render_cap() {
+    let mut s = Session::new();
+    s.execute("file.new", json!({"width": 40, "height": 30, "depth": 8})).unwrap();
+    let fmt = doc(&s).pixel_format();
+    // 32768 x 32768 px is MAX_RENDER_PIXELS (2^30), the largest area `render` fills.
+    assert_eq!(u64::from(32768u32) * u64::from(32768u32), imagenor_compose::MAX_RENDER_PIXELS);
+    let cap = imagenor_geom::Rect::new(0, 0, 32768, 32768);
+    let over = imagenor_geom::Rect::new(0, 0, 32768, 32769);
+    // On 32-bit targets one render buffer at the cap is past what can be allocated, so it is refused.
+    if cfg!(target_pointer_width = "64") {
+        assert!(check_render_area(cap, fmt).is_ok());
+    } else {
+        assert!(check_render_area(cap, fmt).is_err(), "a buffer at the cap cannot be allocated on 32-bit");
+    }
+    let err = check_render_area(over, fmt).unwrap_err().to_string();
+    assert!(err.contains("Rasterize Layer Style"), "{err}");
+    assert!(err.contains("working memory"), "{err}");
+    // A 20000 x 20000 document is past the old 8 GiB dense budget but under the cap; on 32-bit
+    // targets its render buffer alone is too large to allocate.
+    let big = imagenor_geom::Rect::new(0, 0, 20000, 20000);
+    if cfg!(target_pointer_width = "64") {
+        assert!(check_render_area(big, fmt).is_ok());
+    } else {
+        assert!(check_render_area(big, fmt).is_err(), "one buffer past isize::MAX bytes cannot be allocated on 32-bit");
+    }
+    // 9000 x 9000 px keeps each buffer below one allocation's limit even on 32-bit targets.
+    assert!(check_render_area(imagenor_geom::Rect::new(0, 0, 9000, 9000), fmt).is_ok());
+}

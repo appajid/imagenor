@@ -89,7 +89,7 @@ pub(crate) fn load(font: &FontRef, id: GlyphId, upem: u16, foreground: [f32; 3],
     let doc = match cached {
         Some(doc) => doc,
         None => {
-            let doc = parse(data, upem, foreground, crisp).map(Arc::new);
+            let doc = guarded(|| parse(data, upem, foreground, crisp)).map(Arc::new);
             let bytes = data.len().saturating_add(doc.as_ref().map_or(0, |d| d.weight));
             if bytes <= CACHE_BYTES
                 && let Ok(mut cache) = CACHE.lock()
@@ -112,6 +112,13 @@ pub(crate) fn load(font: &FontRef, id: GlyphId, upem: u16, foreground: [f32; 3],
     let glyph = SvgGlyph { doc, id: format!("glyph{}", id.to_u32()) };
     glyph.part()?;
     Some(Arc::new(glyph))
+}
+
+/// `f` under `catch_unwind`, `None` when it panics: usvg, resvg and tiny-skia panic on some
+/// malformed drawings, and a font's glyph must then fail like any that can't be read, not close
+/// the app. Where a panic aborts (wasm) this changes nothing.
+fn guarded<T>(f: impl FnOnce() -> Option<T>) -> Option<T> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).ok().flatten()
 }
 
 /// A glyph document, `context-fill`, `context-stroke` and an unset `currentColor` in
@@ -225,8 +232,12 @@ impl SvgGlyph {
 
     /// The glyph drawn through `to_window` (glyph units to pixels) on a transparent `w × h`
     /// pixmap, premultiplied sRGB, its buffers within `budget` bytes and its filters within
-    /// `work` pixel reads. `None` when it does not fit.
+    /// `work` pixel reads. `None` when it does not fit or the renderer fails on it.
     pub fn render(&self, to_window: &Xform, w: u32, h: u32, budget: u64, work: u64) -> Option<tiny_skia::Pixmap> {
+        guarded(|| self.render_unguarded(to_window, w, h, budget, work))
+    }
+
+    fn render_unguarded(&self, to_window: &Xform, w: u32, h: u32, budget: u64, work: u64) -> Option<tiny_skia::Pixmap> {
         let part = self.part()?;
         let budget = budget.checked_sub(self.doc.decoder_bytes)?;
         let [a, b, c, d, e, f] = to_window.0.map(|v| v as f32);
